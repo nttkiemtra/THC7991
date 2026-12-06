@@ -1,0 +1,744 @@
+import type { ExamAnswerFormat } from "../types";
+import { DOCUMENT_FORMAT_SSOT } from "./documentFormatConfig";
+
+export interface ExamFormatOptions {
+  examType?: string;
+  subject?: string;
+  duration?: number;
+  examCode?: string;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function splitAtAnswerKey(body: HTMLElement): {
+  examNodes: ChildNode[];
+  keyNodes: ChildNode[];
+} {
+  const children = Array.from(body.childNodes);
+  const keyStartIdx = children.findIndex((node) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+    return /^HƯỚNG DẪN CHẤM/i.test(text) && text.length < 160;
+  });
+
+  if (keyStartIdx === -1) {
+    return { examNodes: children, keyNodes: [] };
+  }
+  return {
+    examNodes: children.slice(0, keyStartIdx),
+    keyNodes: children.slice(keyStartIdx),
+  };
+}
+
+function isStudentOrKeyMcqGridTable(tbl: HTMLTableElement): boolean {
+  const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+    (tr) => tr.closest("table") === tbl
+  );
+  if (rows.length < 2 || rows.length % 2 !== 0) return false;
+
+  const r0Cells = Array.from(rows[0].children);
+  const r1Cells = Array.from(rows[1].children);
+  if (r0Cells.length < 2 || r0Cells.length !== r1Cells.length) return false;
+
+  const firstHeader = (r0Cells[0].textContent || "").trim();
+  const secondHeader = (r1Cells[0].textContent || "").trim();
+  return /^câu$/i.test(firstHeader) && /^đáp án$/i.test(secondHeader);
+}
+
+/**
+ * Splits wide MCQ grid tables (>10 questions) into balanced <=10-col blocks
+ * and locks the "Câu" / "Đáp án" label column so it never wraps vertically.
+ */
+function normalizeMcqGridTables(container: HTMLElement, doc: Document): void {
+  const tables = Array.from(container.querySelectorAll("table")).filter((tbl) =>
+    isStudentOrKeyMcqGridTable(tbl)
+  );
+
+  for (const tbl of tables) {
+    const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+      (tr) => tr.closest("table") === tbl
+    );
+
+    const pairs: Array<{ numHtml: string; ansHtml: string }> = [];
+    for (let r = 0; r + 1 < rows.length; r += 2) {
+      const topCells = Array.from(rows[r].children);
+      const botCells = Array.from(rows[r + 1].children);
+      const len = Math.min(topCells.length, botCells.length);
+      for (let c = 1; c < len; c++) {
+        const numText = (topCells[c].textContent || "").trim();
+        if (!numText) continue;
+        pairs.push({
+          numHtml: (topCells[c].innerHTML || numText).trim() || "&nbsp;",
+          ansHtml: (botCells[c].innerHTML || "").trim() || "&nbsp;",
+        });
+      }
+    }
+
+    if (pairs.length === 0) continue;
+
+    // Split into balanced chunks of max 10 question columns per row-pair
+    const {
+      maxQuestionsPerTable,
+      labelColWidthPct,
+      labelColMinWidthPx,
+    } = DOCUMENT_FORMAT_SSOT.examFormats.directAnswerGrid;
+    const dataTotalPct = 100 - labelColWidthPct;
+    const numRows = Math.max(1, Math.ceil(pairs.length / maxQuestionsPerTable));
+    const chunkSize = Math.ceil(pairs.length / numRows);
+
+    const fragment = doc.createDocumentFragment();
+    for (let start = 0; start < pairs.length; start += chunkSize) {
+      const chunk = pairs.slice(start, start + chunkSize);
+      const colPct = (dataTotalPct / chunk.length).toFixed(2);
+
+      const newTbl = doc.createElement("table");
+      newTbl.className = "student-answer-grid";
+      newTbl.setAttribute("border", "1");
+      newTbl.setAttribute(
+        "style",
+        `width:100%; table-layout:fixed; border-collapse:collapse; border:${DOCUMENT_FORMAT_SSOT.portrait.borderCss}; margin:6pt 0;`
+      );
+
+      const colgroup = doc.createElement("colgroup");
+      colgroup.innerHTML =
+        `<col style="width:${labelColWidthPct}%;" />` +
+        chunk.map(() => `<col style="width:${colPct}%;" />`).join("");
+      newTbl.appendChild(colgroup);
+
+      const tbody = doc.createElement("tbody");
+
+      const trQ = doc.createElement("tr");
+      trQ.innerHTML =
+        `<th style="width:${labelColWidthPct}%; min-width:${labelColMinWidthPx}px; white-space:nowrap !important; border:${DOCUMENT_FORMAT_SSOT.portrait.borderCss}; padding:4px 6px; text-align:center; font-weight:bold; background:#f8fafc;">Câu</th>` +
+        chunk
+          .map(
+            (p) =>
+              `<th style="width:${colPct}%; white-space:nowrap; border:${DOCUMENT_FORMAT_SSOT.portrait.borderCss}; padding:4px 2px; text-align:center; font-weight:bold; background:#f8fafc;">${p.numHtml}</th>`
+          )
+          .join("");
+
+      const trA = doc.createElement("tr");
+      trA.innerHTML =
+        `<td style="width:${labelColWidthPct}%; min-width:${labelColMinWidthPx}px; white-space:nowrap !important; border:${DOCUMENT_FORMAT_SSOT.portrait.borderCss}; padding:6px 6px; text-align:center; font-weight:bold;">Đáp án</td>` +
+        chunk
+          .map(
+            (p) =>
+              `<td style="width:${colPct}%; white-space:nowrap; border:${DOCUMENT_FORMAT_SSOT.portrait.borderCss}; padding:6px 2px; text-align:center; font-weight:bold;">${p.ansHtml}</td>`
+          )
+          .join("");
+
+      tbody.appendChild(trQ);
+      tbody.appendChild(trA);
+      newTbl.appendChild(tbody);
+      fragment.appendChild(newTbl);
+    }
+
+    tbl.replaceWith(fragment);
+  }
+}
+
+function detectSectionPart(text: string): number | null {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (/^PHẦN\s+(?:I|1)\b(?![IVX\d])/i.test(clean)) return 1;
+  if (/^PHẦN\s+(?:II|2)\b(?![IVX\d])/i.test(clean)) return 2;
+  if (/^PHẦN\s+(?:III|3)\b(?![IVX\d])/i.test(clean)) return 3;
+  if (/^PHẦN\s+(?:IV|4)\b(?![IVX\d])/i.test(clean)) return 4;
+  if (/^PHẦN\s+(?:V|5)\b(?![IVX\d])/i.test(clean)) return 5;
+  return null;
+}
+
+function isScoreAndCommentTable(tbl: HTMLTableElement): boolean {
+  const txt = (tbl.textContent || "").replace(/\s+/g, " ").trim();
+  return /điểm/i.test(txt) && /nhận xét/i.test(txt);
+}
+
+function isTrueFalseTable(tbl: HTMLTableElement): boolean {
+  const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+    (tr) => tr.closest("table") === tbl
+  );
+  if (rows.length < 2) return false;
+  const headerCells = Array.from(rows[0].children).map((c) =>
+    (c.textContent || "").trim()
+  );
+  if (headerCells.length === 3) {
+    const c1 = headerCells[1].toLowerCase();
+    const c2 = headerCells[2].toLowerCase();
+    if (
+      (/^(đ|đúng)$/i.test(c1) && /^(s|sai)$/i.test(c2)) ||
+      (/lệnh|mệnh đề|phương án|câu/i.test(headerCells[0]) && c1.includes("đ") && c2.includes("s"))
+    ) {
+      return true;
+    }
+  }
+  // Fallback check: data rows start with a), b), c), d) in col 0 and 2 blank cols
+  const bodyRows = rows.slice(1);
+  return (
+    bodyRows.length >= 2 &&
+    headerCells.length === 3 &&
+    bodyRows.every((r) => /^\s*[a-d]\s*[\.\)]/i.test((r.children[0]?.textContent || "").trim()))
+  );
+}
+
+function isMatchingTable(tbl: HTMLTableElement): boolean {
+  const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+    (tr) => tr.closest("table") === tbl
+  );
+  if (rows.length < 2) return false;
+  const headerCells = Array.from(rows[0].children).map((c) =>
+    (c.textContent || "").trim()
+  );
+  const hJoined = headerCells.join(" ").toLowerCase();
+  return (
+    headerCells.length >= 2 &&
+    (hJoined.includes("cột a") ||
+      hJoined.includes("cột b") ||
+      hJoined.includes("ghép"))
+  );
+}
+
+function stripLeadingListPrefix(
+  html: string,
+  pattern: RegExp
+): string {
+  return html
+    .trim()
+    .replace(
+      new RegExp(`^(?:<(?:b|strong|span)[^>]*>\\s*)*${pattern.source}\\s*(?:<\\/(?:b|strong|span)>\\s*)*`, "i"),
+      ""
+    )
+    .trim();
+}
+
+function extractHeaderMetadata(
+  examContainer: HTMLElement,
+  options?: ExamFormatOptions
+): {
+  schoolLine: string;
+  examTitle: string;
+  subjectUpper: string;
+  duration: number;
+  examCode: string;
+} {
+  const headerText = (
+    examContainer.querySelector(".exam-header-block")?.textContent ||
+    examContainer.querySelector("table.header-table")?.textContent ||
+    ""
+  ).replace(/\s+/g, " ");
+
+  let schoolLine = "TRƯỜNG THCS .............................";
+  const schoolMatch = headerText.match(/TRƯỜNG\s+(?:THCS|THPT)?\s*([^\nLĐM]+)/i);
+  if (schoolMatch) {
+    const candidate = schoolMatch[0]
+      .replace(/Lớp:.*$/i, "")
+      .replace(/Họ và tên.*$/i, "")
+      .replace(/BÀI KIỂM TRA.*$/i, "")
+      .trim();
+    if (candidate.length >= 6 && !/\.{3,}/.test(candidate)) {
+      schoolLine = candidate.toUpperCase();
+    } else if (/TRƯỜNG\s+THPT/i.test(headerText)) {
+      schoolLine = "TRƯỜNG THPT .............................";
+    }
+  }
+
+  const examTypeRaw = (options?.examType || "").trim();
+  let examTitle = examTypeRaw
+    ? examTypeRaw.toUpperCase().startsWith("BÀI KIỂM TRA")
+      ? examTypeRaw.toUpperCase()
+      : `BÀI KIỂM TRA ${examTypeRaw.toUpperCase()}`
+    : "BÀI KIỂM TRA ĐỊNH KỲ";
+
+  if (!examTypeRaw) {
+    const titleMatch = headerText.match(/BÀI KIỂM TRA\s+([^\nM]+?)(?=\s+MÔN|$)/i);
+    if (titleMatch && titleMatch[1] && !/\.{3,}/.test(titleMatch[1])) {
+      examTitle = `BÀI KIỂM TRA ${titleMatch[1].trim().toUpperCase()}`;
+    }
+  }
+
+  const subjectUpper = (options?.subject || "").trim()
+    ? (options?.subject || "").trim().toUpperCase()
+    : (headerText.match(/MÔN:\s*([^\nT]+?)(?=\s+Thời gian|$)/i)?.[1] || "TIN HỌC")
+        .trim()
+        .toUpperCase();
+
+  const duration =
+    options?.duration ||
+    parseInt(headerText.match(/Thời gian[^:]*:\s*(\d+)/i)?.[1] || "45", 10) ||
+    45;
+
+  const examCode = (options?.examCode ?? "").trim();
+
+  return { schoolLine, examTitle, subjectUpper, duration, examCode };
+}
+
+function buildOmrHeaderBlock(
+  doc: Document,
+  meta: ReturnType<typeof extractHeaderMetadata>
+): HTMLElement {
+  const wrapper = doc.createElement("div");
+  wrapper.className = "exam-header-block omr-header-block";
+  wrapper.setAttribute("style", "text-align:center; margin-bottom:10px;");
+
+  const codeCellHtml = meta.examCode
+    ? `<td class="omr-exam-code-cell" style="width:1%; white-space:nowrap; border:1px solid #000 !important; text-align:center !important; vertical-align:middle; padding:3px 10px; font-weight:bold;">Mã đề: ${escapeHtml(meta.examCode)}</td>`
+    : "";
+
+  wrapper.innerHTML = `
+    <table class="header-table omr-header-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:6px;">
+      <tr>
+        <td style="width:42%; border:none !important; text-align:center !important; vertical-align:top; padding:2px 6px;">
+          <b>${escapeHtml(meta.schoolLine)}</b>
+        </td>
+        <td style="width:58%; border:none !important; text-align:center !important; vertical-align:top; padding:2px 6px;">
+          <b>${escapeHtml(meta.examTitle)}</b><br />
+          <b>MÔN: ${escapeHtml(meta.subjectUpper)}</b><br />
+          <i>Thời gian làm bài: ${meta.duration} phút</i>
+        </td>
+      </tr>
+    </table>
+    <table class="header-table omr-candidate-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:8px;">
+      <tr>
+        <td style="border:none !important; text-align:left !important; vertical-align:middle; padding:3px 2px;">
+          Họ và tên thí sinh: ........................................... Số báo danh: ...................
+        </td>
+        ${codeCellHtml}
+      </tr>
+    </table>
+    <h2 style="text-align: center; font-weight: bold; margin: 12px 0;"><b>ĐỀ BÀI</b></h2>
+  `;
+  return wrapper;
+}
+
+function buildDirectHeaderBlock(
+  doc: Document,
+  meta: ReturnType<typeof extractHeaderMetadata>
+): HTMLElement {
+  const wrapper = doc.createElement("div");
+  wrapper.className = "exam-header-block";
+  wrapper.setAttribute("style", "text-align:center; margin-bottom:10px;");
+  wrapper.innerHTML = `
+    <table class="header-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:8px;">
+      <tr>
+        <td style="width:45%; border:none !important; padding:2px 10px 2px 0; vertical-align:top;">
+          <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Lớp:</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Họ và tên:</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+          </table>
+        </td>
+        <td style="width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;">
+          <b>${escapeHtml(meta.examTitle)}</b><br />
+          MÔN: ${escapeHtml(meta.subjectUpper)}<br />
+          <i>Thời gian làm bài: ${meta.duration} Phút</i>
+        </td>
+      </tr>
+    </table>
+    <table border="1" style="width:100%; border-collapse:collapse; margin-bottom:10px;">
+      <tr>
+        <td style="width:30%; height:70px; border:1px solid black; padding:5px; vertical-align:top; text-align:left;"><b>Điểm</b></td>
+        <td style="width:70%; height:70px; border:1px solid black; padding:5px; vertical-align:top; text-align:left;"><b>Lời nhận xét của thầy (cô) giáo:</b></td>
+      </tr>
+    </table>
+    <h2 style="text-align: center; font-weight: bold; margin: 12px 0;"><b>ĐỀ BÀI</b></h2>
+  `;
+  return wrapper;
+}
+
+function transformExamToOmrSheet(
+  examContainer: HTMLElement,
+  doc: Document,
+  options?: ExamFormatOptions
+): void {
+  const meta = extractHeaderMetadata(examContainer, options);
+
+  // 1. Replace Header block & remove Score/Comment box
+  const existingHeaderBlock = examContainer.querySelector(".exam-header-block");
+  const existingHeaderTable = examContainer.querySelector("table.header-table");
+
+  Array.from(examContainer.querySelectorAll("table")).forEach((tbl) => {
+    if (isScoreAndCommentTable(tbl)) {
+      tbl.remove();
+    }
+  });
+
+  if (existingHeaderBlock) {
+    existingHeaderBlock.replaceWith(buildOmrHeaderBlock(doc, meta));
+  } else if (existingHeaderTable) {
+    existingHeaderTable.replaceWith(buildOmrHeaderBlock(doc, meta));
+  } else {
+    examContainer.prepend(buildOmrHeaderBlock(doc, meta));
+  }
+
+  // Avoid duplicate "ĐỀ BÀI" if one existed immediately outside .exam-header-block
+  const headings = Array.from(examContainer.querySelectorAll("h1, h2, h3, p"));
+  let seenDeBai = false;
+  for (const el of headings) {
+    const txt = (el.textContent || "").replace(/\s+/g, " ").trim().toUpperCase();
+    if (txt === "ĐỀ BÀI") {
+      if (seenDeBai) {
+        el.remove();
+      } else {
+        seenDeBai = true;
+      }
+    }
+  }
+
+  // 2. Walk section by section (Phần I, II, III) depth-first to enforce format rules
+  let currentPart = 0;
+  const orderedElements: Element[] = [];
+  const collectElements = (parent: Element) => {
+    for (const child of Array.from(parent.children)) {
+      const tag = child.tagName.toLowerCase();
+      if (tag === "table") {
+        orderedElements.push(child);
+        continue;
+      }
+      orderedElements.push(child);
+      if (child.children.length > 0) {
+        collectElements(child);
+      }
+    }
+  };
+  collectElements(examContainer);
+
+  for (const el of orderedElements) {
+    if (!el.isConnected && !examContainer.contains(el)) continue;
+    const tag = el.tagName.toLowerCase();
+    if (tag !== "table") {
+      const firstLine = (el.textContent || "").trim();
+      const detected = detectSectionPart(firstLine);
+      if (detected !== null) {
+        currentPart = detected;
+      }
+      continue;
+    }
+
+    const tbl = el as HTMLTableElement;
+    // Rule Part I: remove student answer grid completely
+    if (
+      isStudentOrKeyMcqGridTable(tbl) &&
+      (currentPart === 1 || currentPart === 0)
+    ) {
+      tbl.remove();
+      continue;
+    }
+
+    // Rule Part II: replace Đúng/Sai table with clean a) b) c) d) list lines
+    if (isTrueFalseTable(tbl)) {
+      const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+        (tr) => tr.closest("table") === tbl
+      );
+      const dataRows = rows.slice(1);
+      const listDiv = doc.createElement("div");
+      listDiv.className = "omr-tf-list";
+      listDiv.setAttribute("style", "margin: 0;");
+
+      dataRows.forEach((tr, idx) => {
+        const firstCell = tr.children[0] as HTMLElement | undefined;
+        if (!firstCell) return;
+        const rawHtml = (firstCell.innerHTML || "").trim();
+        if (!rawHtml) return;
+        const letter = String.fromCharCode(97 + idx); // a, b, c, d
+        const stripped = stripLeadingListPrefix(rawHtml, /[a-d]\s*[\.\)]/);
+        const p = doc.createElement("p");
+        p.className = "omr-tf-item";
+        p.setAttribute(
+          "style",
+          `margin: 0 0 0 ${DOCUMENT_FORMAT_SSOT.examFormats.omr.tfIndentPx}px; text-align: left; line-height: ${DOCUMENT_FORMAT_SSOT.portrait.lineHeightCss};`
+        );
+        p.innerHTML = `<b>${letter})</b> ${stripped}`;
+        listDiv.appendChild(p);
+      });
+
+      tbl.replaceWith(listDiv);
+      continue;
+    }
+
+    // Rule Part III: convert Matching table to strict 2 columns (Cột A: 1., 2... | Cột B: A., B...) at 50% - 50%
+    if (isMatchingTable(tbl)) {
+      const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+        (tr) => tr.closest("table") === tbl
+      );
+      const dataRows = rows.slice(1);
+
+      const newTbl = doc.createElement("table");
+      newTbl.className = "omr-matching-table";
+      newTbl.setAttribute("border", "1");
+      newTbl.setAttribute(
+        "style",
+        "width:100%; table-layout:fixed; border-collapse:collapse; border:1px solid black; margin:6pt 0;"
+      );
+
+      const colgroup = doc.createElement("colgroup");
+      colgroup.innerHTML = `<col style="width:50%;" /><col style="width:50%;" />`;
+      newTbl.appendChild(colgroup);
+
+      const thead = doc.createElement("thead");
+      thead.innerHTML = `
+        <tr>
+          <th style="width:50%; border:1px solid black; padding:5px 8px; text-align:center; font-weight:bold; background:#f8fafc;">Cột A</th>
+          <th style="width:50%; border:1px solid black; padding:5px 8px; text-align:center; font-weight:bold; background:#f8fafc;">Cột B</th>
+        </tr>
+      `;
+      newTbl.appendChild(thead);
+
+      const tbody = doc.createElement("tbody");
+      dataRows.forEach((tr, idx) => {
+        const cells = Array.from(tr.children) as HTMLElement[];
+        if (cells.length < 2) return;
+        const colAHtml = (cells[0].innerHTML || "").trim();
+        const colBHtml = (cells[1].innerHTML || "").trim();
+        if (!colAHtml && !colBHtml) return;
+
+        const cleanA = stripLeadingListPrefix(colAHtml, /\d+\s*[\.\)\:]/);
+        const cleanB = stripLeadingListPrefix(colBHtml, /[A-Za-z]\s*[\.\)\:]/);
+        const letterB = String.fromCharCode(65 + idx);
+
+        const newTr = doc.createElement("tr");
+        newTr.innerHTML = `
+          <td style="width:50%; border:1px solid black; padding:5px 8px; vertical-align:top; text-align:left;"><b>${idx + 1}.</b> ${cleanA}</td>
+          <td style="width:50%; border:1px solid black; padding:5px 8px; vertical-align:top; text-align:left;"><b>${letterB}.</b> ${cleanB}</td>
+        `;
+        tbody.appendChild(newTr);
+      });
+      newTbl.appendChild(tbody);
+
+      tbl.replaceWith(newTbl);
+    }
+  }
+}
+
+function transformExamToDirect(
+  examContainer: HTMLElement,
+  doc: Document,
+  options?: ExamFormatOptions
+): void {
+  const meta = extractHeaderMetadata(examContainer, options);
+
+  // If currently formatted as OMR sheet, restore direct header + score box
+  const omrHeader = examContainer.querySelector(".omr-header-block");
+  if (omrHeader) {
+    omrHeader.replaceWith(buildDirectHeaderBlock(doc, meta));
+  }
+
+  // Wrap any standalone contiguous .omr-tf-item elements (e.g. natively generated by AI) into .omr-tf-list
+  const allTfItems = Array.from(examContainer.querySelectorAll(".omr-tf-item"));
+  for (const item of allTfItems) {
+    if (item.closest(".omr-tf-list")) continue;
+    const wrapper = doc.createElement("div");
+    wrapper.className = "omr-tf-list";
+    item.parentNode?.insertBefore(wrapper, item);
+    let cursor: Element | null = item;
+    while (cursor && cursor.classList.contains("omr-tf-item")) {
+      const nextEl = cursor.nextElementSibling;
+      wrapper.appendChild(cursor);
+      cursor = nextEl;
+    }
+  }
+
+  // Restore any .omr-tf-list back to 3-column Đ/S table
+  const tfLists = Array.from(examContainer.querySelectorAll(".omr-tf-list"));
+  for (const listEl of tfLists) {
+    const items = Array.from(listEl.querySelectorAll(".omr-tf-item"));
+    if (items.length === 0) continue;
+
+    const tbl = doc.createElement("table");
+    tbl.setAttribute("border", "1");
+    tbl.setAttribute(
+      "style",
+      "width:100%; border-collapse:collapse; border:1px solid black; margin:6pt 0;"
+    );
+    tbl.innerHTML = `
+      <thead>
+        <tr>
+          <th style="width:78%; border:1px solid black; padding:5px; text-align:center;">Lệnh hỏi</th>
+          <th style="width:11%; border:1px solid black; padding:5px; text-align:center;">Đ</th>
+          <th style="width:11%; border:1px solid black; padding:5px; text-align:center;">S</th>
+        </tr>
+      </thead>
+    `;
+    const tbody = doc.createElement("tbody");
+    items.forEach((item) => {
+      const tr = doc.createElement("tr");
+      tr.innerHTML = `
+        <td style="width:78%; border:1px solid black; padding:5px; text-align:justify;">${item.innerHTML}</td>
+        <td style="width:11%; border:1px solid black; padding:5px; text-align:center;">&nbsp;</td>
+        <td style="width:11%; border:1px solid black; padding:5px; text-align:center;">&nbsp;</td>
+      `;
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    listEl.replaceWith(tbl);
+  }
+
+  // Restore any 2-column .omr-matching-table back to 3-column matching table
+  const omrMatchingTables = Array.from(
+    examContainer.querySelectorAll("table.omr-matching-table")
+  );
+  for (const tbl of omrMatchingTables) {
+    const existingColgroup = tbl.querySelector("colgroup");
+    if (existingColgroup) {
+      existingColgroup.innerHTML =
+        `<col style="width:40%;" /><col style="width:40%;" /><col style="width:20%;" />`;
+    }
+    const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+      (tr) => tr.closest("table") === tbl
+    );
+    rows.forEach((tr, idx) => {
+      if (idx === 0) {
+        const th = doc.createElement("th");
+        th.setAttribute(
+          "style",
+          "width:20%; border:1px solid black; padding:5px; text-align:center; font-weight:bold;"
+        );
+        th.textContent = "Ghép nối";
+        tr.appendChild(th);
+        Array.from(tr.children).forEach((c, ci) => {
+          if (ci < 2) (c as HTMLElement).style.width = "40%";
+        });
+      } else {
+        const td = doc.createElement("td");
+        td.setAttribute(
+          "style",
+          "width:20%; border:1px solid black; padding:5px; text-align:center;"
+        );
+        td.innerHTML = "&nbsp;";
+        tr.appendChild(td);
+        Array.from(tr.children).forEach((c, ci) => {
+          if (ci < 2) (c as HTMLElement).style.width = "40%";
+        });
+      }
+    });
+    tbl.classList.remove("omr-matching-table");
+  }
+
+  // If switching back from OMR-only HTML that lacked a Part I student answer grid, insert one
+  const hasStudentGrid = Array.from(examContainer.querySelectorAll("table")).some((t) =>
+    isStudentOrKeyMcqGridTable(t)
+  );
+  if (!hasStudentGrid) {
+    let part1Heading: Element | null = null;
+    let part1IsMcq = false;
+    let part1Count = 0;
+    let inPart1 = false;
+
+    const flatEls: Element[] = [];
+    const walkEls = (parent: Element) => {
+      for (const child of Array.from(parent.children)) {
+        const tag = child.tagName.toLowerCase();
+        if (tag === "table") continue;
+        if (child.children.length === 0 || /^(?:h[1-6]|p|li)$/i.test(tag)) {
+          flatEls.push(child);
+        } else {
+          walkEls(child);
+        }
+      }
+    };
+    walkEls(examContainer);
+
+    for (const el of flatEls) {
+      const txt = (el.textContent || "").trim();
+      const part = detectSectionPart(txt);
+      if (part === 1) {
+        const isNonMcq = /đúng\s*\/?\s*sai|ghép\s*nối|điền\s*khuyết|tự\s*luận/i.test(txt);
+        part1IsMcq =
+          !isNonMcq &&
+          (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn/i.test(txt) || !isNonMcq);
+        part1Heading = part1IsMcq ? el : null;
+        inPart1 = part1IsMcq;
+        continue;
+      }
+      if (part !== null && part !== 1) {
+        inPart1 = false;
+        continue;
+      }
+      if (inPart1 && /^(?:Câu|C)\s*\d+\s*[\.\:\(]/i.test(txt)) {
+        part1Count++;
+      }
+    }
+
+    if (part1Heading && part1IsMcq && part1Count > 0) {
+      const gridTbl = doc.createElement("table");
+      gridTbl.setAttribute("border", "1");
+      const headers = Array.from(
+        { length: part1Count },
+        (_, i) => `<th>${i + 1}</th>`
+      ).join("");
+      const blanks = Array.from({ length: part1Count }, () => `<td>&nbsp;</td>`).join(
+        ""
+      );
+      gridTbl.innerHTML = `<tbody><tr><th>Câu</th>${headers}</tr><tr><td>Đáp án</td>${blanks}</tr></tbody>`;
+      part1Heading.insertAdjacentElement("afterend", gridTbl);
+    }
+  }
+
+  // Always normalize wide Part I answer grids (<=10 cols per row + nowrap "Đáp án")
+  normalizeMcqGridTables(examContainer, doc);
+}
+
+/**
+ * Applies the selected Exam Answer Format ('direct' vs 'omr-sheet') cleanly on exam HTML
+ * while leaving HƯỚNG DẪN CHẤM intact (and fixing any wide MCQ grids).
+ */
+export function applyExamAnswerFormat(
+  rawHtml: string,
+  format: ExamAnswerFormat = "direct",
+  options?: ExamFormatOptions
+): string {
+  if (!rawHtml || typeof DOMParser === "undefined") return rawHtml;
+  const trimmed = rawHtml.trim();
+  const looksLikeHtml =
+    trimmed.includes("<") &&
+    /<(?:html|body|table|p|div|h[1-6]|tr)\b/i.test(trimmed);
+  if (!looksLikeHtml) return rawHtml;
+
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, "text/html");
+    const { examNodes, keyNodes } = splitAtAnswerKey(doc.body);
+
+    const examContainer = doc.createElement("div");
+    examNodes.forEach((n) => examContainer.appendChild(n));
+
+    const keyContainer = doc.createElement("div");
+    keyNodes.forEach((n) => keyContainer.appendChild(n));
+
+    const hasExamBody =
+      (examContainer.textContent || "").trim().length > 0 ||
+      examContainer.querySelector("table, p, h1, h2") !== null;
+
+    if (hasExamBody) {
+      if (format === "omr-sheet") {
+        transformExamToOmrSheet(examContainer, doc, options);
+      } else {
+        transformExamToDirect(examContainer, doc, options);
+      }
+    }
+
+    // Also normalize wide Part I answer key grids inside HƯỚNG DẪN CHẤM
+    normalizeMcqGridTables(keyContainer, doc);
+
+    const headStyles = Array.from(doc.head?.querySelectorAll("style") || [])
+      .map((s) => s.outerHTML)
+      .join("\n");
+
+    return `${headStyles}${examContainer.innerHTML}${keyContainer.innerHTML}`;
+  } catch (err) {
+    console.error("applyExamAnswerFormat error:", err);
+    return rawHtml;
+  }
+}

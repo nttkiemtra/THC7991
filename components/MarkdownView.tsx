@@ -1,7 +1,18 @@
 
-import React from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import { VisualConfig } from '../types';
+import ScratchBlockRenderer from './ScratchBlockRenderer';
+import {
+  LEGACY_SCRATCH_FENCE_REGEX,
+  SCRATCH_TAG_REGEX,
+} from '../utils/scratchblocksHelper';
+import {
+  getMatrixColWidths,
+  getSpecsColWidths,
+} from '../utils/questionTypeUtils';
+import { DOCUMENT_FORMAT_SSOT } from '../utils/documentFormatConfig';
 
 export function parsePlainScratchToHtml(scratchCode: string): string {
   const lines = scratchCode.split('\n');
@@ -181,86 +192,491 @@ export function injectScratchInlineStyles(html: string): string {
   });
 }
 
+export function normalizeExamHeaderDots(content: string): string {
+  if (!content || typeof document === "undefined") return content;
+  if (!content.includes("header-table") || !/\.{3,}/.test(content)) return content;
+
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(content, "text/html");
+    const headerTable = doc.querySelector("table.header-table");
+    if (!headerTable) return content;
+
+    const firstRow = headerTable.querySelector("tr");
+    const cells = firstRow ? Array.from(firstRow.children) : [];
+    if (cells.length >= 2) {
+      const leftTd = cells[0] as HTMLElement;
+      const rightTd = cells[1] as HTMLElement;
+      const leftText = leftTd.textContent || "";
+
+      if (/\.{3,}/.test(leftText)) {
+        leftTd.innerHTML = `
+          <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Lớp:</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+            <tr>
+              <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Họ và tên:</td>
+              <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
+            </tr>
+          </table>`;
+        leftTd.setAttribute("style", "width:45%; border:none !important; padding:2px 10px 2px 0; vertical-align:top;");
+      }
+
+      if (/\.{3,}/.test(rightTd.innerHTML)) {
+        rightTd.innerHTML = rightTd.innerHTML.replace(/BÀI KIỂM TRA\s*\.{3,}/gi, "BÀI KIỂM TRA ĐỊNH KỲ").replace(/\.{4,}/g, "");
+      }
+      rightTd.setAttribute("style", "width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;");
+
+      const headStyles = Array.from(doc.head?.querySelectorAll("style") || [])
+        .map((s) => s.outerHTML)
+        .join("\n");
+      return `${headStyles}${doc.body.innerHTML}`;
+    }
+  } catch {
+    // fallback if parsing fails
+  }
+  return content;
+}
+
+export interface ExtractedScratchItem {
+  idx: number;
+  code: string;
+  inline: boolean;
+}
+
+function isLikelyInlineScratchContext(prefixHtml: string): boolean {
+  const tail = prefixHtml
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .trimEnd();
+  if (!tail) return false;
+  // Option prefixes like "A.", "B.", "C.", "D." or "a)", "b)"
+  if (/(?:^|\s)[A-Da-d1-4][\.\)]\s*$/.test(tail)) return true;
+  // Trailing colon/label on same line inside table cell or paragraph
+  if (/[A-Za-zÀ-ỹ0-9:]$/.test(tail) && !/\n\s*$/.test(prefixHtml.slice(-20))) {
+    const lastLine = tail.split(/\n/).pop() || "";
+    return lastLine.length > 0 && lastLine.length <= 24;
+  }
+  return false;
+}
+
+export function extractScratchBlocksForPreview(content: string): {
+  html: string;
+  items: ExtractedScratchItem[];
+} {
+  if (!content) return { html: content, items: [] };
+  const items: ExtractedScratchItem[] = [];
+
+  const replaceWithMount = (rawCode: string, offset: number, fullStr: string) => {
+    const idx = items.length;
+    const prefix = fullStr.slice(Math.max(0, offset - 120), offset);
+    const inline = isLikelyInlineScratchContext(prefix);
+    items.push({ idx, code: rawCode, inline });
+    return `<span class="scratch-block-mount" data-scratch-idx="${idx}" data-inline="${inline ? "true" : "false"}"></span>`;
+  };
+
+  let result = content.replace(SCRATCH_TAG_REGEX, (_match, code, offset, full) =>
+    replaceWithMount(code, offset, full)
+  );
+
+  result = result.replace(LEGACY_SCRATCH_FENCE_REGEX, (_match, code, offset, full) =>
+    replaceWithMount(code, offset, full)
+  );
+
+  // Support legacy SCRATCH CAPTURE blocks if present
+  const scratchCaptureRegex = /SCRATCH CAPTURE:\s*\n?([\s\S]*?)(?=(?:\n\s*\n|\n[A-Z\d\s]{3,}:|$))/gi;
+  result = result.replace(scratchCaptureRegex, (_match, code, offset, full) =>
+    replaceWithMount(code, offset, full)
+  );
+
+  return { html: result, items };
+}
+
 export function preprocessScratchMarkdown(content: string): string {
   if (!content) return content;
   let result = content;
 
-  // 1. Process ```scratch code blocks
+  // 1. Process legacy ```scratch code blocks when called outside React preview
   const scratchBlockRegex = /```scratch\s*([\s\S]*?)```/g;
-  result = result.replace(scratchBlockRegex, (match, code) => {
+  result = result.replace(scratchBlockRegex, (_match, code) => {
     return parsePlainScratchToHtml(code);
   });
 
   // 2. Process SCRATCH CAPTURE blocks
   const scratchCaptureRegex = /SCRATCH CAPTURE:\s*\n?([\s\S]*?)(?=(?:\n\s*\n|\n[A-Z\d\s]{3,}:|$))/gi;
-  result = result.replace(scratchCaptureRegex, (match, code) => {
+  result = result.replace(scratchCaptureRegex, (_match, code) => {
     return parsePlainScratchToHtml(code);
   });
 
-  // 3. Inject inline styles for any scratch elements
+  // 3. Inject inline styles for any legacy scratch elements
   result = injectScratchInlineStyles(result);
 
+  // 4. Normalize legacy dotted exam header tables into borderless aligned rows
+  result = normalizeExamHeaderDots(result);
+
   return result;
+}
+
+export const MATRIX_LANDSCAPE_COL_WIDTHS = getMatrixColWidths(5);
+
+export const SPECS_LANDSCAPE_COL_WIDTHS = getSpecsColWidths(5);
+
+export function buildLandscapeColgroupHtml(
+  kind: "matrix" | "specs",
+  activeCount: number = 5
+): string {
+  const widths =
+    kind === "matrix"
+      ? getMatrixColWidths(activeCount)
+      : getSpecsColWidths(activeCount);
+  return `<colgroup>${widths.map((w) => `<col style="width:${w};" />`).join("")}</colgroup>`;
+}
+
+export function normalizeLandscapeTableHtml(
+  html: string,
+  kindHint?: "matrix" | "specs"
+): string {
+  if (!html || typeof DOMParser === "undefined") return html;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, "text/html");
+    const table = doc.querySelector("table");
+    if (!table) return html;
+
+    const fullHeaderText = (table.querySelector("thead")?.textContent || table.textContent || "").toLowerCase();
+    const allRows = Array.from(table.querySelectorAll("tr"));
+    const firstRow = allRows[0];
+    const colSpanSum = firstRow
+      ? Array.from(firstRow.children).reduce(
+          (sum, el) => sum + (parseInt(el.getAttribute("colspan") || "1", 10) || 1),
+          0
+        )
+      : 22;
+
+    let kind: "matrix" | "specs" = kindHint || "matrix";
+    if (!kindHint) {
+      if (
+        fullHeaderText.includes("mức độ kiểm tra") ||
+        fullHeaderText.includes("số câu hỏi theo mức độ nhận thức") ||
+        fullHeaderText.includes("mức độ đánh giá")
+      ) {
+        kind = "specs";
+      } else if (
+        fullHeaderText.includes("tỉ lệ % điểm") ||
+        fullHeaderText.includes("mức độ nhận thức")
+      ) {
+        kind = "matrix";
+      } else {
+        kind = colSpanSum === 19 || colSpanSum === 16 || colSpanSum === 13 ? "specs" : "matrix";
+      }
+    }
+
+    // Detect active question type count (1..5) from row 2 Dạng headers or row 1 colspan
+    let activeCount = 0;
+    const secondRow = allRows[1];
+    if (secondRow) {
+      const dangCount = Array.from(secondRow.children).filter((el) => {
+        const cs = parseInt(el.getAttribute("colspan") || "1", 10) || 1;
+        return cs === 3 || /dạng\s+[ivx]+/i.test(el.textContent || "");
+      }).length;
+      if (dangCount >= 1 && dangCount <= 5) {
+        activeCount = dangCount;
+      }
+    }
+    if (activeCount === 0 && firstRow) {
+      for (const el of Array.from(firstRow.children)) {
+        const t = (el.textContent || "").toLowerCase();
+        if (t.includes("mức độ nhận thức") || t.includes("số câu hỏi")) {
+          const cs = parseInt(el.getAttribute("colspan") || "0", 10) || 0;
+          if (cs >= 3 && cs % 3 === 0) {
+            activeCount = Math.min(5, cs / 3);
+            break;
+          }
+        }
+      }
+    }
+    if (activeCount === 0) {
+      const fixedCols = kind === "matrix" ? 7 : 4;
+      const inferred = Math.round((colSpanSum - fixedCols) / 3);
+      activeCount = inferred >= 1 && inferred <= 5 ? inferred : 5;
+    }
+
+    const widths =
+      kind === "matrix"
+        ? getMatrixColWidths(activeCount)
+        : getSpecsColWidths(activeCount);
+    const slotW = kind === "matrix" ? widths[3] || "3.3%" : widths[4] || "2.9%";
+
+    const { landscape, typography } = DOCUMENT_FORMAT_SSOT;
+    table.setAttribute("border", "1");
+    table.setAttribute("cellspacing", "0");
+    table.setAttribute("cellpadding", "0");
+    table.setAttribute(
+      "style",
+      `border-collapse:collapse; border-spacing:0; width:100%; table-layout:fixed; mso-table-layout-alt:fixed; mso-table-lspace:0pt; mso-table-rspace:0pt; mso-border-alt:solid windowtext .5pt; font-family:${typography.fontFamilyCss}; font-size:${landscape.fontSizeCss}; line-height:${landscape.lineHeightCss}; color:${typography.textColorHex}; border:${landscape.borderCss};`
+    );
+    table.querySelectorAll("colgroup").forEach((cg) => cg.remove());
+    table.insertAdjacentHTML("afterbegin", buildLandscapeColgroupHtml(kind, activeCount));
+
+    const headerNarrowWidths =
+      kind === "matrix"
+        ? { tt: widths[0], biet: slotW, hieu: slotW, vd: slotW, pct: widths[widths.length - 1] }
+        : { tt: widths[0], biet: slotW, hieu: slotW, vd: slotW, pct: "7.5%" };
+
+    table.querySelectorAll("td, th").forEach((cell) => {
+      const el = cell as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      const rawText = (el.textContent || "").replace(/\u00a0/g, " ").trim();
+      el.style.border = landscape.borderCss;
+      el.style.fontFamily = typography.fontFamilyCss;
+      el.style.fontSize = landscape.fontSizeCss;
+      el.style.lineHeight = landscape.lineHeightCss;
+      el.style.color = typography.textColorHex;
+
+      const isNarrowHeader =
+        tag === "th" && /^(TT|Biết|Hiểu|VD|Tổng|Tỉ lệ % điểm)$/i.test(rawText);
+      const isSingleShortCode =
+        tag === "td" &&
+        rawText.length > 0 &&
+        rawText.length <= 10 &&
+        (/^(?:C|Câu\s*)\d+\*?$/i.test(rawText) || /^\d+(?:\.\d+)?%?$/.test(rawText));
+      const isMultiOrEssayCode =
+        tag === "td" &&
+        rawText.length > 0 &&
+        /^(?:(?:C|Câu\s*)\d+\*?(?:\s*\([^)]*\))?(?:\s*,\s*)?)+$/i.test(rawText);
+
+      if (isNarrowHeader || isSingleShortCode) {
+        el.setAttribute("data-nowrap", "true");
+        el.style.whiteSpace = "nowrap";
+        el.style.wordBreak = "normal";
+        el.style.overflowWrap = "normal";
+        el.style.fontSize = landscape.fontSizeCss;
+        el.style.padding = "2pt 1.5pt";
+        el.style.textAlign = "center";
+        el.style.verticalAlign = "middle";
+
+        if (tag === "th") {
+          if (/^TT$/i.test(rawText)) el.style.width = headerNarrowWidths.tt;
+          else if (/^Tỉ lệ % điểm$/i.test(rawText)) el.style.width = headerNarrowWidths.pct;
+          else if (/^Biết$/i.test(rawText) && !el.hasAttribute("rowspan"))
+            el.style.width = headerNarrowWidths.biet;
+          else if (/^Hiểu$/i.test(rawText) && !el.hasAttribute("rowspan"))
+            el.style.width = headerNarrowWidths.hieu;
+          else if (/^VD$/i.test(rawText) && !el.hasAttribute("rowspan"))
+            el.style.width = headerNarrowWidths.vd;
+        }
+      } else if (isMultiOrEssayCode) {
+        el.removeAttribute("data-nowrap");
+        el.style.whiteSpace = "normal";
+        el.style.wordBreak = "normal";
+        el.style.overflowWrap = "normal";
+        el.style.fontSize = landscape.fontSizeCss;
+        el.style.padding = "2pt 1.5pt";
+        el.style.textAlign = "center";
+        el.style.verticalAlign = "middle";
+        if (!el.querySelector("span")) {
+          el.innerHTML = rawText.replace(
+            /((?:C|Câu\s*)\d+\*?)|(\([^)]*\))/gi,
+            (_m, codePart, scorePart) =>
+              codePart
+                ? `<span style="white-space:nowrap;">${codePart}</span>`
+                : `<span style="white-space:nowrap;">${scorePart}</span>`
+          );
+        }
+      } else {
+        el.removeAttribute("data-nowrap");
+        el.style.whiteSpace = "normal";
+        el.style.wordBreak = "normal";
+        el.style.overflowWrap = "break-word";
+        el.style.fontSize = landscape.fontSizeCss;
+        el.style.padding = landscape.cellPaddingCss;
+        if (tag === "th") {
+          if (/^Mức độ kiểm tra/i.test(rawText)) el.style.width = widths[3];
+          if (/^Chủ đề$/i.test(rawText)) el.style.width = widths[1];
+          if (/^Nội dung/i.test(rawText)) el.style.width = widths[2];
+          el.style.textAlign = "center";
+          el.style.verticalAlign = "middle";
+        } else {
+          el.style.verticalAlign = "top";
+          const currentAlign = (el.style.textAlign || "").toLowerCase();
+          if (currentAlign !== "right" && currentAlign !== "center") {
+            el.style.textAlign = "justify";
+          }
+        }
+      }
+    });
+
+    const headStyles = Array.from(doc.head?.querySelectorAll("style") || [])
+      .map((s) => s.outerHTML)
+      .join("\n");
+    return `${headStyles}${doc.body.innerHTML}`;
+  } catch {
+    return html;
+  }
 }
 
 interface Props {
   content: string;
   config?: VisualConfig;
   isMatrixOrSpecs?: boolean;
+  embeddedInPaper?: boolean;
 }
 
-const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => {
-  const processedContent = React.useMemo(() => {
-    return preprocessScratchMarkdown(content);
-  }, [content]);
+const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs, embeddedInPaper }) => {
+  const previewContainerRef = useRef<HTMLDivElement>(null);
+
+  const { processedContent, scratchItems } = useMemo(() => {
+    const extracted = extractScratchBlocksForPreview(content);
+    const normalizedDots = normalizeExamHeaderDots(extracted.html);
+    const injectedLegacy = injectScratchInlineStyles(normalizedDots);
+    const finalHtml = isMatrixOrSpecs
+      ? normalizeLandscapeTableHtml(injectedLegacy)
+      : injectedLegacy;
+    return {
+      processedContent: finalHtml,
+      scratchItems: extracted.items,
+    };
+  }, [content, isMatrixOrSpecs]);
+
+  const [portalState, setPortalState] = useState<{
+    html: string;
+    targets: Array<{ key: string; el: HTMLElement; code: string; inline: boolean }>;
+  }>({ html: '', targets: [] });
 
   // Robust detection of HTML content
   const isHtml = (text: string) => {
     const trimmed = text.trim();
-    // Check for doctype, html tag, or table tag anywhere in the string
-    return trimmed.includes('<!DOCTYPE html>') || 
-           trimmed.includes('<html') || 
-           trimmed.includes('<table') ||
-           trimmed.includes('class="scratch-canvas"') ||
-           trimmed.includes('class="scratch-block"') ||
-           // Also check for common table row start if Gemini omits table tags but sends row data
-           (trimmed.includes('<tr>') && trimmed.includes('</tr>'));
+    return (
+      trimmed.includes('<!DOCTYPE html>') ||
+      trimmed.includes('<html') ||
+      trimmed.includes('<table') ||
+      trimmed.includes('class="scratch-block-mount"') ||
+      trimmed.includes('class="scratch-canvas"') ||
+      trimmed.includes('class="scratch-block"') ||
+      (trimmed.includes('<tr>') && trimmed.includes('</tr>'))
+    );
   };
 
+  const htmlMode = isHtml(processedContent);
+
+  useLayoutEffect(() => {
+    if (!htmlMode || !previewContainerRef.current) {
+      setPortalState({ html: processedContent, targets: [] });
+      return;
+    }
+
+    const mountNodes = previewContainerRef.current.querySelectorAll<HTMLElement>(
+      '.scratch-block-mount[data-scratch-idx]'
+    );
+
+    const targets: Array<{ key: string; el: HTMLElement; code: string; inline: boolean }> = [];
+    mountNodes.forEach((el, domOrder) => {
+      const idxAttr = el.getAttribute('data-scratch-idx');
+      const idx = idxAttr ? parseInt(idxAttr, 10) : -1;
+      const item = scratchItems[idx];
+      if (!item) return;
+      el.innerHTML = '';
+      targets.push({
+        key: `sb-${idx}-${domOrder}`,
+        el,
+        code: item.code,
+        inline: item.inline || el.getAttribute('data-inline') === 'true',
+      });
+    });
+
+    setPortalState({ html: processedContent, targets });
+  }, [htmlMode, processedContent, scratchItems]);
+
   const renderHtmlContent = () => {
-      // Normalize content: If it's a full doc, we rely on its internal styles + our overrides.
-      // We wrap it in a div with specific class to scope styles and enforce the "document" look.
-      return (
-        <div className="w-full bg-white text-black leading-normal">
-            <style>{`
-                /* Scoped styles for the document preview */
+    const activePortals =
+      portalState.html === processedContent ? portalState.targets : [];
+
+    const { typography, landscape, portrait, examFormats } = DOCUMENT_FORMAT_SSOT;
+    const effectiveFontFamily = isMatrixOrSpecs
+      ? typography.fontFamilyCss
+      : config?.fontFamily || typography.fontFamilyCss;
+    const effectiveFontSize = isMatrixOrSpecs
+      ? landscape.fontSizeCss
+      : config?.fontSize || portrait.fontSizeCss;
+    const effectiveLineHeight = isMatrixOrSpecs
+      ? landscape.lineHeightCss
+      : config?.lineHeight || portrait.lineHeightCss;
+    const effectiveColor = config?.primaryColor || typography.textColorHex;
+
+    return (
+      <div className="w-full bg-white text-black">
+        <style>{`
+                /* Scoped styles for the document preview — SSOT WYSIWYG */
                 .doc-preview-container {
-                    font-family: ${config?.fontFamily || "'Times New Roman', serif"};
-                    font-size: ${isMatrixOrSpecs ? '11px' : (config?.fontSize || '13pt')};
-                    line-height: ${config?.lineHeight || '1.0'};
-                    color: ${config?.primaryColor || '#000'};
+                    font-family: ${effectiveFontFamily};
+                    font-size: ${effectiveFontSize};
+                    line-height: ${effectiveLineHeight};
+                    color: ${effectiveColor};
+                }
+
+                .doc-preview-container .scratch-block-mount {
+                    display: inline-block;
+                    vertical-align: top;
+                    max-width: 100%;
+                    text-align: left !important;
+                }
+
+                .doc-preview-container .scratchblocks-wrapper {
+                    max-width: 100%;
+                    overflow-x: auto;
+                    overflow-y: visible;
+                    text-align: left !important;
+                }
+
+                .doc-preview-container .scratchblocks svg {
+                    max-width: 100%;
+                    height: auto;
+                    overflow: visible;
                 }
                 
                 /* Standard Table Styling */
                 .doc-preview-container table { 
                     border-collapse: collapse !important; 
                     width: 100% !important; 
-                    margin-bottom: 1rem; 
+                    min-width: 0 !important;
+                    margin-bottom: 6pt; 
                     margin-left: auto;
                     margin-right: auto;
-                    border: 1px solid black !important;
-                    ${isMatrixOrSpecs ? 'table-layout: fixed !important;' : ''}
+                    border: ${isMatrixOrSpecs ? landscape.borderCss : portrait.borderCss} !important;
+                    ${isMatrixOrSpecs ? `table-layout: fixed !important; font-size: ${landscape.fontSizeCss} !important; line-height: ${landscape.lineHeightCss} !important;` : ''}
                 }
                 
                 /* Enforce borders for standard tables (Matrix, Specs, Answer Key) */
                 .doc-preview-container table th, 
                 .doc-preview-container table td { 
-                    border: 1px solid black !important; 
-                    padding: ${isMatrixOrSpecs ? '2px 3px' : '5px'} !important; 
+                    border: ${isMatrixOrSpecs ? landscape.borderCss : portrait.borderCss} !important; 
+                    padding: ${isMatrixOrSpecs ? landscape.cellPaddingCss : '3pt 5pt'} !important; 
                     vertical-align: top;
                     text-align: justify;
-                    ${isMatrixOrSpecs ? 'font-size: 11px !important; word-break: break-word !important; white-space: normal !important;' : ''}
+                    line-height: ${effectiveLineHeight} !important;
+                    ${isMatrixOrSpecs ? `font-size: ${landscape.fontSizeCss} !important; word-break: normal !important; overflow-wrap: break-word !important; white-space: normal;` : ''}
                 }
+
+                ${isMatrixOrSpecs ? `
+                .doc-preview-container table [data-nowrap="true"],
+                .doc-preview-container table thead tr:nth-child(3) th,
+                .doc-preview-container table thead tr:first-child th:first-child {
+                    white-space: nowrap !important;
+                    word-break: normal !important;
+                    overflow-wrap: normal !important;
+                    font-size: ${landscape.fontSizeCss} !important;
+                    line-height: ${landscape.lineHeightCss} !important;
+                    padding: 2pt 1.5pt !important;
+                    text-align: center !important;
+                    vertical-align: middle !important;
+                }
+                ` : ''}
 
                 /* Table header row (thead or first tr) must be absolutely centered */
                 .doc-preview-container table thead tr,
@@ -285,12 +701,89 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => 
 
                 /* EXCEPTION: Header Table (Exam Step) must NOT have borders and should be left-aligned */
                 .doc-preview-container table.header-table,
-                .doc-preview-container table.header-table td,
+                .doc-preview-container table.header-table td:not(.omr-exam-code-cell),
                 .doc-preview-container table.header-table th,
-                .doc-preview-container table.header-table p {
+                .doc-preview-container table.header-table p,
+                .doc-preview-container table.header-fill-table,
+                .doc-preview-container table.header-fill-table td { 
                     border: none !important;
                     vertical-align: top;
                     text-align: left !important;
+                }
+
+                .doc-preview-container table.header-fill-table td.header-dotted-cell {
+                    border: none !important;
+                    border-bottom: 1pt dotted #000 !important;
+                    padding: 2px 0 !important;
+                }
+
+                /* OMR Sheet Header & Candidate Table */
+                .doc-preview-container table.omr-header-table,
+                .doc-preview-container table.omr-header-table td,
+                .doc-preview-container table.omr-header-table p {
+                    border: none !important;
+                    text-align: center !important;
+                    vertical-align: middle !important;
+                }
+                .doc-preview-container table.omr-candidate-table,
+                .doc-preview-container table.omr-candidate-table td:not(.omr-exam-code-cell) {
+                    border: none !important;
+                    text-align: left !important;
+                    vertical-align: middle !important;
+                }
+                .doc-preview-container td.omr-exam-code-cell {
+                    border: 1.5px solid #000 !important;
+                    text-align: center !important;
+                    vertical-align: middle !important;
+                    padding: 4px 10px !important;
+                    font-weight: bold !important;
+                    white-space: nowrap !important;
+                }
+
+                /* Fixed-layout Part I Student & Key Answer Grids (max 10 cols, 14%-15% label col, nowrap) */
+                .doc-preview-container table.student-answer-grid {
+                    table-layout: fixed !important;
+                    width: 100% !important;
+                    border-collapse: collapse !important;
+                    margin: 6pt 0 !important;
+                }
+                .doc-preview-container table.student-answer-grid th,
+                .doc-preview-container table.student-answer-grid td {
+                    text-align: center !important;
+                    vertical-align: middle !important;
+                    padding: 4px 2px !important;
+                    white-space: nowrap !important;
+                    word-break: normal !important;
+                    overflow-wrap: normal !important;
+                }
+                .doc-preview-container table.student-answer-grid th:first-child,
+                .doc-preview-container table.student-answer-grid td:first-child {
+                    width: ${examFormats.directAnswerGrid.labelColWidthPct}% !important;
+                    min-width: ${examFormats.directAnswerGrid.labelColMinWidthPx}px !important;
+                    padding: 4px 6px !important;
+                    font-weight: bold !important;
+                }
+
+                /* OMR 2-Column Matching Table (50%-50%) & True-False List (16px left indent, left aligned) */
+                .doc-preview-container table.omr-matching-table {
+                    table-layout: fixed !important;
+                    width: 100% !important;
+                }
+                .doc-preview-container table.omr-matching-table th {
+                    width: ${examFormats.omr.matchingColWidthPct}% !important;
+                    text-align: center !important;
+                    font-weight: bold !important;
+                }
+                .doc-preview-container table.omr-matching-table td {
+                    width: ${examFormats.omr.matchingColWidthPct}% !important;
+                    text-align: left !important;
+                    vertical-align: top !important;
+                    padding: 4px 8px !important;
+                }
+                .doc-preview-container .omr-tf-item {
+                    margin: 0 0 0 ${examFormats.omr.tfIndentPx}px !important;
+                    text-align: left !important;
+                    line-height: ${effectiveLineHeight} !important;
                 }
 
                 /* Header Text Styling */
@@ -300,30 +793,71 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => 
                 .doc-preview-container h4 { 
                     text-align: center !important; 
                     font-weight: bold !important; 
-                    margin: 10px 0; 
+                    margin: 6pt 0 4pt 0; 
                     text-transform: uppercase; 
+                    line-height: ${effectiveLineHeight} !important;
                 }
                 
                 .doc-preview-container p { 
-                    margin-bottom: 0px; 
+                    margin-top: 0 !important;
+                    margin-bottom: 0 !important; 
                     text-align: justify !important;
-                    line-height: 1.0;
+                    line-height: ${effectiveLineHeight} !important;
                 }
             `}</style>
-            <div 
-                className={`doc-preview-container p-8 shadow-sm border border-slate-100 ${isMatrixOrSpecs ? 'overflow-x-hidden' : 'overflow-x-auto'}`} 
-                dangerouslySetInnerHTML={{ __html: processedContent }} 
-            />
-        </div>
-      );
+        <div
+          ref={previewContainerRef}
+          className={`doc-preview-container ${isMatrixOrSpecs || embeddedInPaper ? 'p-0' : 'p-4 sm:p-8 shadow-sm border border-slate-100 overflow-x-auto'}`}
+          dangerouslySetInnerHTML={{ __html: processedContent }}
+        />
+        {activePortals.map((target) =>
+          createPortal(
+            <ScratchBlockRenderer
+              code={target.code}
+              scale={0.85}
+              inline={target.inline}
+            />,
+            target.el,
+            target.key
+          )
+        )}
+      </div>
+    );
   };
 
-  if (isHtml(processedContent)) {
-      return renderHtmlContent();
+  if (htmlMode) {
+    return renderHtmlContent();
   }
 
-  // ... Fallback for non-HTML (Markdown) ...
-  // Parsing line by line
+  // Fallback for non-HTML (Markdown)
+  const renderMarkdownWithInlineScratch = (text: string, lineKey: string | number) => {
+    const tokenSplit = text.split(/(<span class="scratch-block-mount" data-scratch-idx="\d+" data-inline="(?:true|false)"><\/span>)/g);
+    return tokenSplit.map((chunk, idx) => {
+      const mountMatch = chunk.match(/^<span class="scratch-block-mount" data-scratch-idx="(\d+)" data-inline="(true|false)"><\/span>$/);
+      if (mountMatch) {
+        const scratchIdx = parseInt(mountMatch[1], 10);
+        const item = scratchItems[scratchIdx];
+        if (!item) return null;
+        return (
+          <ScratchBlockRenderer
+            key={`${lineKey}-sb-${idx}`}
+            code={item.code}
+            scale={0.85}
+            inline={item.inline}
+          />
+        );
+      }
+
+      const parts = chunk.split(/(\*\*.*?\*\*)/g);
+      return parts.map((part, i) => {
+        if (part.startsWith('**') && part.endsWith('**')) {
+          return <strong key={`${lineKey}-${idx}-${i}`} className="font-bold text-blue-900">{part.slice(2, -2)}</strong>;
+        }
+        return <span key={`${lineKey}-${idx}-${i}`}>{part}</span>;
+      });
+    });
+  };
+
   const lines = processedContent.split('\n');
   const elements: React.ReactNode[] = [];
   let inCodeBlock = false;
@@ -334,16 +868,26 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => 
     // 1. Handle Code Blocks
     if (line.trim().startsWith('```')) {
       if (inCodeBlock) {
-        elements.push(
-          <div key={`code-${index}`} className="my-4 bg-slate-900 rounded-lg overflow-hidden shadow-sm">
-            <div className="bg-slate-800 px-4 py-1 text-xs text-slate-400 font-mono uppercase tracking-wider border-b border-slate-700">
-              {codeBlockLanguage || 'Code'}
+        if (codeBlockLanguage.toLowerCase() === 'scratch') {
+          elements.push(
+            <ScratchBlockRenderer
+              key={`scratch-code-${index}`}
+              code={codeBlockContent.join('\n')}
+              scale={0.85}
+            />
+          );
+        } else {
+          elements.push(
+            <div key={`code-${index}`} className="my-4 bg-slate-900 rounded-lg overflow-hidden shadow-sm">
+              <div className="bg-slate-800 px-4 py-1 text-xs text-slate-400 font-mono uppercase tracking-wider border-b border-slate-700">
+                {codeBlockLanguage || 'Code'}
+              </div>
+              <pre className="p-4 text-sm text-blue-300 font-mono overflow-x-auto whitespace-pre">
+                {codeBlockContent.join('\n')}
+              </pre>
             </div>
-            <pre className="p-4 text-sm text-blue-300 font-mono overflow-x-auto whitespace-pre">
-              {codeBlockContent.join('\n')}
-            </pre>
-          </div>
-        );
+          );
+        }
         codeBlockContent = [];
         inCodeBlock = false;
       } else {
@@ -371,15 +915,15 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => 
       elements.push(<h3 key={index} className="text-lg font-semibold text-blue-700 mt-4 mb-2">{line.replace('### ', '')}</h3>);
       return;
     }
-    
+
     // Legacy Markdown Table Row (fallback)
     if (line.trim().startsWith('|')) {
-       elements.push(
-          <div key={index} className="font-mono text-xs sm:text-sm whitespace-pre text-slate-700 bg-white border-b border-slate-200 hover:bg-blue-50 px-1 overflow-x-auto">
-            {line}
-          </div>
-       );
-       return;
+      elements.push(
+        <div key={index} className="font-mono text-xs sm:text-sm whitespace-pre text-slate-700 bg-white border-b border-slate-200 hover:bg-blue-50 px-1 overflow-x-auto">
+          {line}
+        </div>
+      );
+      return;
     }
 
     if (line.trim() === '') {
@@ -387,24 +931,18 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs }) => 
       return;
     }
 
-    const parts = line.split(/(\*\*.*?\*\*)/g);
     elements.push(
       <div key={index} className="min-h-[1.5em] mb-1 leading-relaxed text-slate-800 font-sans">
-        {parts.map((part, i) => {
-          if (part.startsWith('**') && part.endsWith('**')) {
-            return <strong key={i} className="font-bold text-blue-900">{part.slice(2, -2)}</strong>;
-          }
-          return <span key={i}>{part}</span>;
-        })}
+        {renderMarkdownWithInlineScratch(line, index)}
       </div>
     );
   });
 
   return (
     <div className="prose prose-slate max-w-none p-6 bg-white h-auto overflow-visible">
-       <div className="text-sm">
-         {elements}
-       </div>
+      <div className="text-sm">
+        {elements}
+      </div>
     </div>
   );
 };

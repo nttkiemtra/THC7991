@@ -69,6 +69,8 @@ export interface QuestionBankItem {
   createdAt: string;
 }
 
+export type ExamAnswerFormat = 'direct' | 'omr-sheet';
+
 export interface InputData {
   subject: string;
   grade: string;
@@ -84,6 +86,16 @@ export interface InputData {
   chapters: Chapter[]; 
   questionConfig: QuestionConfig;
   essayScoreDistribution: EssayScoreDistribution;
+
+  // Exam answer sheet format ('direct' = Mẫu 1, 'omr-sheet' = Mẫu 2 Phiếu chấm trắc nghiệm)
+  examFormat?: ExamAnswerFormat;
+  examCode?: string;
+
+  // New configuration options
+  temperature?: number;
+  equationFormat?: string;
+  useTikZ?: boolean;
+  tikzRetries?: number;
 }
 
 export interface GenerationState {

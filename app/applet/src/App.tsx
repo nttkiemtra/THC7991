@@ -449,6 +449,12 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState(false);
   const [toasts, setToasts] = useState<any[]>([]);
 
+  // Cấu hình đề thi & AI mới
+  const [temperature, setTemperature] = useState<number>(0.6);
+  const [equationFormat, setEquationFormat] = useState<string>('MathType (OLE) — sửa được bằng MathType');
+  const [useTikZ, setUseTikZ] = useState<boolean>(false);
+  const [tikzRetries, setTikzRetries] = useState<number>(2);
+
   // UX State mới bổ sung
   const [zoomScale, setZoomScale] = useState(100); // Đơn vị %
   const [showSolutions, setShowSolutions] = useState(true);
@@ -599,7 +605,15 @@ export default function App() {
       const res = await fetch('/api/generate-exam', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ userPrompt: aiPrompt, matrix: examData.matrix, difficulty: aiDifficulty })
+        body: JSON.stringify({ 
+          userPrompt: aiPrompt, 
+          matrix: examData.matrix, 
+          difficulty: aiDifficulty,
+          temperature,
+          equationFormat,
+          useTikZ,
+          tikzRetries
+        })
       });
       const data = await res.json();
       if (res.ok && data.sections) {
@@ -625,7 +639,13 @@ export default function App() {
           left: [examData.headerConfig.school, examData.headerConfig.class, examData.headerConfig.student],
           center: [examData.headerConfig.examTitle, examData.headerConfig.subject, examData.headerConfig.time]
         },
-        settings: { includeScoreTable: examData.includeScoreTable, includeMatrix: examData.includeMatrix, matrix: examData.matrix },
+        equationFormat,
+        settings: { 
+          includeScoreTable: examData.includeScoreTable, 
+          includeMatrix: examData.includeMatrix, 
+          matrix: examData.matrix,
+          equationFormat 
+        },
         sections: examData.sections
       };
       const response = await fetch('/api/generate-docx', {
@@ -1609,6 +1629,100 @@ export default function App() {
                         {dif}
                       </button>
                     ))}
+                  </div>
+                </div>
+
+                {/* ADVANCED EXAM & AI CONFIGURATION */}
+                <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5 text-left">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                    <span className="text-sm font-extrabold text-slate-800 flex items-center gap-2">
+                      <Sliders className="w-4 h-4 text-indigo-600" />
+                      Cài đặt đề thi & Trí tuệ nhân tạo (AI)
+                    </span>
+                    <span className="text-xs text-indigo-600 bg-indigo-50 font-semibold px-2.5 py-0.5 rounded-full">
+                      Tùy chọn nâng cao
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {/* Temperature Slider */}
+                    <div className="space-y-2">
+                      <div className="flex justify-between items-center">
+                        <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                          Độ sáng tạo (Temperature)
+                        </label>
+                        <span className="text-xs font-black text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-200">
+                          {temperature.toFixed(1)}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="0.0"
+                        max="1.0"
+                        step="0.1"
+                        value={temperature}
+                        onChange={(e) => setTemperature(parseFloat(e.target.value))}
+                        className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-indigo-600"
+                      />
+                      <div className="flex justify-between text-[10px] text-slate-400 font-medium">
+                        <span>0.0 (Chính xác, bám sát)</span>
+                        <span>0.6 (Mặc định)</span>
+                        <span>1.0 (Sáng tạo cao)</span>
+                      </div>
+                    </div>
+
+                    {/* Equation Format Dropdown */}
+                    <div className="space-y-2">
+                      <label className="block text-xs font-bold text-slate-700">
+                        Định dạng công thức toán học
+                      </label>
+                      <select
+                        value={equationFormat}
+                        onChange={(e) => setEquationFormat(e.target.value)}
+                        className="w-full border border-slate-300 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-700 bg-slate-50 focus:bg-white focus:ring-2 focus:ring-indigo-500 outline-none cursor-pointer transition-all"
+                      >
+                        <option value="MathType (OLE) — sửa được bằng MathType">
+                          MathType (OLE) — sửa được bằng MathType
+                        </option>
+                        <option value="Equation của Word (OMML)">
+                          Equation của Word (OMML)
+                        </option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* TikZ Checkbox and Retries */}
+                  <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-3">
+                      <input
+                        type="checkbox"
+                        id="useTikZCheckWizard"
+                        checked={useTikZ}
+                        onChange={(e) => setUseTikZ(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                      />
+                      <label
+                        htmlFor="useTikZCheckWizard"
+                        className="text-xs font-bold text-slate-700 cursor-pointer select-none"
+                      >
+                        Tự vẽ hình bằng TikZ khi câu hỏi cần hình
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2.5 self-start sm:self-auto">
+                      <label className="text-xs font-medium text-slate-600 whitespace-nowrap">
+                        Số lần thử lại khi hình lỗi:
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={10}
+                        value={tikzRetries}
+                        onChange={(e) => setTikzRetries(parseInt(e.target.value) || 0)}
+                        disabled={!useTikZ}
+                        className="w-16 border border-slate-300 rounded-lg px-2 py-1 text-xs font-bold text-slate-800 text-center focus:ring-2 focus:ring-indigo-500 outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                      />
+                    </div>
                   </div>
                 </div>
 

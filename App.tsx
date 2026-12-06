@@ -10,19 +10,51 @@ import {
   QuestionBankItem,
   VisualConfig,
   ExamError,
+  ExamAnswerFormat,
 } from "./types";
 import StepIndicator from "./components/StepIndicator";
 import Button from "./components/Button";
-import MarkdownView, { preprocessScratchMarkdown } from "./components/MarkdownView";
-import HelpModal from "./components/HelpModal";
-import QuestionBankModal from "./components/QuestionBankModal";
+import MarkdownView, {
+  preprocessScratchMarkdown,
+  normalizeLandscapeTableHtml,
+  buildLandscapeColgroupHtml,
+} from "./components/MarkdownView";
 import {
+  exportExamHtmlToDocxBlob,
+  exportLandscapeHtmlToDocxBlob,
+} from "./utils/wordDocxExporter";
+import {
+  DOCUMENT_FORMAT_SSOT,
+  buildExcelColumnWidths,
+  getDefaultVisualConfig,
+} from "./utils/documentFormatConfig";
+import { applyExamAnswerFormat } from "./utils/examFormatTransformer";
+import {
+  getActiveQuestionTypes,
+  QUESTION_TYPE_META,
+} from "./utils/questionTypeUtils";
+import {
+  LEGACY_SCRATCH_FENCE_REGEX,
+  SCRATCH_TAG_REGEX,
+  scratchCodeToPngBuffer,
+} from "./utils/scratchblocksHelper";
+import HelpModal from "./components/HelpModal";
+import SettingsModal from "./components/SettingsModal";
+import QuestionBankModal from "./components/QuestionBankModal";
+import GeneralInfoSection, {
+  extractGradeNumber,
+  getSuggestedDurationForExamType,
+  normalizeExamTypeLabel,
+} from "./components/GeneralInfoSection";
+import {
+  AI_MODE_OPTIONS,
+  DEFAULT_AI_MODE,
+  normalizeAIMode,
   generateStep1Matrix,
   generateStep2Specs,
   generateStep3Exam,
   extractInfoFromDocuments,
   convertMatrixFileToHtml,
-  configureGenAI,
 } from "./services/geminiService";
 import {
   ArrowRight,
@@ -36,6 +68,7 @@ import {
   CheckCircle2,
   Target,
   ChevronDown,
+  ChevronUp,
   ChevronRight,
   Filter,
   FileUp,
@@ -44,7 +77,6 @@ import {
   Pencil,
   Save,
   X,
-  Key,
   LogOut,
   FileSignature,
   Split,
@@ -52,6 +84,8 @@ import {
   Calculator,
   RefreshCw,
   HelpCircle,
+  Settings,
+  Sliders,
   Archive,
   Plus,
   Minus,
@@ -74,6 +108,9 @@ import {
   Image as ImageIcon,
   Sigma,
   Table,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -104,42 +141,54 @@ import JSZip from "jszip";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
 
-const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; width:100%; min-width:1200px; font-family:'Times New Roman'; font-size:11pt;">
+const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">
+  <colgroup>
+    <col style="width:3%;" />
+    <col style="width:13%;" />
+    <col style="width:15.6%;" />
+    <col style="width:3.3%;" /><col style="width:3.3%;" /><col style="width:3.3%;" />
+    <col style="width:3.3%;" /><col style="width:3.3%;" /><col style="width:3.3%;" />
+    <col style="width:3.3%;" /><col style="width:3.3%;" /><col style="width:3.3%;" />
+    <col style="width:3.3%;" /><col style="width:3.3%;" /><col style="width:3.3%;" />
+    <col style="width:3.3%;" /><col style="width:3.3%;" /><col style="width:3.3%;" />
+    <col style="width:3.8%;" /><col style="width:3.8%;" /><col style="width:3.8%;" />
+    <col style="width:7.5%;" />
+  </colgroup>
   <thead>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:3%;">TT</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:15%;">Chủ đề</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:15%;">Nội dung/Đơn vị kiến thức</th>
+      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; white-space:nowrap;">TT</th>
+      <th rowspan="3" style="padding:4px; border:1px solid #000;">Chủ đề</th>
+      <th rowspan="3" style="padding:4px; border:1px solid #000;">Nội dung/Đơn vị kiến thức</th>
       <th colspan="15" style="padding:4px; border:1px solid #000;">Mức độ nhận thức</th>
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Tổng</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:6%;">Tỉ lệ % điểm</th>
+      <th colspan="3" style="padding:3px 2px; border:1px solid #000; white-space:nowrap;">Tổng</th>
+      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; white-space:nowrap;">Tỉ lệ % điểm</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Dạng I<br>(Trắc nghiệm)</th>
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Dạng II<br>(Đúng/Sai)</th>
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Dạng III<br>(Ghép nối)</th>
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Dạng IV<br>(Điền khuyết)</th>
-      <th colspan="3" style="padding:4px; border:1px solid #000;">Dạng V<br>(Tự luận)</th>
-      <th rowspan="2" style="padding:4px; border:1px solid #000; width:3%;">Biết</th>
-      <th rowspan="2" style="padding:4px; border:1px solid #000; width:3%;">Hiểu</th>
-      <th rowspan="2" style="padding:4px; border:1px solid #000; width:3%;">VD</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng I<br>(Trắc nghiệm)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng II<br>(Đúng/Sai)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng III<br>(Ghép nối)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng IV<br>(Điền khuyết)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng V<br>(Tự luận)</th>
+      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Biết</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Hiểu</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">VD</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Biết</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Hiểu</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">VD</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Biết</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Hiểu</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">VD</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Biết</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Hiểu</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">VD</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Biết</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">Hiểu</th>
-      <th style="padding:3px; border:1px solid #000; width:3.5%;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
     </tr>
   </thead>
   <tbody>
@@ -165,7 +214,7 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">0.75</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">7.5%</td>
     </tr>
     <tr>
       <td style="padding:4px; border:1px solid #000;">Bài 9a. Tạo đầu trang, chân trang</td>
@@ -186,13 +235,14 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">2</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1.5</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">15%</td>
     </tr>
     <tr>
       <td style="padding:4px; border:1px solid #000;">Bài 10a. Định dạng nâng cao trang chiếu</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C3</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C7</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
@@ -205,18 +255,16 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">2</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1.5</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">15%</td>
     </tr>
     <tr>
       <td style="padding:4px; border:1px solid #000;">Bài 11a. Sử dụng bản mẫu trang chiếu</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C10</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C13*</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
@@ -228,10 +276,11 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1.25</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">12.5%</td>
     </tr>
     <tr>
       <td rowspan="3" style="text-align:center; padding:4px; border:1px solid #000; vertical-align:middle;">2</td>
@@ -250,13 +299,16 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">2</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1.5</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">15%</td>
     </tr>
     <tr>
       <td style="padding:4px; border:1px solid #000;">Bài 13. Biểu diễn dữ liệu</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C11</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
@@ -271,11 +323,10 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C17 (1.0đ)</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">1</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">1.25</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">12.5%</td>
     </tr>
     <tr>
       <td style="padding:4px; border:1px solid #000;">Bài 14. Cấu trúc điều khiển (Scratch)</td>
@@ -294,10 +345,10 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">C18 (2.0đ)</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;"></td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">0</td>
       <td style="text-align:center; padding:4px; border:1px solid #000;">2</td>
-      <td style="text-align:center; padding:4px; border:1px solid #000;">2.25</td>
+      <td style="text-align:center; padding:4px; border:1px solid #000;">22.5%</td>
     </tr>
     <tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
       <td colspan="3" style="padding:6px; border:1px solid #000; text-align:right;">Tổng số câu</td>
@@ -316,9 +367,9 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
       <td style="padding:4px; border:1px solid #000;">0</td>
       <td style="padding:4px; border:1px solid #000;">1</td>
       <td style="padding:4px; border:1px solid #000;">1</td>
+      <td style="padding:4px; border:1px solid #000;">6</td>
       <td style="padding:4px; border:1px solid #000;">7</td>
-      <td style="padding:4px; border:1px solid #000;">7</td>
-      <td style="padding:4px; border:1px solid #000;">4</td>
+      <td style="padding:4px; border:1px solid #000;">5</td>
       <td style="padding:4px; border:1px solid #000;">18</td>
     </tr>
     <tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
@@ -348,31 +399,49 @@ const SAMPLE_MATRIX_HTML = `<table border="1" style="border-collapse:collapse; w
   </tbody>
 </table>`;
 
-const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; width:100%; min-width:1200px; font-family:'Times New Roman'; font-size:11pt;">
+const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">
+  <colgroup>
+    <col style="width:3%;" />
+    <col style="width:9%;" />
+    <col style="width:9.5%;" />
+    <col style="width:35%;" />
+    <col style="width:2.9%;" /><col style="width:2.9%;" /><col style="width:2.9%;" />
+    <col style="width:2.9%;" /><col style="width:2.9%;" /><col style="width:2.9%;" />
+    <col style="width:2.9%;" /><col style="width:2.9%;" /><col style="width:2.9%;" />
+    <col style="width:2.9%;" /><col style="width:2.9%;" /><col style="width:2.9%;" />
+    <col style="width:2.9%;" /><col style="width:2.9%;" /><col style="width:2.9%;" />
+  </colgroup>
   <thead>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th rowspan="2" style="padding:8px; border:1px solid #000; width:3%;">TT</th>
-      <th rowspan="2" style="padding:8px; border:1px solid #000; width:12%;">Chủ đề</th>
-      <th rowspan="2" style="padding:8px; border:1px solid #000; width:12%;">Nội dung/Đơn vị kiến thức</th>
-      <th rowspan="2" style="padding:8px; border:1px solid #000; width:25%;">Mức độ kiểm tra, đánh giá</th>
-      <th colspan="15" style="padding:8px; border:1px solid #000;">Số câu hỏi theo mức độ nhận thức</th>
+      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; white-space:nowrap;">TT</th>
+      <th rowspan="3" style="padding:4px; border:1px solid #000;">Chủ đề</th>
+      <th rowspan="3" style="padding:4px; border:1px solid #000;">Nội dung/Đơn vị kiến thức</th>
+      <th rowspan="3" style="padding:4px; border:1px solid #000;">Mức độ kiểm tra, đánh giá</th>
+      <th colspan="15" style="padding:4px; border:1px solid #000;">Số câu hỏi theo mức độ nhận thức</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Biết</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Hiểu</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">VD</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Biết</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Hiểu</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">VD</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Biết</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Hiểu</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">VD</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Biết</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Hiểu</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">VD</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Biết</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">Hiểu</th>
-      <th style="padding:4px; border:1px solid #000; width:3.3%;">VD</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng I<br>(Trắc nghiệm)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng II<br>(Đúng/Sai)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng III<br>(Ghép nối)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng IV<br>(Điền khuyết)</th>
+      <th colspan="3" style="padding:3px; border:1px solid #000;">Dạng V<br>(Tự luận)</th>
+    </tr>
+    <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Biết</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">Hiểu</th>
+      <th style="padding:3px 1px; border:1px solid #000; white-space:nowrap;">VD</th>
     </tr>
   </thead>
   <tbody>
@@ -437,8 +506,8 @@ const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; wi
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
-      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C15*</td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
+      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C15*</td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
@@ -457,8 +526,8 @@ const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; wi
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C10</td>
-      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C13*</td>
+      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
@@ -503,6 +572,7 @@ const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; wi
         <strong>Vận dụng:</strong> Thực hiện khai báo biến và gán giá trị cho biến trong các tình huống lập trình cụ thể.
       </td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
+      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C11</td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
@@ -515,7 +585,6 @@ const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; wi
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;">C17 (1.0đ)</td>
-      <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
       <td style="text-align:center; padding:6px; border:1px solid #000; vertical-align:middle;"></td>
     </tr>
     <tr>
@@ -670,13 +739,12 @@ const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
 
-  // -- Legacy Auth (Gemini Key) --
-  const [apiKey, setApiKey] = useState("");
-  const [isKeyConfigured, setIsKeyConfigured] = useState(false);
-  const [rememberKey, setRememberKey] = useState(true);
-
   // -- Help Modal State --
   const [showHelp, setShowHelp] = useState(false);
+
+  // -- AI Model Settings State --
+  const [aiModel, setAiModel] = useState<string>(DEFAULT_AI_MODE);
+  const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
 
   // -- Saved Exams State --
   const [savedExams, setSavedExams] = useState<SavedExam[]>([]);
@@ -762,9 +830,9 @@ const App: React.FC = () => {
   // -- Data State --
   const [inputData, setInputData] = useState<InputData>({
     subject: "",
-    grade: "",
+    grade: "8",
     duration: 45,
-    examType: "Giữa kỳ 1",
+    examType: "Kiểm tra Giữa kì I",
     topics: "",
     additionalNotes: "",
     chapters: [],
@@ -780,7 +848,21 @@ const App: React.FC = () => {
       hieu: [],
       van_dung: [1.5, 1.5], // Default for 2 VD questions
     },
+    temperature: 0.6,
+    equationFormat: "MathType (OLE) — sửa được bằng MathType",
+    useTikZ: false,
+    tikzRetries: 2,
+    examFormat: "direct",
+    examCode: "101",
   });
+
+  // -- Exam & AI Configuration States --
+  const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
+  const [isManualDuration, setIsManualDuration] = useState(false);
+  const [temperature, setTemperature] = useState<number>(0.6);
+  const [equationFormat, setEquationFormat] = useState<string>("MathType (OLE) — sửa được bằng MathType");
+  const [useTikZ, setUseTikZ] = useState<boolean>(false);
+  const [tikzRetries, setTikzRetries] = useState<number>(2);
 
   // -- UI State --
   const [selectedLessonIds, setSelectedLessonIds] = useState<Set<string>>(
@@ -790,10 +872,22 @@ const App: React.FC = () => {
     new Set(),
   );
 
-  // -- Editing State --
+  // -- Editing & A4 Landscape Paper Zoom State --
+  const A4_LANDSCAPE_WIDTH_PX = DOCUMENT_FORMAT_SSOT.landscape.widthPx; // 297mm @ 96dpi
+  const A4_LANDSCAPE_MIN_HEIGHT_PX = DOCUMENT_FORMAT_SSOT.landscape.minHeightPx; // 210mm @ 96dpi
   const [isEditing, setIsEditing] = useState(false);
   const [editValue, setEditValue] = useState("");
   const editorRef = useRef<HTMLDivElement>(null);
+  const paperViewportRef = useRef<HTMLDivElement>(null);
+  const paperSurfaceRef = useRef<HTMLDivElement>(null);
+  const [paperZoomMode, setPaperZoomMode] = useState<"fit" | "manual">("fit");
+  const [paperManualZoom, setPaperManualZoom] = useState<number>(1);
+  const [paperFitZoom, setPaperFitZoom] = useState<number>(1);
+  const [paperUnscaledHeight, setPaperUnscaledHeight] = useState<number>(
+    A4_LANDSCAPE_MIN_HEIGHT_PX,
+  );
+  const effectivePaperZoom =
+    paperZoomMode === "fit" ? paperFitZoom : paperManualZoom;
 
   const [genState, setGenState] = useState<GenerationState>({
     matrix: "",
@@ -803,14 +897,9 @@ const App: React.FC = () => {
     error: null,
   });
 
-  const [visualConfig, setVisualConfig] = useState<VisualConfig>({
-    fontFamily: "'Times New Roman', serif",
-    fontSize: "14pt",
-    lineHeight: "1.2",
-    margins: { top: 2, bottom: 2, left: 3, right: 1.5 },
-    primaryColor: "#000000",
-    headerStyle: "standard",
-  });
+  const [visualConfig, setVisualConfig] = useState<VisualConfig>(() =>
+    getDefaultVisualConfig(),
+  );
 
   const [errorReport, setErrorReport] = useState<ExamError[]>([]);
 
@@ -831,48 +920,83 @@ const App: React.FC = () => {
     }
   }, [successMessage]);
 
-  // Background error scanner
+  // Background error scanner (synchronized with inputData.questionConfig)
   useEffect(() => {
     if (currentStep === AppStep.EXAM && (genState.exam || isEditing)) {
       const content = isEditing ? editValue : genState.exam;
       const timeoutId = setTimeout(() => {
         const errors: ExamError[] = [];
+        const q = inputData.questionConfig;
+        const expectedTotal =
+          q.type1.biet + q.type1.hieu + q.type1.van_dung +
+          q.type2.biet + q.type2.hieu + q.type2.van_dung +
+          q.type3.biet + q.type3.hieu + q.type3.van_dung +
+          q.type4.biet + q.type4.hieu + q.type4.van_dung +
+          q.essay.biet + q.essay.hieu + q.essay.van_dung;
 
-        // 1. Check Total Score
-        if (!content.includes("10.0")) {
+        const keyIdx = content.search(/HƯỚNG DẪN CHẤM/i);
+        const examOnlyPart = keyIdx !== -1 ? content.substring(0, keyIdx) : content;
+
+        // 1. Check Total Score & Answer Key presence
+        if (!content.includes("10.0") && !content.includes("10 điểm")) {
           errors.push({
             id: "total-score",
             type: "scoring",
             severity: "high",
-            message: "Thiếu thông tin tổng điểm 10.0 trong đề thi.",
+            message: "Thiếu thông tin tổng điểm 10.0 trong đề thi/thang điểm.",
             suggestedFix:
-              'Thêm "Tổng điểm: 10.0" vào phần tiêu đề hoặc cuối đề.',
+              'Thêm "Tổng điểm: 10.0" vào phần hướng dẫn chấm.',
+          });
+        }
+        if (keyIdx === -1) {
+          errors.push({
+            id: "missing-answer-key",
+            type: "content",
+            severity: "high",
+            message: 'Thiếu phần "HƯỚNG DẪN CHẤM" ở cuối đề thi.',
+            suggestedFix: "Bấm 'Tạo lại Đề thi' để AI bổ sung thang điểm.",
           });
         }
 
-        // 2. Check for Inconsistent Scoring Patterns
-        const partsCount = (content.match(/PHẦN [I|V]+/g) || []).length;
-        if (partsCount < 3) {
+        // 2. Check configured active parts exist sequentially & question count matches config
+        const activeTypesForCheck = getActiveQuestionTypes(q);
+        const expectedParts = activeTypesForCheck.map((t) => t.phanLabel);
+
+        const missingParts = expectedParts.filter(
+          (p) => !new RegExp(`${p}\\b`, "i").test(examOnlyPart)
+        );
+        if (missingParts.length > 0) {
           errors.push({
             id: "structure-consistency",
             type: "content",
             severity: "medium",
-            message:
-              "Cấu trúc đề thi có vẻ không đầy đủ (Thiếu các phần I, II, III...).",
-            suggestedFix: "Tạo lại đề thi hoặc kiểm tra lại bảng đặc tả.",
+            message: `Thiếu mục đã cấu hình: ${missingParts.join(", ")}.`,
+            suggestedFix: "Kiểm tra lại Bảng đặc tả hoặc bấm 'Tạo lại Đề thi'.",
           });
         }
 
-        // 3. Check for formatting markers or placeholders
-        if (content.match(/\[.*?\]|\{.*?\}|___/)) {
+        const plainExamText = examOnlyPart.replace(/<[^>]+>/g, " ");
+        const qMatches = plainExamText.match(/(?:^|\s)Câu\s+\d+\s*[.:]/gi) || [];
+        if (expectedTotal > 0 && qMatches.length !== expectedTotal) {
+          errors.push({
+            id: "question-count-mismatch",
+            type: "scoring",
+            severity: "high",
+            message: `Số câu phát hiện trong đề (${qMatches.length}) chưa khớp cấu hình (${expectedTotal} câu).`,
+            suggestedFix: "Kiểm tra lại đánh số Câu 1..N hoặc bấm 'Tạo lại Đề thi'.",
+          });
+        }
+
+        // 3. Check for unfilled dot/bracket placeholders in visible text
+        if (/\[\s*Nội dung|\{\s*Nội dung|\.{5,}/i.test(plainExamText)) {
           errors.push({
             id: "placeholders-found",
             type: "formatting",
             severity: "low",
             message:
-              "Phát hiện các ký hiệu giữ chỗ hoặc khoảng trống chưa điền.",
+              "Phát hiện ký hiệu giữ chỗ hoặc dấu chấm chưa được chuẩn hóa.",
             suggestedFix:
-              "Kiểm tra và thay thế các ký hiệu [...] hoặc {...} bằng nội dung thật.",
+              "Kiểm tra lại nội dung và xóa các ký hiệu giữ chỗ nếu có.",
           });
         }
 
@@ -906,23 +1030,15 @@ const App: React.FC = () => {
     editValue,
     isEditing,
     inputData.referenceFiles,
+    inputData.questionConfig,
   ]);
 
   const [isAnalyzingFile, setIsAnalyzingFile] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const matrixUploadRef = useRef<HTMLInputElement>(null);
   const matrixDirectUploadRef = useRef<HTMLInputElement>(null);
-
-  // Load Gemini Key from localStorage (Legacy)
-  useEffect(() => {
-    const savedKey = localStorage.getItem("GEMINI_API_KEY");
-    if (savedKey) {
-      configureGenAI(savedKey);
-      setApiKey(savedKey);
-      setIsKeyConfigured(true);
-    }
-  }, []);
 
   // --- Effect to handle Edit Mode vs Loading ---
   useEffect(() => {
@@ -931,52 +1047,100 @@ const App: React.FC = () => {
     }
   }, [genState.isLoading]);
 
-  const handleSaveKey = () => {
-    if (!apiKey.trim()) return;
-    configureGenAI(apiKey);
-    if (rememberKey) {
-      localStorage.setItem("GEMINI_API_KEY", apiKey);
-    } else {
-      localStorage.removeItem("GEMINI_API_KEY");
-    }
-    setIsKeyConfigured(true);
-  };
+  // --- Track A4 Landscape viewport width (Fit mode) & unscaled paper height ---
+  useEffect(() => {
+    const isLandscapeStep =
+      currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS;
+    if (!isLandscapeStep) return;
 
-  const handleLogout = () => {
-    setIsKeyConfigured(false);
-    setApiKey("");
-    localStorage.removeItem("GEMINI_API_KEY");
-    window.location.reload();
-  };
+    const updateDimensions = () => {
+      if (paperViewportRef.current) {
+        const availableWidth = Math.max(
+          320,
+          paperViewportRef.current.clientWidth - 48,
+        );
+        const fitRatio = Math.min(
+          1,
+          Math.max(0.5, Math.floor((availableWidth / A4_LANDSCAPE_WIDTH_PX) * 100) / 100),
+        );
+        setPaperFitZoom(fitRatio);
+      }
+      if (paperSurfaceRef.current) {
+        setPaperUnscaledHeight(
+          Math.max(
+            A4_LANDSCAPE_MIN_HEIGHT_PX,
+            paperSurfaceRef.current.offsetHeight,
+          ),
+        );
+      }
+    };
+
+    updateDimensions();
+    const observer =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(() => updateDimensions())
+        : null;
+
+    if (observer && paperViewportRef.current) {
+      observer.observe(paperViewportRef.current);
+    }
+    if (observer && paperSurfaceRef.current) {
+      observer.observe(paperSurfaceRef.current);
+    }
+    window.addEventListener("resize", updateDimensions);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updateDimensions);
+    };
+  }, [currentStep, isEditing, genState.matrix, genState.specs, editValue]);
 
   // --- Helpers ---
 
   const applySmartFilter = (type: string, chapters: Chapter[]) => {
-    const lowerType = type.toLowerCase();
+    const lowerType = type.toLowerCase().trim();
     let startWeek = 0;
     let endWeek = 100;
 
     if (
+      lowerType.includes("giữa kì i") ||
       lowerType.includes("giữa kỳ 1") ||
-      lowerType.includes("giữa học kỳ 1")
+      lowerType.includes("giữa học kỳ 1") ||
+      lowerType.includes("giữa học kì i")
     ) {
-      startWeek = 1;
-      endWeek = 9; // Approx
+      if (!lowerType.includes("ii") && !lowerType.includes("2")) {
+        startWeek = 1;
+        endWeek = 9;
+      } else {
+        startWeek = 19;
+        endWeek = 27;
+      }
     } else if (
+      lowerType.includes("cuối kì i") ||
       lowerType.includes("cuối kỳ 1") ||
-      lowerType.includes("cuối học kỳ 1")
+      lowerType.includes("cuối học kỳ 1") ||
+      lowerType.includes("cuối học kì i")
     ) {
-      startWeek = 1;
-      endWeek = 18;
+      if (!lowerType.includes("ii") && !lowerType.includes("2")) {
+        startWeek = 1;
+        endWeek = 18;
+      } else {
+        startWeek = 19;
+        endWeek = 35;
+      }
     } else if (
+      lowerType.includes("giữa kì ii") ||
       lowerType.includes("giữa kỳ 2") ||
-      lowerType.includes("giữa học kỳ 2")
+      lowerType.includes("giữa học kỳ 2") ||
+      lowerType.includes("giữa học kì ii")
     ) {
       startWeek = 19;
       endWeek = 27;
     } else if (
+      lowerType.includes("cuối kì ii") ||
       lowerType.includes("cuối kỳ 2") ||
-      lowerType.includes("cuối học kỳ 2")
+      lowerType.includes("cuối học kỳ 2") ||
+      lowerType.includes("cuối học kì ii")
     ) {
       startWeek = 19;
       endWeek = 35;
@@ -988,12 +1152,9 @@ const App: React.FC = () => {
     chapters.forEach((chap) => {
       let hasSelectedLesson = false;
       chap.lessons.forEach((lesson) => {
-        // If lesson has week info, check range. If not, default to include if logic is vague.
-        // Assuming strict filter if weeks exist
         const lStart = lesson.weekStart || 0;
         const lEnd = lesson.weekEnd || 100;
 
-        // Check overlap: start1 <= end2 && start2 <= end1
         if (lStart <= endWeek && lEnd >= startWeek) {
           newSelected.add(lesson.id);
           hasSelectedLesson = true;
@@ -1063,34 +1224,68 @@ const App: React.FC = () => {
     };
   }, [inputData.questionConfig, inputData.essayScoreDistribution]);
 
+  const displayedExamHtml = useMemo(() => {
+    if (!genState.exam) return "";
+    return applyExamAnswerFormat(
+      genState.exam,
+      inputData.examFormat || "direct",
+      {
+        examType: inputData.examType,
+        subject: inputData.subject,
+        duration: inputData.duration,
+        examCode: inputData.examCode,
+      },
+    );
+  }, [
+    genState.exam,
+    inputData.examFormat,
+    inputData.examType,
+    inputData.subject,
+    inputData.duration,
+    inputData.examCode,
+  ]);
+
   // --- Handlers ---
 
-  const handleInputChange = (
-    e: React.ChangeEvent<
-      HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement
-    >,
-  ) => {
-    const { name, value } = e.target;
-
-    if (name === "examType") {
-      let newDuration = inputData.duration;
-      if (value.includes("15 phút")) newDuration = 15;
-      else if (value.includes("45 phút")) newDuration = 45;
-      else if (value.includes("Giữa") || value.includes("Cuối"))
-        newDuration = 60;
-
-      setInputData((prev) => ({
-        ...prev,
-        [name]: value,
-        duration: newDuration,
-      }));
-
-      // Auto-filter topics when exam type changes
-      if (inputData.chapters.length > 0) {
-        applySmartFilter(value, inputData.chapters);
+  const handleSubjectChange = (nextSubject: string) => {
+    setInputData((prev) => {
+      let nextDuration = prev.duration;
+      if (!isManualDuration) {
+        const suggested = getSuggestedDurationForExamType(prev.examType, nextSubject);
+        if (suggested !== null) {
+          nextDuration = suggested;
+        }
       }
-    } else {
-      setInputData((prev) => ({ ...prev, [name]: value }));
+      return {
+        ...prev,
+        subject: nextSubject,
+        duration: nextDuration,
+      };
+    });
+  };
+
+  const handleGradeChange = (nextGrade: string) => {
+    setInputData((prev) => ({ ...prev, grade: nextGrade }));
+  };
+
+  const handleDurationChange = (nextDuration: number) => {
+    setIsManualDuration(true);
+    setInputData((prev) => ({ ...prev, duration: nextDuration }));
+  };
+
+  const handleExamTypeChange = (nextExamType: string) => {
+    const normalized = normalizeExamTypeLabel(nextExamType);
+    const suggested = getSuggestedDurationForExamType(normalized, inputData.subject);
+    setIsManualDuration(false);
+
+    setInputData((prev) => ({
+      ...prev,
+      examType: normalized,
+      duration: suggested !== null ? suggested : prev.duration,
+    }));
+
+    if (inputData.chapters.length > 0) {
+      applySmartFilter(normalized, inputData.chapters);
     }
   };
 
@@ -1261,11 +1456,17 @@ const App: React.FC = () => {
       newDist.biet.reduce((a, b) => a + b, 0) +
       newDist.hieu.reduce((a, b) => a + b, 0) +
       newDist.van_dung.reduce((a, b) => a + b, 0);
-    if (currentTotal !== 3.0) {
+    if (Math.abs(currentTotal - 3.0) > 0.001) {
       const diff = 3.0 - currentTotal;
-      if (q.van_dung > 0) newDist.van_dung[newDist.van_dung.length - 1] += diff;
-      else if (q.hieu > 0) newDist.hieu[newDist.hieu.length - 1] += diff;
-      else if (q.biet > 0) newDist.biet[newDist.biet.length - 1] += diff;
+      if (q.van_dung > 0)
+        newDist.van_dung[newDist.van_dung.length - 1] =
+          Math.round((newDist.van_dung[newDist.van_dung.length - 1] + diff) * 100) / 100;
+      else if (q.hieu > 0)
+        newDist.hieu[newDist.hieu.length - 1] =
+          Math.round((newDist.hieu[newDist.hieu.length - 1] + diff) * 100) / 100;
+      else if (q.biet > 0)
+        newDist.biet[newDist.biet.length - 1] =
+          Math.round((newDist.biet[newDist.biet.length - 1] + diff) * 100) / 100;
     }
 
     setInputData((prev) => ({ ...prev, essayScoreDistribution: newDist }));
@@ -1376,6 +1577,8 @@ const App: React.FC = () => {
       ...prev,
       subject: exam.subject,
       grade: exam.grade,
+      examFormat: prev.examFormat || "direct",
+      examCode: prev.examCode || "101",
     }));
     setCurrentStep(AppStep.EXAM);
     setCompletedSteps(3);
@@ -1464,29 +1667,70 @@ const App: React.FC = () => {
     }));
   };
 
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []) as File[];
-    if (files.length === 0) return;
+  const getMimeTypeFromExtension = (filename: string): string => {
+    const ext = filename.split(".").pop()?.toLowerCase();
+    if (ext === "pdf") return "application/pdf";
+    if (ext === "docx") return "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    if (ext === "doc") return "application/msword";
+    if (ext === "xlsx") return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    if (ext === "xls") return "application/vnd.ms-excel";
+    if (["jpg", "jpeg", "png", "webp", "gif"].includes(ext || "")) return "image/jpeg";
+    return "text/plain";
+  };
 
-    const totalSize = files.reduce((acc, f) => acc + f.size, 0);
-    if (totalSize > MAX_FILE_SIZE * 2) {
-      // Allow up to 20MB total for multiple files
+  const processFiles = async (newFiles: File[]) => {
+    if (newFiles.length === 0) return;
+
+    const currentUploaded = inputData.referenceFiles || [];
+    const currentSize = currentUploaded.reduce((acc, f) => acc + (f.base64.length * 0.75), 0);
+    const newFilesSize = newFiles.reduce((acc, f) => acc + f.size, 0);
+
+    if (currentSize + newFilesSize > MAX_FILE_SIZE * 2) {
       setGenState((prev) => ({
         ...prev,
-        error: `Tổng dung lượng file quá lớn. Vui lòng chọn các file dưới 20MB.`,
+        error: `Tổng dung lượng file quá lớn. Vui lòng chọn các file sao cho tổng dung lượng dưới 20MB.`,
       }));
       if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
     setIsAnalyzingFile(true);
-    setUploadedFileName(
-      files.length === 1 ? (files[0] as File).name : `${files.length} tài liệu`,
-    );
     setGenState((prev) => ({ ...prev, error: null }));
 
     try {
-      const extracted = await extractInfoFromDocuments(files);
+      // Convert new files to base64 format
+      const convertedNewFiles = await Promise.all(
+        newFiles.map(async (file) => {
+          const reader = new FileReader();
+          const base64Promise = new Promise<string>((resolve, reject) => {
+            reader.onload = (e) => {
+              const result = e.target?.result as string;
+              if (result) {
+                resolve(result.split(",")[1]);
+              } else {
+                reject(new Error(`Lỗi đọc file ${file.name}`));
+              }
+            };
+            reader.onerror = () => reject(new Error(`Lỗi đọc file ${file.name}`));
+            reader.readAsDataURL(file);
+          });
+          const base64 = await base64Promise;
+          return {
+            name: file.name,
+            type: file.type || getMimeTypeFromExtension(file.name),
+            base64,
+          };
+        })
+      );
+
+      const mergedFiles = [...currentUploaded, ...convertedNewFiles];
+      
+      setUploadedFileName(
+        mergedFiles.length === 1 ? mergedFiles[0].name : `${mergedFiles.length} tài liệu`
+      );
+
+      // Extract syllabus/structure from the merged list of files
+      const extracted = await extractInfoFromDocuments(mergedFiles);
 
       if (!extracted.chapters || extracted.chapters.length === 0) {
         throw new Error(
@@ -1508,11 +1752,13 @@ const App: React.FC = () => {
         const newData = {
           ...prev,
           subject: extracted.subject || prev.subject,
-          grade: extracted.grade || prev.grade,
+          grade: extractGradeNumber(extracted.grade || "")
+            ? String(extractGradeNumber(extracted.grade || ""))
+            : extracted.grade || prev.grade,
           topics: extracted.topics || prev.topics,
           chapters: cleanedChapters,
           referenceContent: extracted.referenceContent || prev.referenceContent,
-          referenceFiles: extracted.referenceFiles || prev.referenceFiles,
+          referenceFiles: mergedFiles,
         };
 
         // Auto select based on exam type
@@ -1521,10 +1767,99 @@ const App: React.FC = () => {
       });
     } catch (error: any) {
       setGenState((prev) => ({ ...prev, error: error.message }));
-      setUploadedFileName(null);
+      if ((inputData.referenceFiles || []).length === 0) {
+        setUploadedFileName(null);
+      }
     } finally {
       setIsAnalyzingFile(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []) as File[];
+    await processFiles(files);
+  };
+
+  const handleRemoveFile = async (indexToRemove: number) => {
+    const existingFiles = inputData.referenceFiles || [];
+    const updatedFiles = existingFiles.filter((_, idx) => idx !== indexToRemove);
+
+    setInputData((prev) => ({
+      ...prev,
+      referenceFiles: updatedFiles,
+    }));
+
+    if (updatedFiles.length === 0) {
+      setUploadedFileName(null);
+      // Optional: Clear chapters when all files are removed, or let the user edit manually
+      setInputData((prev) => ({
+        ...prev,
+        chapters: [],
+      }));
+      return;
+    }
+
+    setUploadedFileName(
+      updatedFiles.length === 1 ? updatedFiles[0].name : `${updatedFiles.length} tài liệu`
+    );
+
+    setIsAnalyzingFile(true);
+    setGenState((prev) => ({ ...prev, error: null }));
+    try {
+      const extracted = await extractInfoFromDocuments(updatedFiles);
+      if (extracted.chapters && extracted.chapters.length > 0) {
+        const cleanedChapters = extracted.chapters.map((chap, cIdx) => ({
+          ...chap,
+          id: `c-${Date.now()}-${cIdx}-${Math.random().toString(36).substr(2, 4)}`,
+          lessons: (chap.lessons || []).map((lesson, lIdx) => ({
+            ...lesson,
+            id: `l-${Date.now()}-${cIdx}-${lIdx}-${Math.random().toString(36).substr(2, 4)}`,
+          })),
+        }));
+
+        setInputData((prev) => {
+          const newData = {
+            ...prev,
+            subject: extracted.subject || prev.subject,
+            grade: extractGradeNumber(extracted.grade || "")
+              ? String(extractGradeNumber(extracted.grade || ""))
+              : extracted.grade || prev.grade,
+            chapters: cleanedChapters,
+          };
+          applySmartFilter(prev.examType, newData.chapters);
+          return newData;
+        });
+      }
+    } catch (error: any) {
+      setGenState((prev) => ({
+        ...prev,
+        error: `Lỗi cập nhật cấu trúc sau khi xóa file: ${error.message}`,
+      }));
+    } finally {
+      setIsAnalyzingFile(false);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const files = Array.from(e.dataTransfer.files) as File[];
+    if (files.length > 0) {
+      await processFiles(files);
     }
   };
 
@@ -1549,10 +1884,18 @@ const App: React.FC = () => {
     try {
       if (selectedLessonIds.size === 0)
         throw new Error("Vui lòng chọn ít nhất một bài học.");
+      if (Math.abs(scoreStats.objScore - 7.0) > 0.05)
+        throw new Error(
+          `Tổng điểm Trắc nghiệm phải bằng 7.0 điểm (hiện tại ${scoreStats.objScore}đ).`
+        );
       if (Math.abs(scoreStats.essayScore - 3.0) > 0.05)
         throw new Error("Tổng điểm Tự luận phải bằng 3.0 điểm.");
 
-      const matrix = await generateStep1Matrix(inputData, selectedLessonIds);
+      const matrix = await generateStep1Matrix(
+        inputData,
+        selectedLessonIds,
+        aiModel
+      );
       setGenState((prev) => ({ ...prev, matrix, isLoading: false }));
       setCurrentStep(AppStep.MATRIX);
       setCompletedSteps(Math.max(completedSteps, 1));
@@ -1561,86 +1904,91 @@ const App: React.FC = () => {
     }
   };
 
+  const buildStandardColgroup = (kind: "matrix" | "specs") => {
+    return buildLandscapeColgroupHtml(kind);
+  };
+
+  const enforceLandscapeWordTableLayout = (
+    html: string,
+    kind: "matrix" | "specs"
+  ): string => {
+    try {
+      return normalizeLandscapeTableHtml(html, kind);
+    } catch {
+      return html.replace(/min-width\s*:\s*\d+px\s*;?/gi, "");
+    }
+  };
+
+  const getLiveStepContent = (step: AppStep): string => {
+    if (isEditing && currentStep === step && editorRef.current) {
+      return editorRef.current.innerHTML;
+    }
+    if (step === AppStep.MATRIX) return genState.matrix;
+    if (step === AppStep.SPECS) return genState.specs;
+    if (step === AppStep.EXAM) return genState.exam;
+    return "";
+  };
+
+  const handlePaperZoomOut = () => {
+    const next = Math.max(0.5, Math.round((effectivePaperZoom - 0.1) * 100) / 100);
+    setPaperManualZoom(next);
+    setPaperZoomMode("manual");
+  };
+
+  const handlePaperZoomIn = () => {
+    const next = Math.min(1.3, Math.round((effectivePaperZoom + 0.1) * 100) / 100);
+    setPaperManualZoom(next);
+    setPaperZoomMode("manual");
+  };
+
+  const handlePaperZoomReset100 = () => {
+    setPaperManualZoom(1);
+    setPaperZoomMode("manual");
+  };
+
+  const handlePaperZoomFit = () => {
+    setPaperZoomMode("fit");
+  };
+
   const handleRestoreColumns = () => {
-    if (currentStep === AppStep.MATRIX && genState.matrix) {
-      let updated = genState.matrix;
-      // Force table styles
-      updated = updated.replace(
-        /<table([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          return `<table${before} style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:11px;"${after}>`;
-        }
-      );
-      // Ensure each cell has visible borders and proper padding
-      updated = updated.replace(
-        /<td([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          let style = "padding:2px 3px; border:1px solid #000; text-align:center; font-size:11px; word-break:break-word; white-space:normal;";
-          if (styleAttr) {
-            const styles = styleAttr.replace(/style="/i, '').replace(/"$/, '');
-            style = `${styles}; padding:2px 3px; border:1px solid #000; text-align:center; font-size:11px; word-break:break-word; white-space:normal;`;
-          }
-          return `<td${before} style="${style}"${after}>`;
-        }
-      );
-      updated = updated.replace(
-        /<th([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          let style = "padding:2px 3px; border:1px solid #000; text-align:center; background-color:#f2f2f2; font-weight:bold; font-size:11px; word-break:break-word; white-space:normal;";
-          if (styleAttr) {
-            const styles = styleAttr.replace(/style="/i, '').replace(/"$/, '');
-            style = `${styles}; padding:2px 3px; border:1px solid #000; text-align:center; background-color:#f2f2f2; font-weight:bold; font-size:11px; word-break:break-word; white-space:normal;`;
-          }
-          return `<th${before} style="${style}"${after}>`;
-        }
-      );
+    if (currentStep === AppStep.MATRIX) {
+      const source = getLiveStepContent(AppStep.MATRIX);
+      if (!source) return;
+      const updated = enforceLandscapeWordTableLayout(source, "matrix");
       setGenState((prev) => ({ ...prev, matrix: updated }));
-      setSuccessMessage("Đã khôi phục định dạng cột & kích thước rộng cho Ma trận đề thi!");
-    } else if (currentStep === AppStep.SPECS && genState.specs) {
-      let updated = genState.specs;
-      // Force table styles
-      updated = updated.replace(
-        /<table([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          return `<table${before} style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:11px;"${after}>`;
-        }
-      );
-      updated = updated.replace(
-        /<td([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          let style = "padding:2px 3px; border:1px solid #000; text-align:justify; font-size:11px; word-break:break-word; white-space:normal;";
-          if (styleAttr) {
-            const styles = styleAttr.replace(/style="/i, '').replace(/"$/, '');
-            style = `${styles}; padding:2px 3px; border:1px solid #000; text-align:justify; font-size:11px; word-break:break-word; white-space:normal;`;
-          }
-          return `<td${before} style="${style}"${after}>`;
-        }
-      );
-      updated = updated.replace(
-        /<th([^>]*)(style="[^"]*")?([^>]*)>/gi,
-        (match, before, styleAttr, after) => {
-          let style = "padding:2px 3px; border:1px solid #000; background-color:#f2f2f2; font-weight:bold; font-size:11px; text-align:center; word-break:break-word; white-space:normal;";
-          if (styleAttr) {
-            const styles = styleAttr.replace(/style="/i, '').replace(/"$/, '');
-            style = `${styles}; padding:2px 3px; border:1px solid #000; background-color:#f2f2f2; font-weight:bold; font-size:11px; text-align:center; word-break:break-word; white-space:normal;`;
-          }
-          return `<th${before} style="${style}"${after}>`;
-        }
-      );
+      if (isEditing) {
+        setEditValue(updated);
+        if (editorRef.current) editorRef.current.innerHTML = updated;
+      }
+      setSuccessMessage("Đã khôi phục định dạng cột & kích thước chuẩn trang in cho Ma trận!");
+    } else if (currentStep === AppStep.SPECS) {
+      const source = getLiveStepContent(AppStep.SPECS);
+      if (!source) return;
+      const updated = enforceLandscapeWordTableLayout(source, "specs");
       setGenState((prev) => ({ ...prev, specs: updated }));
-      setSuccessMessage("Đã khôi phục định dạng cột & kích thước rộng cho Bảng đặc tả!");
+      if (isEditing) {
+        setEditValue(updated);
+        if (editorRef.current) editorRef.current.innerHTML = updated;
+      }
+      setSuccessMessage("Đã khôi phục định dạng cột & kích thước chuẩn trang in cho Bảng đặc tả!");
     } else {
       setSuccessMessage("Trạng thái hiện tại không hỗ trợ khôi phục cột!");
     }
   };
 
   const handleGenerateStep2 = async () => {
+    const liveMatrix = getLiveStepContent(AppStep.MATRIX);
+    if (isEditing && currentStep === AppStep.MATRIX && liveMatrix) {
+      setGenState((prev) => ({ ...prev, matrix: liveMatrix }));
+      setIsEditing(false);
+    }
     setGenState((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
       const specs = await generateStep2Specs(
-        genState.matrix,
+        liveMatrix,
         inputData,
         selectedLessonIds,
+        aiModel
       );
       setGenState((prev) => ({ ...prev, specs, isLoading: false }));
       setCurrentStep(AppStep.SPECS);
@@ -1651,9 +1999,18 @@ const App: React.FC = () => {
   };
 
   const handleGenerateStep3 = async () => {
+    const liveSpecs = getLiveStepContent(AppStep.SPECS);
+    if (isEditing && currentStep === AppStep.SPECS && liveSpecs) {
+      setGenState((prev) => ({ ...prev, specs: liveSpecs }));
+      setIsEditing(false);
+    }
     setGenState((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
-      const exam = await generateStep3Exam(genState.specs, inputData);
+      const exam = await generateStep3Exam(
+        liveSpecs, 
+        { ...inputData, temperature, equationFormat, useTikZ, tikzRetries }, 
+        aiModel
+      );
       setGenState((prev) => ({ ...prev, exam, isLoading: false }));
       setCurrentStep(AppStep.EXAM);
       setCompletedSteps(Math.max(completedSteps, 3));
@@ -1667,7 +2024,13 @@ const App: React.FC = () => {
   };
 
   const handleEdit = (content: string) => {
-    setEditValue(content);
+    let prepared = content;
+    if (currentStep === AppStep.MATRIX && content) {
+      prepared = enforceLandscapeWordTableLayout(content, "matrix");
+    } else if (currentStep === AppStep.SPECS && content) {
+      prepared = enforceLandscapeWordTableLayout(content, "specs");
+    }
+    setEditValue(prepared);
     setIsEditing(true);
   };
 
@@ -1787,6 +2150,25 @@ const App: React.FC = () => {
       const table = div.querySelector("table");
       if (!table) return null;
       const wb = XLSX.utils.table_to_book(table, { sheet: "Sheet1" });
+      const ws = wb.Sheets["Sheet1"];
+      if (ws) {
+        const headerText = (table.querySelector("thead")?.textContent || table.textContent || "").toLowerCase();
+        const colElements = table.querySelectorAll("colgroup col");
+        const firstRowSpan = Array.from(table.querySelector("tr")?.children || []).reduce(
+          (sum, el) => sum + (parseInt(el.getAttribute("colspan") || "1", 10) || 1),
+          0
+        );
+        const colCount = colElements.length || firstRowSpan;
+        if (colCount >= 7) {
+          const isSpecs =
+            headerText.includes("mức độ kiểm tra") ||
+            headerText.includes("số câu hỏi theo mức độ nhận thức");
+          ws["!cols"] = buildExcelColumnWidths(
+            isSpecs ? "specs" : "matrix",
+            colCount
+          );
+        }
+      }
       const wbout = XLSX.write(wb, { bookType: "xlsx", type: "array" });
       return new Blob([wbout], {
         type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1813,26 +2195,94 @@ const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const getWordBlob = (
+  const replaceScratchWithPngImgTags = async (html: string): Promise<string> => {
+    if (!html) return html;
+    const entries: Array<{ token: string; code: string }> = [];
+    const register = (code: string) => {
+      const token = `__SCRATCH_IMG_TOKEN_${entries.length}__`;
+      entries.push({ token, code });
+      return token;
+    };
+
+    let tokenized = html.replace(SCRATCH_TAG_REGEX, (_m, code) => register(code));
+    tokenized = tokenized.replace(LEGACY_SCRATCH_FENCE_REGEX, (_m, code) => register(code));
+
+    if (entries.length === 0) return html;
+
+    const rendered = await Promise.all(
+      entries.map(async (entry) => {
+        try {
+          const png = await scratchCodeToPngBuffer(entry.code, 2.5, 0.85);
+          return {
+            token: entry.token,
+            html: `<img src="data:image/png;base64,${png.base64}" width="${png.width}" height="${png.height}" alt="Scratch blocks" style="display:inline-block; vertical-align:middle; margin:4pt 2pt; max-width:100%; height:auto;" />`,
+          };
+        } catch {
+          return {
+            token: entry.token,
+            html: `<pre style="background:#f8fafc;border:1px solid #cbd5e1;padding:6pt;font-size:10pt;">${entry.code}</pre>`,
+          };
+        }
+      })
+    );
+
+    let result = tokenized;
+    for (const item of rendered) {
+      result = result.replace(item.token, () => item.html);
+    }
+    return result;
+  };
+
+  const getWordBlob = async (
     content: string,
     fileName: string,
     splitMode: "full" | "exam" | "key" = "full",
     orientation: "portrait" | "landscape" = "portrait",
   ) => {
-    let contentToExport = content;
+    let contentToExport =
+      orientation === "portrait"
+        ? applyExamAnswerFormat(content, inputData.examFormat || "direct", {
+            examType: inputData.examType,
+            subject: inputData.subject,
+            duration: inputData.duration,
+            examCode: inputData.examCode,
+          })
+        : content;
 
     const splitMarker = "HƯỚNG DẪN CHẤM";
-    const splitIndex = content.indexOf(splitMarker);
+    const splitIndex = contentToExport.indexOf(splitMarker);
 
     if (splitIndex !== -1) {
       if (splitMode === "exam") {
-        contentToExport = content.substring(0, splitIndex);
+        contentToExport = contentToExport.substring(0, splitIndex);
       } else if (splitMode === "key") {
         contentToExport =
           `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
-          content.substring(splitIndex + splitMarker.length);
+          contentToExport.substring(splitIndex + splitMarker.length);
       }
     }
+
+    const withScratchImages = await replaceScratchWithPngImgTags(contentToExport);
+
+    // Unwrap full <html> documents so Word doesn't see nested <html> inside WordSection1
+    let processedBody = preprocessScratchMarkdown(withScratchImages);
+    if (/<body[^>]*>/i.test(processedBody)) {
+      const styleBlocks = (processedBody.match(/<style[^>]*>[\s\S]*?<\/style>/gi) || []).join("\n");
+      const bodyMatch = processedBody.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+      if (bodyMatch) {
+        processedBody = `${styleBlocks}${bodyMatch[1]}`;
+      }
+    }
+
+    if (orientation === "landscape") {
+      const kind =
+        fileName.toLowerCase().includes("dac_ta") || fileName.toLowerCase().includes("specs")
+          ? "specs"
+          : "matrix";
+      processedBody = enforceLandscapeWordTableLayout(processedBody, kind);
+    }
+
+    const isLandscape = orientation === "landscape";
 
     const header = `
           <html xmlns:o='urn:schemas-microsoft-com:office:office' 
@@ -1841,43 +2291,58 @@ const App: React.FC = () => {
           <head>
               <meta charset='utf-8'>
               <title>${fileName}</title>
+              <!--[if gte mso 9]>
+              <xml>
+                <w:WordDocument>
+                  <w:View>Print</w:View>
+                  <w:Zoom>100</w:Zoom>
+                  <w:DoNotOptimizeForBrowser/>
+                </w:WordDocument>
+              </xml>
+              <![endif]-->
               <style>
                   @page WordSection1 {
-                      size: ${orientation === "landscape" ? "29.7cm 21.0cm" : "21.0cm 29.7cm"}; /* A4 */
-                      margin: 2.0cm 1.0cm 2.0cm 2.5cm; /* top right bottom left */
+                      size: ${isLandscape ? `${DOCUMENT_FORMAT_SSOT.landscape.widthMm}mm ${DOCUMENT_FORMAT_SSOT.landscape.heightMm}mm` : `${DOCUMENT_FORMAT_SSOT.portrait.widthMm}mm ${DOCUMENT_FORMAT_SSOT.portrait.heightMm}mm`};
+                      margin: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.paddingCss : `${visualConfig.margins.top}cm ${visualConfig.margins.right}cm ${visualConfig.margins.bottom}cm ${visualConfig.margins.left}cm`};
                       mso-page-orientation: ${orientation};
                   }
                   div.WordSection1 { page: WordSection1; }
                   body { 
-                      font-family: 'Times New Roman', serif; 
-                      font-size: 14pt; 
-                      line-height: 1.0; 
+                      font-family: ${isLandscape ? DOCUMENT_FORMAT_SSOT.typography.fontFamilyCss : visualConfig.fontFamily}; 
+                      font-size: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss : visualConfig.fontSize}; 
+                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight}; 
+                      color: ${DOCUMENT_FORMAT_SSOT.typography.textColorHex};
                       text-align: justify;
                       letter-spacing: 0pt;
                       mso-font-kerning: 0pt;
                   }
                   p {
                       margin-top: 0pt;
-                      margin-bottom: 6pt;
+                      margin-bottom: 0pt;
                       text-align: justify;
-                      line-height: 1.0;
+                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight};
                   }
                   table { 
                       border-collapse: collapse; 
+                      border-spacing: 0;
                       width: 100%; 
-                      margin-bottom: 1rem; 
-                      border: 1px solid black; 
+                      ${isLandscape ? `table-layout: fixed; mso-table-layout-alt: fixed; font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss};` : ""}
+                      margin-bottom: 6pt; 
+                      border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss}; 
+                      mso-border-alt: solid windowtext .5pt;
                       mso-table-lspace: 0pt;
                       mso-table-rspace: 0pt;
                       margin-left: auto;
                       margin-right: auto;
                   }
                   td, th { 
-                      border: 1px solid black; 
-                      padding: 5px; 
+                      border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss}; 
+                      padding: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.cellPaddingCss : "3pt 5pt"}; 
                       vertical-align: top; 
-                      mso-border-alt: 0.5pt solid black;
+                      mso-border-alt: solid windowtext .5pt;
                       text-align: justify;
+                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight};
+                      ${isLandscape ? `word-wrap: break-word; overflow-wrap: break-word; white-space: normal; font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss};` : ""}
                   }
                   thead tr, tr:first-child {
                       text-align: center !important;
@@ -1892,14 +2357,50 @@ const App: React.FC = () => {
                   .exam-header-block th {
                       text-align: center !important;
                   }
-                  .header-table, .header-table td, .header-table th, .header-table p { 
+                  table.header-table, table.header-table td:not(.omr-exam-code-cell), table.header-table th, table.header-table p,
+                  table.header-fill-table, table.header-fill-table td,
+                  table.omr-header-table, table.omr-header-table td,
+                  table.omr-candidate-table, table.omr-candidate-table td:not(.omr-exam-code-cell) { 
                       border: none !important; 
                       mso-border-alt: none !important; 
                       text-align: left !important;
                   }
+                  table.omr-header-table td {
+                      text-align: center !important;
+                  }
+                  td.omr-exam-code-cell {
+                      border: 1.5pt solid #000 !important;
+                      mso-border-alt: solid #000 1.5pt !important;
+                      text-align: center !important;
+                      vertical-align: middle !important;
+                      padding: 4pt 8pt !important;
+                      font-weight: bold !important;
+                  }
+                  table.student-answer-grid {
+                      table-layout: fixed !important;
+                      mso-table-layout-alt: fixed !important;
+                      width: 100% !important;
+                  }
+                  table.student-answer-grid th, table.student-answer-grid td {
+                      text-align: center !important;
+                      vertical-align: middle !important;
+                      padding: 4pt 2pt !important;
+                      white-space: nowrap !important;
+                  }
+                  table.student-answer-grid th:first-child, table.student-answer-grid td:first-child {
+                      width: 14% !important;
+                      font-weight: bold !important;
+                  }
+                  table.header-fill-table td.header-dotted-cell {
+                      border: none !important;
+                      mso-border-alt: none !important;
+                      border-bottom: 1pt dotted #000 !important;
+                      mso-border-bottom-alt: dotted #000 .75pt !important;
+                      padding: 2pt 0 !important;
+                  }
                   h1, h2, h3, h4, h5, h6, .exam-title { 
                       text-align: center !important; 
-                      margin: 10px 0; 
+                      margin: 8pt 0; 
                       font-weight: bold !important; 
                       text-transform: uppercase; 
                   }
@@ -1910,12 +2411,12 @@ const App: React.FC = () => {
               <div class="WordSection1">
       `;
     const footer = "</div></body></html>";
-    const sourceHTML = header + preprocessScratchMarkdown(contentToExport) + footer;
+    const sourceHTML = header + processedBody + footer;
 
-    return new Blob([sourceHTML], { type: "application/msword" });
+    return new Blob(["\ufeff", sourceHTML], { type: "application/msword;charset=utf-8" });
   };
 
-  const handleExportWord = (
+  const handleExportWord = async (
     content: string,
     fileName: string,
     splitMode: "full" | "exam" | "key" = "full",
@@ -1924,15 +2425,35 @@ const App: React.FC = () => {
       currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS
         ? "landscape"
         : "portrait";
-    const blob = getWordBlob(content, fileName, splitMode, orientation);
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${fileName}_${splitMode === "full" ? "DayDu" : splitMode === "exam" ? "DeThi" : "DapAn"}.doc`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    try {
+      const formatOptions = {
+        examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
+        examType: inputData.examType,
+        subject: inputData.subject,
+        duration: inputData.duration,
+        examCode: inputData.examCode,
+        visualConfig,
+      };
+      const blob =
+        orientation === "portrait"
+          ? await exportExamHtmlToDocxBlob(content, fileName, splitMode, formatOptions)
+          : await exportLandscapeHtmlToDocxBlob(
+              content,
+              fileName,
+              currentStep === AppStep.SPECS ? "specs" : "matrix",
+            );
+      const cleanName = fileName.replace(/\.docx?$/i, "");
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${cleanName}.docx`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      alert("Lỗi khi xuất file Word: " + (e?.message || String(e)));
+    }
   };
 
   const handleDownloadAll = async () => {
@@ -1944,40 +2465,63 @@ const App: React.FC = () => {
 
       if (!folder) throw new Error("Could not create zip folder");
 
-      // 1. Matrix Excel
-      const matrixBlob = getExcelBlob(genState.matrix);
+      // 1. Matrix Excel (.xlsx) & Native OOXML Landscape Word (.docx)
+      const liveMatrix = getLiveStepContent(AppStep.MATRIX);
+      const matrixBlob = getExcelBlob(liveMatrix);
       if (matrixBlob) folder.file("01_Ma_tran.xlsx", matrixBlob);
 
-      const matrixWord = getWordBlob(
-        genState.matrix,
-        "Ma_tran",
-        "full",
-        "landscape",
+      const matrixWord = await exportLandscapeHtmlToDocxBlob(
+        liveMatrix,
+        "01_Ma_tran",
+        "matrix",
       );
-      folder.file("01_Ma_tran.doc", matrixWord);
+      folder.file("01_Ma_tran.docx", matrixWord);
 
-      // 2. Specs Excel
-      const specsBlob = getExcelBlob(genState.specs);
+      // 2. Specs Excel (.xlsx) & Native OOXML Landscape Word (.docx)
+      const liveSpecs = getLiveStepContent(AppStep.SPECS);
+      const specsBlob = getExcelBlob(liveSpecs);
       if (specsBlob) folder.file("02_Bang_dac_ta.xlsx", specsBlob);
 
-      const specsWord = getWordBlob(
-        genState.specs,
-        "Bang_dac_ta",
-        "full",
-        "landscape",
+      const specsWord = await exportLandscapeHtmlToDocxBlob(
+        liveSpecs,
+        "02_Bang_dac_ta",
+        "specs",
       );
-      folder.file("02_Bang_dac_ta.doc", specsWord);
+      folder.file("02_Bang_dac_ta.docx", specsWord);
 
-      // 3. Word files
-      const examContent = genState.exam || editValue;
-      const wordFull = getWordBlob(examContent, "De_Thi_Day_Du", "full");
-      folder.file("03_De_Thi_va_Dap_An.doc", wordFull);
+      // 3. Real .docx Exam & Answer Key files (with high-res Scratch PNGs & SSOT margins/typography)
+      const examContent = getLiveStepContent(AppStep.EXAM) || editValue;
+      const formatOptions = {
+        examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
+        examType: inputData.examType,
+        subject: inputData.subject,
+        duration: inputData.duration,
+        examCode: inputData.examCode,
+        visualConfig,
+      };
+      const wordExam = await exportExamHtmlToDocxBlob(
+        examContent,
+        "03_De_thi",
+        "exam",
+        formatOptions,
+      );
+      folder.file("03_De_thi.docx", wordExam);
 
-      const wordExam = getWordBlob(examContent, "De_Thi_Only", "exam");
-      folder.file("04_De_Thi.doc", wordExam);
+      const wordKey = await exportExamHtmlToDocxBlob(
+        examContent,
+        "04_Huong_dan_cham",
+        "key",
+        formatOptions,
+      );
+      folder.file("04_Huong_dan_cham.docx", wordKey);
 
-      const wordKey = getWordBlob(examContent, "Dap_An_Only", "key");
-      folder.file("05_Huong_dan_cham.doc", wordKey);
+      const wordFull = await exportExamHtmlToDocxBlob(
+        examContent,
+        "05_De_thi_va_Dap_an",
+        "full",
+        formatOptions,
+      );
+      folder.file("05_De_thi_va_Dap_an.docx", wordFull);
 
       const content = await zip.generateAsync({ type: "blob" });
       const url = URL.createObjectURL(content);
@@ -1996,74 +2540,6 @@ const App: React.FC = () => {
   };
 
   // --- Rendering ---
-
-  if (!isKeyConfigured) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 font-sans">
-        {/* Auth UI */}
-        <div className="bg-white max-w-md w-full p-8 rounded-2xl shadow-xl border border-slate-200">
-          <div className="flex flex-col items-center mb-8">
-            <div className="w-16 h-16 bg-gradient-to-br from-blue-500 to-blue-700 rounded-2xl flex items-center justify-center text-white mb-4 shadow-lg shadow-blue-200">
-              <Key className="w-8 h-8" />
-            </div>
-            <h1 className="text-2xl font-bold text-slate-800">Cấu hình API</h1>
-            <p className="text-slate-500 text-sm mt-1 text-center">
-              Vui lòng nhập Gemini API Key để bắt đầu
-            </p>
-          </div>
-
-          <div className="space-y-4">
-            <div>
-              <label className="block text-sm font-semibold text-slate-700 mb-2">
-                Google Gemini API Key
-              </label>
-              <input
-                type="password"
-                className="w-full p-3 border border-slate-300 rounded-lg focus:ring-2 focus:ring-blue-500 outline-none transition-all"
-                placeholder="Nhập API Key của bạn..."
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-              <p className="text-xs text-slate-400 mt-2">
-                Bạn có thể lấy key tại{" "}
-                <a
-                  href="https://aistudio.google.com/app/apikey"
-                  target="_blank"
-                  className="text-blue-600 hover:underline"
-                >
-                  aistudio.google.com
-                </a>
-              </p>
-            </div>
-
-            <div className="flex items-center">
-              <input
-                type="checkbox"
-                id="remember"
-                className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500"
-                checked={rememberKey}
-                onChange={(e) => setRememberKey(e.target.checked)}
-              />
-              <label
-                htmlFor="remember"
-                className="ml-2 text-sm text-slate-600 cursor-pointer"
-              >
-                Lưu khóa này cho lần sau
-              </label>
-            </div>
-
-            <button
-              onClick={handleSaveKey}
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg shadow-md hover:shadow-lg transition-all transform active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-              disabled={!apiKey.trim()}
-            >
-              Bắt đầu
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   const renderNumberInput = (
     type: keyof QuestionConfig,
@@ -2105,19 +2581,57 @@ const App: React.FC = () => {
     );
   };
 
-  const renderConfigInput = (type: keyof QuestionConfig, label: string) => (
-    <div className="mb-6 bg-white p-5 rounded-2xl border border-slate-100 shadow-sm hover:shadow-md hover:border-blue-100 transition-all">
-      <label className="block text-sm font-bold text-slate-800 mb-4 flex items-center gap-2">
-        <div className="w-1.5 h-4 bg-blue-500 rounded-full"></div>
-        {label}
-      </label>
-      <div className="grid grid-cols-3 gap-4">
-        {renderNumberInput(type, "biet", "Nhận biết")}
-        {renderNumberInput(type, "hieu", "Thông hiểu")}
-        {renderNumberInput(type, "van_dung", "Vận dụng")}
+  const renderConfigInput = (type: keyof QuestionConfig, baseLabel: string) => {
+    const activeTypes = getActiveQuestionTypes(inputData.questionConfig);
+    const activeInfo = activeTypes.find((t) => t.key === type);
+    const totalCount =
+      inputData.questionConfig[type].biet +
+      inputData.questionConfig[type].hieu +
+      inputData.questionConfig[type].van_dung;
+    const isSelected = totalCount > 0;
+
+    return (
+      <div
+        className={`mb-6 p-5 rounded-2xl border transition-all ${
+          isSelected
+            ? "bg-white border-slate-200 shadow-sm hover:shadow-md hover:border-blue-100"
+            : "bg-slate-50/70 border-slate-200/80 opacity-85 hover:opacity-100"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <label className="text-sm font-bold text-slate-800 flex items-center gap-2">
+            <div
+              className={`w-1.5 h-4 rounded-full ${
+                isSelected ? "bg-blue-500" : "bg-slate-300"
+              }`}
+            ></div>
+            {activeInfo ? (
+              <span>
+                <span className="text-blue-700">{activeInfo.dangLabel}:</span>{" "}
+                {baseLabel}
+              </span>
+            ) : (
+              <span className="text-slate-500">{baseLabel}</span>
+            )}
+          </label>
+          <span
+            className={`text-xs font-semibold px-2.5 py-0.5 rounded-md border ${
+              isSelected
+                ? "bg-blue-50 text-blue-700 border-blue-200"
+                : "bg-slate-100 text-slate-500 border-slate-200"
+            }`}
+          >
+            {isSelected ? `${totalCount} câu` : "Không chọn (0 câu)"}
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-4">
+          {renderNumberInput(type, "biet", "Nhận biết")}
+          {renderNumberInput(type, "hieu", "Thông hiểu")}
+          {renderNumberInput(type, "van_dung", "Vận dụng")}
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900">
@@ -2228,19 +2742,20 @@ const App: React.FC = () => {
 
             <button
               type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
+              title="Cấu hình mô hình AI"
+            >
+              <Settings className="w-5 h-5" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowHelp(true)}
               className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
               title="Hướng dẫn sử dụng"
             >
               <HelpCircle className="w-5 h-5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
-              title="Đổi API Key"
-            >
-              <LogOut className="w-5 h-5" />
             </button>
             <button
               type="button"
@@ -2261,6 +2776,13 @@ const App: React.FC = () => {
       />
 
       <HelpModal isOpen={showHelp} onClose={() => setShowHelp(false)} />
+
+      <SettingsModal 
+        isOpen={showSettingsModal} 
+        onClose={() => setShowSettingsModal(false)} 
+        aiModel={aiModel}
+        setAiModel={setAiModel}
+      />
 
       <QuestionBankModal
         isOpen={showQuestionBank}
@@ -2502,110 +3024,155 @@ const App: React.FC = () => {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
             {/* Left Column: Config */}
             <div className="lg:col-span-5 space-y-6">
-              <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
-                {/* Info Section */}
-                <h2 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
-                  <FileText className="w-5 h-5 text-blue-600" />
-                  Thông tin chung
-                </h2>
+              <GeneralInfoSection
+                subject={inputData.subject}
+                grade={inputData.grade}
+                duration={inputData.duration}
+                examType={inputData.examType}
+                examFormat={inputData.examFormat || "direct"}
+                examCode={inputData.examCode ?? "101"}
+                onSubjectChange={handleSubjectChange}
+                onGradeChange={handleGradeChange}
+                onDurationChange={handleDurationChange}
+                onExamTypeChange={handleExamTypeChange}
+                onExamFormatChange={(fmt) =>
+                  setInputData((prev) => ({ ...prev, examFormat: fmt }))
+                }
+                onExamCodeChange={(code) =>
+                  setInputData((prev) => ({ ...prev, examCode: code }))
+                }
+              />
 
-                <div className="space-y-4">
-                  <div>
-                    <label className="block text-sm font-bold text-slate-700 mb-1.5">
-                      Môn học
-                    </label>
-                    <input
-                      name="subject"
-                      value={inputData.subject}
-                      onChange={handleInputChange}
-                      list="subject-suggestions"
-                      className="w-full border border-slate-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all bg-slate-50 focus:bg-white font-medium text-slate-800"
-                      placeholder="VD: Toán, Ngữ Văn, Tin học..."
-                    />
-                    <datalist id="subject-suggestions">
-                      <option value="Toán" />
-                      <option value="Ngữ Văn" />
-                      <option value="Tiếng Anh" />
-                      <option value="Vật lí" />
-                      <option value="Hóa học" />
-                      <option value="Sinh học" />
-                      <option value="Lịch sử" />
-                      <option value="Địa lí" />
-                      <option value="Tin học" />
-                      <option value="Công nghệ" />
-                      <option value="GDCD" />
-                      <option value="Khoa học tự nhiên" />
-                      <option value="Lịch sử và Địa lí" />
-                    </datalist>
+              {/* Cấu hình nâng cao (Accordion) */}
+              <div className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden transition-all duration-200">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedSettings((prev) => !prev)}
+                  className="w-full p-5 flex items-center justify-between text-left bg-slate-50 hover:bg-slate-100/80 transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Sliders className="w-5 h-5 text-blue-600" />
+                    <span className="text-base font-bold text-slate-800">
+                      Cấu hình nâng cao
+                    </span>
                   </div>
-                  <div className="grid grid-cols-2 gap-5">
+                  <div className="flex items-center gap-2 text-slate-500">
+                    <span className="text-xs font-medium text-slate-400">
+                      {showAdvancedSettings ? "Thu gọn" : "Mở rộng"}
+                    </span>
+                    {showAdvancedSettings ? (
+                      <ChevronUp className="w-5 h-5 text-slate-600 transition-transform duration-200" />
+                    ) : (
+                      <ChevronDown className="w-5 h-5 text-slate-600 transition-transform duration-200" />
+                    )}
+                  </div>
+                </button>
+
+                {showAdvancedSettings && (
+                  <div className="p-6 pt-4 border-t border-slate-100 space-y-4 transition-all duration-200">
+                    {/* Temperature slider */}
                     <div>
-                      <label className="block text-sm font-bold text-slate-700 mb-1.5">
-                        Khối lớp
-                      </label>
+                      <div className="flex justify-between items-center mb-1.5">
+                        <label className="text-sm font-bold text-slate-700 flex items-center gap-1.5">
+                          <Sparkles className="w-4 h-4 text-amber-500" />
+                          Độ sáng tạo của AI (Temperature)
+                        </label>
+                        <span className="text-xs font-bold px-2 py-0.5 bg-blue-50 text-blue-600 rounded-md border border-blue-200">
+                          {temperature.toFixed(1)}
+                        </span>
+                      </div>
                       <input
-                        name="grade"
-                        value={inputData.grade}
-                        onChange={handleInputChange}
-                        list="grade-suggestions"
-                        className="w-full border border-slate-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all bg-slate-50 focus:bg-white font-medium text-slate-800"
-                        placeholder="6, 7, 8..."
+                        type="range"
+                        min="0.0"
+                        max="1.0"
+                        step="0.1"
+                        value={temperature}
+                        onChange={(e) => {
+                          const val = parseFloat(e.target.value);
+                          setTemperature(val);
+                          setInputData((prev) => ({ ...prev, temperature: val }));
+                        }}
+                        className="w-full h-2 bg-slate-200 rounded-lg appearance-none cursor-pointer accent-blue-600"
                       />
-                      <datalist id="grade-suggestions">
-                        <option value="6" />
-                        <option value="7" />
-                        <option value="8" />
-                        <option value="9" />
-                        <option value="10" />
-                        <option value="11" />
-                        <option value="12" />
-                      </datalist>
+                      <div className="flex justify-between text-[11px] text-slate-400 mt-1">
+                        <span>0.0 (Chính xác)</span>
+                        <span>0.6 (Mặc định)</span>
+                        <span>1.0 (Sáng tạo)</span>
+                      </div>
                     </div>
+
+                    {/* Equation format dropdown */}
                     <div>
                       <label className="block text-sm font-bold text-slate-700 mb-1.5">
-                        Thời gian
+                        Định dạng công thức toán học
                       </label>
-                      <div className="relative">
+                      <select
+                        value={equationFormat}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setEquationFormat(val);
+                          setInputData((prev) => ({ ...prev, equationFormat: val }));
+                        }}
+                        className="w-full border border-slate-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all bg-slate-50 focus:bg-white font-medium text-slate-800 cursor-pointer text-sm"
+                      >
+                        <option value="MathType (OLE) — sửa được bằng MathType">
+                          MathType (OLE) — sửa được bằng MathType
+                        </option>
+                        <option value="Equation của Word (OMML)">
+                          Equation của Word (OMML)
+                        </option>
+                      </select>
+                    </div>
+
+                    {/* TikZ options */}
+                    <div className="pt-3 border-t border-slate-100">
+                      <div className="flex items-start gap-3">
+                        <input
+                          type="checkbox"
+                          id="useTikZCheckbox"
+                          checked={useTikZ}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setUseTikZ(checked);
+                            setInputData((prev) => ({ ...prev, useTikZ: checked }));
+                          }}
+                          className="w-4 h-4 mt-1 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                        />
+                        <div className="flex-1">
+                          <label
+                            htmlFor="useTikZCheckbox"
+                            className="text-sm font-bold text-slate-700 cursor-pointer select-none block"
+                          >
+                            Tự vẽ hình bằng TikZ khi câu hỏi cần hình
+                          </label>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Tự động sinh mã lệnh TikZ chuẩn xác cho các câu hỏi cần hình minh họa
+                          </p>
+                        </div>
+                      </div>
+
+                      {/* TikZ retries number input */}
+                      <div className="mt-3 pl-7 flex items-center gap-3">
+                        <label className="text-xs font-medium text-slate-600">
+                          Số lần thử lại khi hình lỗi:
+                        </label>
                         <input
                           type="number"
-                          name="duration"
-                          value={inputData.duration}
-                          onChange={handleInputChange}
-                          list="duration-suggestions"
-                          className="w-full border border-slate-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all bg-slate-50 focus:bg-white font-medium text-slate-800"
+                          min={0}
+                          max={10}
+                          value={tikzRetries}
+                          onChange={(e) => {
+                            const val = parseInt(e.target.value) || 0;
+                            setTikzRetries(val);
+                            setInputData((prev) => ({ ...prev, tikzRetries: val }));
+                          }}
+                          disabled={!useTikZ}
+                          className="w-20 border border-slate-300 rounded-lg px-2.5 py-1 text-sm font-semibold text-slate-800 text-center focus:ring-2 focus:ring-blue-500 outline-none disabled:bg-slate-100 disabled:text-slate-400"
                         />
-                        <datalist id="duration-suggestions">
-                          <option value="15" />
-                          <option value="45" />
-                          <option value="60" />
-                          <option value="90" />
-                          <option value="120" />
-                        </datalist>
-                        <span className="absolute right-4 top-3 text-slate-400 text-sm font-medium">
-                          phút
-                        </span>
                       </div>
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-sm font-bold text-slate-700 mb-1.5">
-                      Loại bài kiểm tra
-                    </label>
-                    <select
-                      name="examType"
-                      value={inputData.examType}
-                      onChange={handleInputChange}
-                      className="w-full border border-slate-300 rounded-xl px-4 py-2.5 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none transition-all bg-slate-50 focus:bg-white font-medium text-slate-800 cursor-pointer"
-                    >
-                      <option>GIỮA KÌ I</option>
-                      <option>CUỐI KÌ I</option>
-                      <option>GIỮA KÌ II</option>
-                      <option>CUỐI KÌ II</option>
-                      <option>Thường xuyên (15 phút)</option>
-                      <option>Định kỳ (45 phút)</option>
-                    </select>
-                  </div>
-                </div>
+                )}
               </div>
 
               <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200">
@@ -2747,11 +3314,26 @@ const App: React.FC = () => {
                   );
                 })()}
 
-                {renderConfigInput("type1", "Dạng I: Trắc nghiệm (4 lựa chọn)")}
-                {renderConfigInput("type2", "Dạng II: Đúng/Sai")}
-                {renderConfigInput("type3", "Dạng III: Ghép nối")}
-                {renderConfigInput("type4", "Dạng IV: Điền khuyết")}
-                {renderConfigInput("essay", "Dạng V: Tự luận")}
+                {(() => {
+                  const activeOrder = getActiveQuestionTypes(inputData.questionConfig);
+                  if (activeOrder.length === 0) return null;
+                  return (
+                    <div className="mb-4 px-3.5 py-2.5 bg-blue-50/70 border border-blue-100 rounded-xl text-xs text-slate-700">
+                      <span className="font-bold text-blue-800 mr-1.5">
+                        Thứ tự phần tự động ({activeOrder.length} dạng):
+                      </span>
+                      {activeOrder
+                        .map((t) => `${t.dangLabel} (${t.shortName}: ${t.total} câu)`)
+                        .join("  •  ")}
+                    </div>
+                  );
+                })()}
+
+                {renderConfigInput("type1", QUESTION_TYPE_META.type1.fullName)}
+                {renderConfigInput("type2", QUESTION_TYPE_META.type2.fullName)}
+                {renderConfigInput("type3", QUESTION_TYPE_META.type3.fullName)}
+                {renderConfigInput("type4", QUESTION_TYPE_META.type4.fullName)}
+                {renderConfigInput("essay", QUESTION_TYPE_META.essay.fullName)}
 
                 {/* ESSAY SCORE DISTRIBUTION MANUAL INPUT */}
                 {inputData.questionConfig.essay.biet +
@@ -2960,13 +3542,29 @@ const App: React.FC = () => {
 
             {/* Right Column: Content Selection */}
             <div className="lg:col-span-7 space-y-6">
-              <div className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 min-h-[500px] flex flex-col">
-                <div className="flex items-center justify-between mb-6">
+              <div 
+                onDragOver={handleDragOver}
+                onDragLeave={handleDragLeave}
+                onDrop={handleDrop}
+                className="bg-white p-6 rounded-xl shadow-sm border border-slate-200 min-h-[500px] flex flex-col relative overflow-hidden"
+              >
+                {isDragging && (
+                  <div className="absolute inset-0 bg-blue-500/10 backdrop-blur-[1px] border-2 border-blue-500 rounded-xl flex flex-col items-center justify-center z-50 transition-all">
+                    <div className="w-16 h-16 bg-blue-500 text-white rounded-full shadow-lg flex items-center justify-center mb-4 animate-bounce">
+                      <FileUp className="w-8 h-8" />
+                    </div>
+                    <p className="text-lg font-bold text-blue-600 bg-white px-4 py-2 rounded-full shadow-md border border-blue-100">
+                      Thả tài liệu tham khảo để thêm & phân tích...
+                    </p>
+                  </div>
+                )}
+                
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
                   <h2 className="text-lg font-bold text-slate-800 flex items-center gap-2">
                     <FileSpreadsheet className="w-5 h-5 text-blue-600" />
                     Nội dung kiến thức
                   </h2>
-                  <div className="flex gap-3">
+                  <div className="flex flex-wrap gap-2.5">
                     <input
                       type="file"
                       ref={fileInputRef}
@@ -2995,37 +3593,108 @@ const App: React.FC = () => {
                       className="text-sm shadow-sm hover:shadow"
                     >
                       {uploadedFileName
-                        ? "Chọn file khác"
+                        ? "Thêm tài liệu"
                         : "Tải MỤC LỤC SGK / Tài liệu"}
                     </Button>
                   </div>
                 </div>
 
+                {/* File list manager */}
+                {inputData.referenceFiles && inputData.referenceFiles.length > 0 && (
+                  <div className="mb-5 bg-slate-50 border border-slate-200 rounded-xl p-4">
+                    <div className="flex items-center justify-between mb-3">
+                      <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+                        <FileSpreadsheet className="w-4 h-4 text-slate-400" />
+                        Danh sách tài liệu ({inputData.referenceFiles.length})
+                      </h3>
+                      <button
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={isAnalyzingFile}
+                        className="text-xs font-semibold text-blue-600 hover:text-blue-700 flex items-center gap-1 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200 hover:shadow-sm transition-all disabled:opacity-50"
+                      >
+                        <Plus className="w-3.5 h-3.5" /> Thêm file
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[160px] overflow-y-auto pr-1">
+                      {inputData.referenceFiles.map((file, idx) => {
+                        const isPdf = file.name.toLowerCase().endsWith(".pdf");
+                        const isWord = file.name.toLowerCase().endsWith(".docx") || file.name.toLowerCase().endsWith(".doc");
+                        const isExcel = file.name.toLowerCase().endsWith(".xlsx") || file.name.toLowerCase().endsWith(".xls");
+                        const isImg = file.type?.startsWith("image/") || ["png", "jpg", "jpeg", "webp", "gif"].some(ext => file.name.toLowerCase().endsWith(ext));
+
+                        return (
+                          <div
+                            key={`${file.name}-${idx}`}
+                            className="flex items-center justify-between bg-white border border-slate-200/60 rounded-lg p-2.5 shadow-sm"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isPdf && <FileText className="w-4 h-4 text-red-500 shrink-0" />}
+                              {isWord && <FileText className="w-4 h-4 text-blue-500 shrink-0" />}
+                              {isExcel && <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0" />}
+                              {isImg && <ImageIcon className="w-4 h-4 text-purple-500 shrink-0" />}
+                              {!isPdf && !isWord && !isExcel && !isImg && (
+                                <FileText className="w-4 h-4 text-slate-400 shrink-0" />
+                              )}
+                              <span className="text-xs text-slate-700 truncate font-semibold max-w-[150px] sm:max-w-[200px]" title={file.name}>
+                                {file.name}
+                              </span>
+                            </div>
+                            <button
+                              onClick={() => handleRemoveFile(idx)}
+                              disabled={isAnalyzingFile}
+                              className="text-slate-400 hover:text-red-500 p-1 rounded hover:bg-red-50 transition-colors shrink-0 disabled:opacity-50"
+                              title="Xóa tài liệu"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {inputData.chapters.length === 0 ? (
                   <div
-                    className="flex-1 flex flex-col items-center justify-center text-slate-400 border-2 border-dashed border-slate-200 rounded-2xl p-10 bg-slate-50 transition-colors hover:bg-slate-100 hover:border-blue-300 cursor-pointer"
+                    onDragOver={handleDragOver}
+                    onDragLeave={handleDragLeave}
+                    onDrop={handleDrop}
+                    className={`flex-1 flex flex-col items-center justify-center text-slate-400 border-2 border-dashed rounded-2xl p-10 transition-colors cursor-pointer ${
+                      isDragging
+                        ? "border-blue-500 bg-blue-50/50 text-blue-500"
+                        : "border-slate-200 bg-slate-50 hover:bg-slate-100 hover:border-blue-300"
+                    }`}
                     onClick={() => fileInputRef.current?.click()}
                   >
-                    <div className="w-16 h-16 bg-white rounded-full shadow-sm flex items-center justify-center mb-4">
-                      <FileUp className="w-8 h-8 text-blue-500" />
+                    <div className={`w-16 h-16 rounded-full shadow-sm flex items-center justify-center mb-4 transition-transform ${isDragging ? 'scale-110 bg-blue-500 text-white' : 'bg-white text-blue-500'}`}>
+                      <FileUp className="w-8 h-8" />
                     </div>
-                    <p className="text-center font-semibold text-slate-600 text-lg">
-                      Chưa có dữ liệu bài học
-                    </p>
-                    <p className="text-sm mt-2 text-center max-w-sm">
-                      Nhấp vào đây hoặc nút "Tải MỤC LỤC SGK và Tài liệu" để tải
-                      lên file Mục lục, Sách giáo khoa hoặc Tài liệu tham khảo.
-                    </p>
-                    <Button
-                      variant="outline"
-                      className="mt-4 border-blue-200 text-blue-600"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        addChapter();
-                      }}
-                    >
-                      Hoặc tự thêm thủ công
-                    </Button>
+                    {isDragging ? (
+                      <p className="text-center font-bold text-blue-600 text-lg">
+                        Thả các file vào đây để tải lên...
+                      </p>
+                    ) : (
+                      <>
+                        <p className="text-center font-semibold text-slate-600 text-lg">
+                          Chưa có dữ liệu bài học
+                        </p>
+                        <p className="text-sm mt-2 text-center max-w-sm">
+                          Nhấp vào đây hoặc kéo thả nhiều file (PDF, DOCX, XLSX, Hình ảnh) vào đây để phân tích.
+                        </p>
+                      </>
+                    )}
+                    {!isDragging && (
+                      <Button
+                        variant="outline"
+                        className="mt-4 border-blue-200 text-blue-600 bg-white"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          addChapter();
+                        }}
+                      >
+                        Hoặc tự thêm thủ công
+                      </Button>
+                    )}
                   </div>
                 ) : (
                   <div className="flex-1 overflow-y-auto max-h-[600px] pr-2 space-y-3">
@@ -3287,22 +3956,86 @@ const App: React.FC = () => {
 
         {/* STEP 2, 3, 4: PREVIEW & ACTIONS */}
         {currentStep !== AppStep.INPUT && (
-          <div className="flex flex-col lg:flex-row gap-8 items-start w-full">
-            <div className="lg:w-4/5 w-full min-w-0 h-auto flex flex-col">
-              <div className="bg-white rounded-t-xl border border-slate-200 border-b-0 p-4 flex items-center justify-between">
-                <h2 className="font-bold text-slate-800 text-lg flex items-center gap-2">
-                  {currentStep === AppStep.MATRIX
-                    ? "Ma trận đề thi"
-                    : currentStep === AppStep.SPECS
-                      ? "Bảng đặc tả"
-                      : "Đề thi chi tiết"}
-                  {isEditing && (
-                    <span className="text-xs bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full font-normal">
-                      Chế độ sửa
+          <div className="flex flex-col lg:flex-row gap-6 items-start w-full">
+            <div className="lg:flex-1 w-full min-w-0 h-auto flex flex-col">
+              <div className="bg-white rounded-t-xl border border-slate-200 border-b-0 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <h2 className="font-bold text-slate-800 text-lg flex items-center gap-2 whitespace-nowrap">
+                    {currentStep === AppStep.MATRIX
+                      ? "Ma trận đề thi"
+                      : currentStep === AppStep.SPECS
+                        ? "Bảng đặc tả"
+                        : "Đề thi chi tiết"}
+                    {isEditing && (
+                      <span className="text-xs font-medium text-amber-700">
+                        · Đang chỉnh sửa
+                      </span>
+                    )}
+                  </h2>
+                  {(currentStep === AppStep.MATRIX ||
+                    currentStep === AppStep.SPECS) && (
+                    <span className="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-500 border-l border-slate-200 pl-3 whitespace-nowrap">
+                      <FileText className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Khổ giấy: A4 Ngang (Landscape)</span>
                     </span>
                   )}
-                </h2>
-                <div className="flex gap-2">
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(currentStep === AppStep.MATRIX ||
+                    currentStep === AppStep.SPECS) && (
+                    <div
+                      className="flex items-center bg-slate-100 border border-slate-200 rounded-lg p-0.5 mr-1 shrink-0"
+                      aria-label="Điều khiển thu phóng trang"
+                    >
+                      <button
+                        type="button"
+                        onClick={handlePaperZoomOut}
+                        disabled={effectivePaperZoom <= 0.5}
+                        className="p-1.5 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        title="Thu nhỏ (-10%)"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePaperZoomReset100}
+                        className={`px-2 py-1 rounded-md text-xs font-semibold tabular-nums transition-colors whitespace-nowrap ${
+                          paperZoomMode === "manual" &&
+                          Math.abs(effectivePaperZoom - 1) < 0.01
+                            ? "bg-white text-blue-600 shadow-sm"
+                            : "text-slate-700 hover:bg-white"
+                        }`}
+                        title="Đặt lại tỷ lệ 100%"
+                      >
+                        {Math.round(effectivePaperZoom * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePaperZoomIn}
+                        disabled={effectivePaperZoom >= 1.3}
+                        className="p-1.5 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                        title="Phóng to (+10%)"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                      <div className="w-px h-4 bg-slate-300 mx-0.5" />
+                      <button
+                        type="button"
+                        onClick={handlePaperZoomFit}
+                        className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          paperZoomMode === "fit"
+                            ? "bg-white text-blue-600 shadow-sm"
+                            : "text-slate-600 hover:bg-white hover:text-slate-900"
+                        }`}
+                        title="Tự động thu phóng vừa chiều rộng màn hình"
+                      >
+                        <Maximize2 className="w-3.5 h-3.5" />
+                        <span>Vừa màn hình</span>
+                      </button>
+                    </div>
+                  )}
+
                   {currentStep === AppStep.EXAM && !isEditing && (
                     <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 mr-2">
                       <button
@@ -3328,7 +4061,7 @@ const App: React.FC = () => {
                           variant="outline"
                           onClick={handleRestoreColumns}
                           icon={<RefreshCw className="w-4 h-4 text-indigo-500" />}
-                          className="border-indigo-200 text-indigo-700 bg-indigo-50/30 hover:bg-indigo-50 hover:border-indigo-300 shadow-sm"
+                          className="border-indigo-200 text-indigo-700 bg-indigo-50/30 hover:bg-indigo-50 hover:border-indigo-300 shadow-sm whitespace-nowrap shrink-0"
                           title="Bảo đảm bảng hiển thị rộng rãi, không bị trình duyệt co giãn sai lệch cột"
                         >
                           Khôi phục cột
@@ -3342,16 +4075,28 @@ const App: React.FC = () => {
                               ? genState.matrix
                               : currentStep === AppStep.SPECS
                                 ? genState.specs
-                                : genState.exam,
+                                : displayedExamHtml || genState.exam,
                           )
                         }
                         icon={<Pencil className="w-4 h-4" />}
+                        className="whitespace-nowrap shrink-0"
                       >
                         Chỉnh sửa
                       </Button>
                     </div>
                   ) : (
                     <>
+                      {(currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS) && (
+                        <Button
+                          variant="outline"
+                          onClick={handleRestoreColumns}
+                          icon={<RefreshCw className="w-4 h-4 text-indigo-500" />}
+                          className="border-indigo-200 text-indigo-700 bg-indigo-50/30 hover:bg-indigo-50 hover:border-indigo-300 shadow-sm whitespace-nowrap shrink-0"
+                          title="Chuẩn hóa lại độ rộng cột chuẩn A4 Ngang"
+                        >
+                          Khôi phục cột
+                        </Button>
+                      )}
                       {currentStep === AppStep.EXAM && (
                         <>
                           <Button
@@ -3377,12 +4122,14 @@ const App: React.FC = () => {
                         variant="secondary"
                         onClick={() => setIsEditing(false)}
                         icon={<X className="w-4 h-4" />}
+                        className="whitespace-nowrap shrink-0"
                       >
                         Hủy
                       </Button>
                       <Button
                         onClick={saveEdit}
                         icon={<Save className="w-4 h-4" />}
+                        className="whitespace-nowrap shrink-0"
                       >
                         Lưu
                       </Button>
@@ -3391,7 +4138,7 @@ const App: React.FC = () => {
                 </div>
               </div>
 
-              <div className="flex-1 bg-slate-100 border border-slate-200 h-auto overflow-visible relative">
+              <div className="flex-1 bg-slate-100 border border-slate-200 rounded-b-xl h-auto overflow-hidden relative">
                 {genState.isLoading ? (
                   <div className="absolute inset-0 flex items-center justify-center bg-white/80 z-10">
                     <div className="text-center">
@@ -3638,43 +4385,140 @@ const App: React.FC = () => {
                       </div>
                     </div>
 
-                    <div className="p-8 flex justify-center h-auto overflow-visible">
+                    {currentStep === AppStep.MATRIX ||
+                    currentStep === AppStep.SPECS ? (
                       <div
-                        className={`bg-white shadow-xl ${isPreviewMobile ? "w-[375px] h-[667px] rounded-[2rem] border-[12px] border-slate-900 overflow-y-auto" : currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS ? "w-[297mm] min-h-[210mm]" : "w-[210mm] min-h-[297mm]"} relative`}
-                        style={
-                          !isPreviewMobile
-                            ? {
-                                paddingTop: `${visualConfig.margins.top}cm`,
-                                paddingBottom: `${visualConfig.margins.bottom}cm`,
-                                paddingLeft: `${visualConfig.margins.left}cm`,
-                                paddingRight: `${visualConfig.margins.right}cm`,
-                                fontFamily: visualConfig.fontFamily,
-                                fontSize: visualConfig.fontSize,
-                                lineHeight: visualConfig.lineHeight,
-                                color: visualConfig.primaryColor,
-                              }
-                            : { padding: "1.5rem" }
-                        }
+                        ref={paperViewportRef}
+                        className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8"
                       >
-                        <style>{`
+                        <div
+                          className="mx-auto transition-[width,min-height] duration-150 ease-out"
+                          style={{
+                            width: `${A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom}px`,
+                            minHeight: `${paperUnscaledHeight * effectivePaperZoom}px`,
+                          }}
+                        >
+                          <div
+                            ref={paperSurfaceRef}
+                            className="bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border origin-top-left relative"
+                            style={{
+                              width: `${A4_LANDSCAPE_WIDTH_PX}px`,
+                              minHeight: `${A4_LANDSCAPE_MIN_HEIGHT_PX}px`,
+                              padding: DOCUMENT_FORMAT_SSOT.landscape.paddingCss,
+                              transform: `scale(${effectivePaperZoom})`,
+                              transformOrigin: "top left",
+                              fontFamily: DOCUMENT_FORMAT_SSOT.typography.fontFamilyCss,
+                              fontSize: DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss,
+                              lineHeight: DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss,
+                              color: DOCUMENT_FORMAT_SSOT.typography.textColorHex,
+                            }}
+                          >
+                            <style>{`
+                              .print-editor-content {
+                                font-family: ${DOCUMENT_FORMAT_SSOT.typography.fontFamilyCss};
+                                font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss};
+                                line-height: ${DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss};
+                                color: ${DOCUMENT_FORMAT_SSOT.typography.textColorHex};
+                                outline: none;
+                              }
+                              .print-editor-content table {
+                                border-collapse: collapse !important;
+                                width: 100% !important;
+                                table-layout: fixed !important;
+                                margin-bottom: 6pt;
+                                border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss} !important;
+                              }
+                              .print-editor-content td, .print-editor-content th {
+                                border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss} !important;
+                                padding: ${DOCUMENT_FORMAT_SSOT.landscape.cellPaddingCss} !important;
+                                vertical-align: top;
+                                text-align: justify;
+                                word-break: normal !important;
+                                overflow-wrap: break-word !important;
+                                font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss} !important;
+                                line-height: ${DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss} !important;
+                              }
+                              .print-editor-content [data-nowrap="true"],
+                              .print-editor-content table thead tr:nth-child(3) th,
+                              .print-editor-content table thead tr:first-child th:first-child {
+                                white-space: nowrap !important;
+                                word-break: normal !important;
+                                overflow-wrap: normal !important;
+                                font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss} !important;
+                                line-height: ${DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss} !important;
+                                padding: 2pt 1.5pt !important;
+                                text-align: center !important;
+                                vertical-align: middle !important;
+                              }
+                              .print-editor-content table thead tr,
+                              .print-editor-content table tr:first-child {
+                                text-align: center !important;
+                              }
+                              .print-editor-content table thead th,
+                              .print-editor-content table thead td,
+                              .print-editor-content table tr:first-child th,
+                              .print-editor-content table tr:first-child td {
+                                text-align: center !important;
+                                vertical-align: middle !important;
+                              }
+                              .print-editor-content h1, .print-editor-content h2, .print-editor-content h3, .print-editor-content h4 {
+                                text-align: center !important;
+                                margin: 6pt 0 4pt 0;
+                                font-weight: bold !important;
+                                text-transform: uppercase;
+                                line-height: ${DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss} !important;
+                              }
+                              .print-editor-content p { margin-top: 0; margin-bottom: 0; text-align: justify; line-height: ${DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss}; }
+                            `}</style>
+                            <div
+                              ref={editorRef}
+                              className="print-editor-content matrix-specs-editor"
+                              contentEditable={true}
+                              suppressContentEditableWarning={true}
+                              dangerouslySetInnerHTML={{ __html: editValue }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8 flex justify-center h-auto">
+                        <div
+                          className={`bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border ${isPreviewMobile ? "w-[375px] h-[667px] rounded-[2rem] border-[12px] border-slate-900 overflow-y-auto" : "w-[210mm] min-h-[297mm] shrink-0"} relative`}
+                          style={
+                            !isPreviewMobile
+                              ? {
+                                  paddingTop: `${visualConfig.margins.top}cm`,
+                                  paddingBottom: `${visualConfig.margins.bottom}cm`,
+                                  paddingLeft: `${visualConfig.margins.left}cm`,
+                                  paddingRight: `${visualConfig.margins.right}cm`,
+                                  fontFamily: visualConfig.fontFamily,
+                                  fontSize: visualConfig.fontSize,
+                                  lineHeight: visualConfig.lineHeight,
+                                  color: visualConfig.primaryColor,
+                                }
+                              : { padding: "1.5rem" }
+                          }
+                        >
+                          <style>{`
                                                 .print-editor-content {
-                                                    font-family: 'Times New Roman', serif;
-                                                    font-size: 13pt;
-                                                    line-height: 1.3;
-                                                    color: #000;
+                                                    font-family: ${visualConfig.fontFamily};
+                                                    font-size: ${visualConfig.fontSize};
+                                                    line-height: ${visualConfig.lineHeight};
+                                                    color: ${visualConfig.primaryColor};
                                                     outline: none;
                                                 }
                                                 .print-editor-content table { 
                                                     border-collapse: collapse !important; 
                                                     width: 100%; 
-                                                    margin-bottom: 1rem; 
-                                                    border: 1px solid black !important;
+                                                    margin-bottom: 6pt; 
+                                                    border: ${DOCUMENT_FORMAT_SSOT.portrait.borderCss} !important;
                                                 }
                                                 .print-editor-content td, .print-editor-content th { 
-                                                    border: 1px solid black !important; 
-                                                    padding: 5px; 
+                                                    border: ${DOCUMENT_FORMAT_SSOT.portrait.borderCss} !important; 
+                                                    padding: 3pt 5pt; 
                                                     vertical-align: top; 
                                                     text-align: justify;
+                                                    line-height: ${visualConfig.lineHeight};
                                                 }
                                                 .print-editor-content table thead tr,
                                                 .print-editor-content table tr:first-child {
@@ -3693,16 +4537,64 @@ const App: React.FC = () => {
                                                 .print-editor-content .exam-header-block th {
                                                     text-align: center !important;
                                                 }
-                                                .print-editor-content .header-table td { border: none !important; }
+                                                .print-editor-content .header-table td:not(.omr-exam-code-cell),
+                                                .print-editor-content .omr-header-table td,
+                                                .print-editor-content .omr-candidate-table td:not(.omr-exam-code-cell) {
+                                                    border: none !important;
+                                                }
+                                                .print-editor-content .omr-header-table td {
+                                                    text-align: center !important;
+                                                }
+                                                .print-editor-content .omr-candidate-table td:first-child {
+                                                    text-align: left !important;
+                                                }
+                                                .print-editor-content td.omr-exam-code-cell {
+                                                    border: 1.5px solid #000 !important;
+                                                    text-align: center !important;
+                                                    vertical-align: middle !important;
+                                                    padding: 4px 10px !important;
+                                                    font-weight: bold !important;
+                                                    white-space: nowrap !important;
+                                                }
+                                                .print-editor-content table.student-answer-grid {
+                                                    table-layout: fixed !important;
+                                                    width: 100% !important;
+                                                }
+                                                .print-editor-content table.student-answer-grid th,
+                                                .print-editor-content table.student-answer-grid td {
+                                                    text-align: center !important;
+                                                    vertical-align: middle !important;
+                                                    padding: 4px 2px !important;
+                                                    white-space: nowrap !important;
+                                                }
+                                                .print-editor-content table.student-answer-grid th:first-child,
+                                                .print-editor-content table.student-answer-grid td:first-child {
+                                                    width: ${DOCUMENT_FORMAT_SSOT.examFormats.directAnswerGrid.labelColWidthPct}% !important;
+                                                    min-width: ${DOCUMENT_FORMAT_SSOT.examFormats.directAnswerGrid.labelColMinWidthPx}px !important;
+                                                    font-weight: bold !important;
+                                                }
+                                                .print-editor-content table.omr-matching-table {
+                                                    table-layout: fixed !important;
+                                                }
+                                                .print-editor-content table.omr-matching-table td {
+                                                    width: ${DOCUMENT_FORMAT_SSOT.examFormats.omr.matchingColWidthPct}% !important;
+                                                    text-align: left !important;
+                                                }
+                                                .print-editor-content .omr-tf-item {
+                                                    margin: 0 0 0 ${DOCUMENT_FORMAT_SSOT.examFormats.omr.tfIndentPx}px !important;
+                                                    text-align: left !important;
+                                                    line-height: ${visualConfig.lineHeight} !important;
+                                                }
                                                 .print-editor-content h1, .print-editor-content h2, .print-editor-content h3, .print-editor-content h4 { 
                                                     text-align: center !important; 
-                                                    margin: 10px 0; 
+                                                    margin: 6pt 0 4pt 0; 
                                                     font-weight: bold !important; 
                                                     text-transform: uppercase;
+                                                    line-height: ${visualConfig.lineHeight};
                                                 }
                                                 .print-editor-content img { max-width: 100%; height: auto; }
                                                 .print-editor-content ul, .print-editor-content ol { padding-left: 20px; }
-                                                .print-editor-content p { margin-bottom: 0.5em; text-align: justify; }
+                                                .print-editor-content p { margin-top: 0; margin-bottom: 0; text-align: justify; line-height: ${visualConfig.lineHeight}; }
 
                                                 /* SCRATCH BLOCKS CSS */
                                                 .scratch-block { display: inline-flex; align-items: center; padding: 6px 10px; margin: 2px; border-radius: 5px; color: white; font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 13px; font-weight: bold; box-shadow: 0 1px 3px rgba(0,0,0,0.2); border: 1px solid rgba(0,0,0,0.1); white-space: nowrap; vertical-align: middle; }
@@ -3723,15 +4615,16 @@ const App: React.FC = () => {
                                                 .scratch-c-mouth { border-left: 12px solid; padding-left: 8px; min-height: 20px; display: flex; flex-direction: column; }
                                                 .scratch-c-bottom { height: 12px; border-left: 12px solid; border-bottom-left-radius: 5px; border-bottom-right-radius: 5px; opacity: 0.9; }
                                             `}</style>
-                        <div
-                          ref={editorRef}
-                          className="print-editor-content"
-                          contentEditable={true}
-                          suppressContentEditableWarning={true}
-                          dangerouslySetInnerHTML={{ __html: editValue }}
-                        />
+                          <div
+                            ref={editorRef}
+                            className="print-editor-content"
+                            contentEditable={true}
+                            suppressContentEditableWarning={true}
+                            dangerouslySetInnerHTML={{ __html: editValue }}
+                          />
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 ) : (
                   <div
@@ -3742,7 +4635,7 @@ const App: React.FC = () => {
                         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-6 bg-slate-950 rounded-b-xl z-20"></div>
                         <div className="w-full h-full bg-white rounded-[2rem] overflow-y-auto p-5 pb-10 custom-mobile-preview">
                           <MarkdownView
-                            content={genState.exam}
+                            content={displayedExamHtml || genState.exam}
                             config={visualConfig}
                           />
                         </div>
@@ -3750,29 +4643,73 @@ const App: React.FC = () => {
                           <div className="w-1.5 h-1.5 bg-slate-800 rounded-full"></div>
                         </div>
                       </div>
+                    ) : currentStep === AppStep.MATRIX ||
+                      currentStep === AppStep.SPECS ? (
+                      <div
+                        ref={paperViewportRef}
+                        className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8"
+                      >
+                        <div
+                          className="mx-auto transition-[width,min-height] duration-150 ease-out"
+                          style={{
+                            width: `${A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom}px`,
+                            minHeight: `${paperUnscaledHeight * effectivePaperZoom}px`,
+                          }}
+                        >
+                          <div
+                            ref={paperSurfaceRef}
+                            className="bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border origin-top-left"
+                            style={{
+                              width: `${A4_LANDSCAPE_WIDTH_PX}px`,
+                              minHeight: `${A4_LANDSCAPE_MIN_HEIGHT_PX}px`,
+                              padding: DOCUMENT_FORMAT_SSOT.landscape.paddingCss,
+                              transform: `scale(${effectivePaperZoom})`,
+                              transformOrigin: "top left",
+                            }}
+                          >
+                            <MarkdownView
+                              content={
+                                currentStep === AppStep.MATRIX
+                                  ? genState.matrix
+                                  : genState.specs
+                              }
+                              config={visualConfig}
+                              isMatrixOrSpecs={true}
+                              embeddedInPaper={true}
+                            />
+                          </div>
+                        </div>
+                      </div>
                     ) : (
-                      <MarkdownView
-                        content={
-                          currentStep === AppStep.MATRIX
-                            ? genState.matrix
-                            : currentStep === AppStep.SPECS
-                              ? genState.specs
-                              : genState.exam
-                        }
-                        config={visualConfig}
-                        isMatrixOrSpecs={currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS}
-                      />
+                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8 flex justify-center">
+                        <div
+                          className="bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border w-[210mm] min-h-[297mm] shrink-0"
+                          style={{
+                            paddingTop: `${visualConfig.margins.top}cm`,
+                            paddingBottom: `${visualConfig.margins.bottom}cm`,
+                            paddingLeft: `${visualConfig.margins.left}cm`,
+                            paddingRight: `${visualConfig.margins.right}cm`,
+                          }}
+                        >
+                          <MarkdownView
+                            content={displayedExamHtml || genState.exam}
+                            config={visualConfig}
+                            isMatrixOrSpecs={false}
+                            embeddedInPaper={true}
+                          />
+                        </div>
+                      </div>
                     )}
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Right Column: Actions (Sidebar 20% Width) */}
-            <div className="lg:w-1/5 lg:min-w-[260px] w-full flex-shrink-0 flex flex-col gap-4 h-auto">
-              <div className="bg-white p-5 rounded-xl shadow-sm border border-slate-200 h-auto flex flex-col">
+            {/* Right Column: Actions (Responsive Fixed-Floor Sidebar) */}
+            <div className="lg:w-[275px] xl:w-[295px] w-full flex-shrink-0 flex flex-col gap-4 h-auto">
+              <div className="bg-white p-4 sm:p-5 rounded-xl shadow-sm border border-slate-200 h-auto flex flex-col">
                 <h3 className="font-bold text-slate-800 mb-4 text-sm shrink-0">Thao tác</h3>
-                <div className="flex-1 pr-1 flex flex-col gap-[12px]">
+                <div className="flex-1 flex flex-col gap-[12px]">
                   {currentStep === AppStep.MATRIX && (
                     <div className="flex flex-col gap-[12px]">
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
@@ -3794,7 +4731,24 @@ const App: React.FC = () => {
                         variant="outline"
                         className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
                         onClick={() =>
-                          handleDownloadExcel(genState.matrix, "Ma_tran")
+                          handleExportWord(
+                            getLiveStepContent(AppStep.MATRIX),
+                            "01_Ma_tran",
+                            "full",
+                          )
+                        }
+                        icon={<FileText className="w-4 h-4" />}
+                      >
+                        Xuất Word Ma trận (.docx)
+                      </Button>
+                      <Button
+                        variant="outline"
+                        className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
+                        onClick={() =>
+                          handleDownloadExcel(
+                            getLiveStepContent(AppStep.MATRIX),
+                            "01_Ma_tran",
+                          )
                         }
                         icon={<FileSpreadsheet className="w-4 h-4" />}
                       >
@@ -3836,6 +4790,24 @@ const App: React.FC = () => {
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
                         Tiếp tục quy trình
                       </p>
+                      
+                      <div className="bg-slate-50 border border-slate-100 p-3 rounded-xl space-y-1.5 shadow-sm">
+                        <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                          Chế độ AI biên soạn đề (Bước 4)
+                        </label>
+                        <select
+                          value={normalizeAIMode(aiModel)}
+                          onChange={(e) => setAiModel(e.target.value)}
+                          className="w-full text-xs bg-white border border-slate-200 rounded px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-all"
+                        >
+                          {AI_MODE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.shortLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
                       <Button
                         className="w-full bg-blue-600 hover:bg-blue-700 shadow-sm"
                         onClick={handleGenerateStep3}
@@ -3852,7 +4824,24 @@ const App: React.FC = () => {
                         variant="outline"
                         className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
                         onClick={() =>
-                          handleDownloadExcel(genState.specs, "Bang_dac_ta")
+                          handleExportWord(
+                            getLiveStepContent(AppStep.SPECS),
+                            "02_Bang_dac_ta",
+                            "full",
+                          )
+                        }
+                        icon={<FileText className="w-4 h-4" />}
+                      >
+                        Xuất Word Đặc tả (.docx)
+                      </Button>
+                      <Button
+                        variant="outline"
+                        className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
+                        onClick={() =>
+                          handleDownloadExcel(
+                            getLiveStepContent(AppStep.SPECS),
+                            "02_Bang_dac_ta",
+                          )
                         }
                         icon={<FileSpreadsheet className="w-4 h-4" />}
                       >
@@ -3891,6 +4880,24 @@ const App: React.FC = () => {
                           }))
                         }
                       />
+
+                      <div className="bg-slate-50 border border-slate-100 p-3 rounded-xl space-y-1.5 shadow-sm">
+                        <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider">
+                          Chế độ AI tạo lại
+                        </label>
+                        <select
+                          value={normalizeAIMode(aiModel)}
+                          onChange={(e) => setAiModel(e.target.value)}
+                          className="w-full text-xs bg-white border border-slate-200 rounded px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer outline-none focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-all"
+                        >
+                          {AI_MODE_OPTIONS.map((opt) => (
+                            <option key={opt.id} value={opt.id}>
+                              {opt.shortLabel}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
                       <Button
                         variant="secondary"
                         className="w-full bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
@@ -3922,49 +4929,105 @@ const App: React.FC = () => {
                         Tải toàn bộ (Zip)
                       </Button>
 
-                      {/* Section 3: Xuất Word */}
+                      {/* Section 3: Mẫu đề & Xuất Word */}
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-2 border-t border-slate-100">
-                        Xuất Word (.docx)
+                        Mẫu đề & Xuất Word (.docx)
                       </p>
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2">
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInputData((prev) => ({
+                                ...prev,
+                                examFormat: "direct",
+                              }))
+                            }
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                              (inputData.examFormat || "direct") === "direct"
+                                ? "bg-blue-600 text-white shadow-sm"
+                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                            }`}
+                          >
+                            Mẫu 1: Trực tiếp
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setInputData((prev) => ({
+                                ...prev,
+                                examFormat: "omr-sheet",
+                              }))
+                            }
+                            className={`px-2 py-1.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
+                              inputData.examFormat === "omr-sheet"
+                                ? "bg-blue-600 text-white shadow-sm"
+                                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-100"
+                            }`}
+                          >
+                            Mẫu 2: Phiếu tô
+                          </button>
+                        </div>
+                        {inputData.examFormat === "omr-sheet" && (
+                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
+                            <span className="text-[11px] font-semibold text-slate-600">
+                              Mã đề thi:
+                            </span>
+                            <input
+                              type="text"
+                              maxLength={8}
+                              value={inputData.examCode ?? "101"}
+                              onChange={(e) =>
+                                setInputData((prev) => ({
+                                  ...prev,
+                                  examCode: e.target.value,
+                                }))
+                              }
+                              placeholder="101"
+                              className="w-20 border border-slate-300 rounded-md px-2 py-0.5 text-xs font-bold text-slate-800 text-center bg-white focus:ring-1 focus:ring-blue-500 outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
                       <Button
                         variant="outline"
-                        className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
+                        className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
                         onClick={() =>
                           handleExportWord(
                             genState.exam || editValue,
-                            "De_Thi_Full",
+                            "05_De_thi_va_Dap_an",
                             "full",
                           )
                         }
-                        icon={<FileText className="w-4 h-4 flex-shrink-0" />}
+                        icon={<FileText className="w-4 h-4 shrink-0" />}
                       >
                         Đề thi đầy đủ (Đề & Đáp án)
                       </Button>
                       <Button
                         variant="outline"
-                        className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
+                        className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
                         onClick={() =>
                           handleExportWord(
                             genState.exam || editValue,
-                            "De_Thi_Only",
+                            "03_De_thi",
                             "exam",
                           )
                         }
-                        icon={<FileSignature className="w-4 h-4 flex-shrink-0" />}
+                        icon={<FileSignature className="w-4 h-4 shrink-0" />}
                       >
                         Chỉ Đề thi
                       </Button>
                       <Button
                         variant="outline"
-                        className="w-full text-blue-600 border-blue-200 hover:bg-blue-50"
+                        className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
                         onClick={() =>
                           handleExportWord(
                             genState.exam || editValue,
-                            "Dap_An_Only",
+                            "04_Huong_dan_cham",
                             "key",
                           )
                         }
-                        icon={<Split className="w-4 h-4 flex-shrink-0" />}
+                        icon={<Split className="w-4 h-4 shrink-0" />}
                       >
                         Chỉ Đáp án
                       </Button>
@@ -3985,7 +5048,7 @@ const App: React.FC = () => {
                         variant="outline"
                         className="w-full text-slate-600 border-slate-200 hover:bg-slate-50"
                         onClick={() =>
-                          handleDownloadExcel(genState.matrix, "Ma_tran")
+                          handleDownloadExcel(genState.matrix, "01_Ma_tran")
                         }
                         icon={<FileSpreadsheet className="w-4 h-4" />}
                       >
@@ -3995,7 +5058,7 @@ const App: React.FC = () => {
                         variant="outline"
                         className="w-full text-slate-600 border-slate-200 hover:bg-slate-50"
                         onClick={() =>
-                          handleDownloadExcel(genState.specs, "Bang_dac_ta")
+                          handleDownloadExcel(genState.specs, "02_Bang_dac_ta")
                         }
                         icon={<FileSpreadsheet className="w-4 h-4" />}
                       >
@@ -4042,10 +5105,9 @@ const App: React.FC = () => {
                             </div>
                             <div>
                               <label className="block text-[10px] text-slate-500 mb-1">
-                                Cỡ chữ
+                                Cỡ chữ (Đề thi)
                               </label>
-                              <input
-                                type="text"
+                              <select
                                 className="w-full text-[11px] p-2 border border-slate-200 rounded-md bg-white outline-none focus:ring-1 focus:ring-blue-500"
                                 value={visualConfig.fontSize}
                                 onChange={(e) =>
@@ -4054,7 +5116,11 @@ const App: React.FC = () => {
                                     fontSize: e.target.value,
                                   }))
                                 }
-                              />
+                              >
+                                <option value="14pt">14pt (Chuẩn mặc định)</option>
+                                <option value="13pt">13pt (Tiết kiệm trang)</option>
+                                <option value="12pt">12pt (Thu gọn)</option>
+                              </select>
                             </div>
                             <div>
                               <label className="block text-[10px] text-slate-500 mb-1">
@@ -4173,7 +5239,7 @@ const App: React.FC = () => {
             <div className="w-8 h-8 bg-green-500 rounded-full flex items-center justify-center shrink-0">
               <Check className="w-5 h-5 text-white stroke-[3px]" />
             </div>
-            <p className="font-bold text-sm whitespace-nowrap">
+            <p className="font-bold text-sm text-center max-w-[85vw] break-words">
               {successMessage}
             </p>
           </motion.div>

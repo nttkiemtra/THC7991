@@ -8,7 +8,14 @@ import cors from 'cors';
 import { GoogleGenAI, Type, Schema } from '@google/genai';
 import { generateWordDocx } from './generate_docx';
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
 
 async function startServer() {
   const app = express();
@@ -70,7 +77,7 @@ OUTPUT JSON FORMAT:
 }`;
 
       const response = await ai.models.generateContent({
-        model: 'gemini-1.5-flash',
+        model: 'gemini-3.5-flash',
         contents: prompt,
         config: {
           responseMimeType: 'application/json',
@@ -153,13 +160,19 @@ BẠN BẮT BUỘC PHẢI TRẢ VỀ JSON VỚI SCHEMA SAU ĐÂY:
 }
 `;
 
+      let finalInstruction = systemInstruction;
+      if (req.body.useTikZ) {
+        finalInstruction += "\n\nBẮT BUỘC: Nếu câu hỏi cần hình ảnh minh họa, hãy sinh mã lệnh TikZ chuẩn xác.";
+      }
+      const modelTemperature = typeof req.body.temperature === 'number' ? req.body.temperature : 0.6;
+
       const response = await ai.models.generateContent({
-        model: 'gemini-1.5-pro',
+        model: 'gemini-3.1-pro-preview',
         contents: `INPUT:\n${userPrompt}`,
         config: {
-          systemInstruction: systemInstruction,
+          systemInstruction: finalInstruction,
           responseMimeType: 'application/json',
-          temperature: 0.2
+          temperature: modelTemperature
         }
       });
 

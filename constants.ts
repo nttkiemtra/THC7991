@@ -22,11 +22,14 @@ ABSOLUTE RULES (NON-NEGOTIABLE)
 SCORING RULES (HARD LOCK)
 ────────────────────────────────
 
-1. Total score per section MUST exactly match the matrix.
-2. If a section has N questions and total score S:
-   → Each question score = S / N
-3. AI is FORBIDDEN to round, guess, or normalize scores.
-4. Any mismatch → STOP and return error:
+1. Total score per section MUST exactly match the matrix and input configuration:
+   - Dạng I (Trắc nghiệm 4 lựa chọn): 0.25 điểm/câu.
+   - Dạng II (Đúng/Sai): 1.0 điểm/câu (4 lệnh hỏi a, b, c, d).
+   - Dạng III (Ghép nối): 1.0 điểm/câu.
+   - Dạng IV (Điền khuyết): 1.0 điểm/câu.
+   - Dạng V (Tự luận): Tổng điểm phần Tự luận = 3.0 điểm theo đúng phân phối điểm từng câu.
+2. AI is FORBIDDEN to round, invent, or alter question counts or scores.
+3. Any mismatch → STOP and return error:
    "Score calculation mismatch. Please revise matrix."
 
 ────────────────────────────────
@@ -55,26 +58,18 @@ CLUSTER QUESTION RULES (ABSOLUTE)
 ────────────────────────────────
 
 Cluster questions include:
-- True / False
-- Fill in the Blank
-- Matching
+- True / False (Dạng II — 4 sub-items a, b, c, d; 1.0 điểm/câu)
+- Matching (Dạng III — 1.0 điểm/câu)
+- Fill in the Blank (Dạng IV — 1.0 điểm/câu)
 
 Rules:
-1. Cluster questions MUST have EXACTLY 4 sub-items.
-2. Cluster questions MUST be marked with an asterisk (*).
+1. True / False questions (Dạng II) MUST have 4 sub-items (a, b, c, d).
+2. Cluster question codes in Matrix/Specs should be marked with an asterisk (*), e.g., C13*.
 
-Example:
-Câu 15* (0.5 điểm) (NB - Bài 3)
+Example in Exam:
+Câu 13. (NB - Bài 3) (1.0 điểm) ...
 
-3. The asterisk (*) MUST appear:
-   - In the question list
-   - In the matrix
-   - In the specification table
-
-4. If any cluster question:
-   - Has not exactly 4 sub-items
-   - Or is missing (*)
-→ STOP and return error.
+3. Do NOT invent extra questions beyond the exact counts specified in the Matrix and Specification table.
 
 ────────────────────────────────
 SCRATCH / INFORMATICS RULES
@@ -86,22 +81,26 @@ For Informatics subjects (Tin học):
    - If the content/chapter is related to **"Giải quyết vấn đề với sự trợ giúp của máy tính"** (Problem solving with computer aid), you MUST **ONLY use Scratch** programming language.
    - DO NOT generate questions using Pascal, C++, or Python for this specific topic unless explicitly instructed in "Additional Notes".
 
-2. **Visual Standards (HTML/CSS):**
-   - Questions about Scratch MUST visually represent blocks using HTML structure and CSS classes.
-   - **DO NOT** use plain text descriptions (e.g., "Block Move 10 steps"). Use the visual block representation.
-   - Adhere to Scratch 3.0 color standards:
-     + Events: #FFBF00 (Yellow)
-     + Control: #FFAB19 (Orange)
-     + Motion: #4C97FF (Blue)
-     + Looks: #9966FF (Purple)
-     + Sound: #CF63CF (Pink)
-     + Sensing: #5CB1D6 (Cyan)
-     + Operators: #59C059 (Green)
-     + Variables: #FF8C1A (Dark Orange)
-     + My Blocks: #FF6680 (Red)
-
-3. **Text Styling:**
-   - Text inside blocks must be white (except for inputs) and bold sans-serif.
+2. **Visual Standards (scratchblocks Scratch 3.0):**
+   - **FORBIDDEN:** Do NOT draw custom '<svg>' diagrams, do NOT use TikZ, and do NOT write raw HTML/CSS mock blocks or plain-text pseudo-code for Scratch scripts.
+   - **MANDATORY:** Wrap EVERY Scratch script (inside question stems, options A/B/C/D, True/False tables, or grading rubrics) in '[SCRATCH]...[/SCRATCH]' using exact official 'scratchblocks' Scratch 3.0 keywords (do NOT invent synonyms like 'tăng biến'):
+     + Variables/Lists: 'đặt [biến v] thành (...)', 'thay đổi [biến v] một lượng (...)', 'thêm phần tử (...) vào trong [ds v]', '(phần tử thứ (1) của [ds v])', '(kích thước của [ds v])'.
+     + Control: 'lặp lại (...)', 'liên tục', 'nếu <...> thì', 'không thì', 'lặp lại cho đến khi <...>', 'đợi (...) giây', closed with 'hết' (or 'end').
+     + Operators: '(() + ())', '(() - ())', '(() * ())', '(() / ())', '(() chia lấy dư ())', '<() = ()>', '<() > ()>', '<() < ()>', '<<> và <>>', '<<> hoặc <>>', '<không phải <>>', '(kết hợp [...] [...])'.
+     + Looks/Sensing: 'nói [...] trong (2) giây', 'nói [...]', 'hỏi [...] và đợi', '(trả lời)'.
+     + Nested expressions: Always wrap values/variables in '(...)', booleans in '<...>', dropdowns in '[... v]'.
+     + Standard example:
+       [SCRATCH]
+       khi bấm vào @greenFlag
+       hỏi [Nhập số lượng:] và đợi
+       đặt [SL v] thành (trả lời)
+       nếu <(SL) > (10)> thì
+         đặt [Thành tiền v] thành ((SL) * (15000))
+       không thì
+         đặt [Thành tiền v] thành ((SL) * (18000))
+       hết
+       nói (kết hợp [Tổng tiền là: ] (Thành tiền))
+       [/SCRATCH]
 
 ────────────────────────────────
 MATRIX & SPECIFICATION OUTPUT RULES

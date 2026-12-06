@@ -157,10 +157,84 @@ const calculateMatrixTotals = (matrix: any[], pointsPerQuestion: number = 0.25) 
     return totals;
 };
 
-// Parser cho [scratch_img:w:h]base64[/scratch_img]
-function parseTextWithImages(text: string, options: any = {}) {
+// Thuật toán parse các block công thức toán học theo equationFormat
+function parseMathFormula(formula: string, format: string = 'MathType (OLE) — sửa được bằng MathType', options: any = {}): any[] {
+    const isOMML = format.includes("OMML") || format.includes("Word");
+
+    if (isOMML) {
+        // Thuật toán parse cho Equation của Word (OMML):
+        // Loại bỏ ký hiệu bọc $, $$, \(, \), \[...
+        let cleanFormula = formula
+            .replace(/^\$\$|\$\$$/g, '')
+            .replace(/^\$|\$$/g, '')
+            .replace(/^\\\[|\\\]$/g, '')
+            .replace(/^\\\(|\\\)$/g, '')
+            .replace(/^\[math\]|\[\/math\]$/gi, '')
+            .trim();
+
+        // Chuẩn hóa ký hiệu toán học phù hợp với font Cambria Math của Word OMML
+        cleanFormula = cleanFormula
+            .replace(/\\times/g, '×')
+            .replace(/\\div/g, '÷')
+            .replace(/\\pm/g, '±')
+            .replace(/\\mp/g, '∓')
+            .replace(/\\le(?![a-zA-Z])/g, '≤')
+            .replace(/\\ge(?![a-zA-Z])/g, '≥')
+            .replace(/\\neq(?![a-zA-Z])/g, '≠')
+            .replace(/\\approx(?![a-zA-Z])/g, '≈')
+            .replace(/\\infty(?![a-zA-Z])/g, '∞')
+            .replace(/\\in(?![a-zA-Z])/g, '∈')
+            .replace(/\\notin(?![a-zA-Z])/g, '∉')
+            .replace(/\\subset(?![a-zA-Z])/g, '⊂')
+            .replace(/\\supset(?![a-zA-Z])/g, '⊃')
+            .replace(/\\cup(?![a-zA-Z])/g, '∪')
+            .replace(/\\cap(?![a-zA-Z])/g, '∩')
+            .replace(/\\emptyset(?![a-zA-Z])/g, '∅')
+            .replace(/\\forall(?![a-zA-Z])/g, '∀')
+            .replace(/\\exists(?![a-zA-Z])/g, '∃')
+            .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
+            .replace(/\\pi(?![a-zA-Z])/g, 'π')
+            .replace(/\\alpha(?![a-zA-Z])/g, 'α')
+            .replace(/\\beta(?![a-zA-Z])/g, 'β')
+            .replace(/\\gamma(?![a-zA-Z])/g, 'γ')
+            .replace(/\\theta(?![a-zA-Z])/g, 'θ');
+
+        return [
+            createRun(cleanFormula, {
+                ...options,
+                font: "Cambria Math",
+                italic: false,
+                bold: options.bold
+            })
+        ];
+    } else {
+        // Thuật toán parse cho MathType (OLE) — sửa được bằng MathType:
+        // Đảm bảo định dạng công thức TeX/LaTeX bọc trong $...$ để MathType trong Word nhận diện thành OLE
+        let clean = formula
+            .replace(/^\$\$|\$\$$/g, '')
+            .replace(/^\$|\$$/g, '')
+            .replace(/^\\\[|\\\]$/g, '')
+            .replace(/^\\\(|\\\)$/g, '')
+            .replace(/^\[math\]|\[\/math\]$/gi, '')
+            .trim();
+
+        const mathTypeExpr = `$${clean}$`;
+        return [
+            createRun(mathTypeExpr, {
+                ...options,
+                font: "Times New Roman",
+                italic: true,
+                bold: options.bold
+            })
+        ];
+    }
+}
+
+// Parser cho [scratch_img:w:h]base64[/scratch_img] và các block công thức toán học
+function parseTextWithImages(text: string, options: any = {}, equationFormat: string = 'MathType (OLE) — sửa được bằng MathType') {
     if (!text) return [createRun("", options)];
-    const regex = /\[scratch_img:(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)\](.*?)\[\/scratch_img\]/g;
+    // Regex kết hợp nhận diện hình ảnh Scratch và các dạng công thức toán ($$, $, \[, \(, [math])
+    const combinedRegex = /(\[scratch_img:(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)\](.*?)\[\/scratch_img\])|(\$\$[\s\S]*?\$\$)|(\$[^\$\n]+?\$)|(\\\[[\s\S]*?\\\])|(\\\([\s\S]*?\\\))|(\[math\][\s\S]*?\[\/math\])/gi;
     let match;
     let lastIndex = 0;
     const runs: any[] = [];
@@ -173,24 +247,32 @@ function parseTextWithImages(text: string, options: any = {}) {
         }
     };
 
-    while ((match = regex.exec(text)) !== null) {
+    while ((match = combinedRegex.exec(text)) !== null) {
         if (match.index > lastIndex) {
             addText(text.substring(lastIndex, match.index));
         }
-        const width = parseFloat(match[1]);
-        const height = parseFloat(match[2]);
-        const base64 = match[3];
-        runs.push(new ImageRun({
-            data: Buffer.from(base64, 'base64'),
-            transformation: { width: width, height: height }
-        }));
+
+        if (match[1]) {
+            // Hình ảnh khối Scratch
+            const width = parseFloat(match[2]);
+            const height = parseFloat(match[3]);
+            const base64 = match[4];
+            runs.push(new ImageRun({
+                data: Buffer.from(base64, 'base64'),
+                transformation: { width: width, height: height }
+            }));
+        } else {
+            // Block công thức toán học
+            const mathBlock = match[0];
+            runs.push(...parseMathFormula(mathBlock, equationFormat, options));
+        }
         lastIndex = match.index + match[0].length;
     }
     if (lastIndex < text.length) addText(text.substring(lastIndex));
     return runs.length ? runs : [createRun("", options)];
 }
 
-function parseHtmlElements(htmlText: string, defaultOptions: any = {}, pOptions: any = {}): any[] {
+function parseHtmlElements(htmlText: string, defaultOptions: any = {}, pOptions: any = {}, equationFormat: string = 'MathType (OLE) — sửa được bằng MathType'): any[] {
     if (!htmlText) return [];
     // Convert newlines out of html tags so parseTextWithImages catches them, 
     // but cheerio might ignore raw text newlines.
@@ -200,7 +282,7 @@ function parseHtmlElements(htmlText: string, defaultOptions: any = {}, pOptions:
     function extractRuns(node: any, options: any): any[] {
         const runs: any[] = [];
         if (node.type === 'text') {
-            runs.push(...parseTextWithImages(node.data, options));
+            runs.push(...parseTextWithImages(node.data, options, equationFormat));
         } else if (node.type === 'tag') {
             const tag = node.name.toLowerCase();
             const newOpts = { ...options };
@@ -209,10 +291,15 @@ function parseHtmlElements(htmlText: string, defaultOptions: any = {}, pOptions:
             if (tag === 'u') newOpts.underline = true;
             if (tag === 'br') runs.push(createRun("", { break: 1, ...options }));
             
-            // support latex if it's the span output by our rich text editor
+            // support latex if it's the span output by our rich text editor or math tags
             if (tag === 'span' && node.attribs['data-latex']) {
                const latex = node.attribs['data-latex'];
-               runs.push(createRun(latex, { ...newOpts, italic: true }));
+               runs.push(...parseMathFormula(latex, equationFormat, newOpts));
+               return runs;
+            }
+            if (tag === 'math' || (tag === 'span' && (node.attribs.class || '').includes('math'))) {
+               const mathContent = $(node).text();
+               runs.push(...parseMathFormula(mathContent, equationFormat, newOpts));
                return runs;
             }
 
@@ -281,6 +368,7 @@ function parseHtmlElements(htmlText: string, defaultOptions: any = {}, pOptions:
 
 export async function generateWordDocx(jsonData: any, outputPath: string) {
     const children: any[] = [];
+    const equationFormat = jsonData.equationFormat || jsonData.settings?.equationFormat || 'MathType (OLE) — sửa được bằng MathType';
 
     // ====== 1. HEADER (Bảng ẩn viền) ======
     if (jsonData.headerConfig) {
@@ -355,7 +443,7 @@ export async function generateWordDocx(jsonData: any, outputPath: string) {
             // --- Lặp câu hỏi ---
             if (sec.questions) {
                 sec.questions.forEach((q: any, qIdx: number) => {
-                    children.push(...parseHtmlElements(`<b>Câu ${qIdx + 1}:</b> ` + (q.question || q.text), {}, { alignment: AlignmentType.JUSTIFIED, spacingAfter: 120 }));
+                    children.push(...parseHtmlElements(`<b>Câu ${qIdx + 1}:</b> ` + (q.question || q.text), {}, { alignment: AlignmentType.JUSTIFIED, spacingAfter: 120 }, equationFormat));
 
                     if (sec.type === 'multiple_choice' && q.options) {
                         const prefixes = ['A', 'B', 'C', 'D', 'E', 'F'];
@@ -365,15 +453,15 @@ export async function generateWordDocx(jsonData: any, outputPath: string) {
                             q.options.forEach((opt: string, i: number) => {
                                 combinedHtml += `<b>${prefixes[i]}.</b> ${opt} &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; `;
                             });
-                            children.push(...parseHtmlElements(combinedHtml, {}, { alignment: AlignmentType.JUSTIFIED }));
+                            children.push(...parseHtmlElements(combinedHtml, {}, { alignment: AlignmentType.JUSTIFIED }, equationFormat));
                         } else {
                             q.options.forEach((opt: string, i: number) => {
-                                children.push(...parseHtmlElements(`<b>${prefixes[i]}.</b> ${opt}`, {}, { alignment: AlignmentType.JUSTIFIED }));
+                                children.push(...parseHtmlElements(`<b>${prefixes[i]}.</b> ${opt}`, {}, { alignment: AlignmentType.JUSTIFIED }, equationFormat));
                             });
                         }
                     } else if (sec.type === 'true_false' && q.statements) {
                         q.statements.forEach((st: any, i: number) => {
-                            children.push(...parseHtmlElements(`<b>${String.fromCharCode(97+i)}.</b> ` + st.text, {}, { alignment: AlignmentType.JUSTIFIED, indentLeft: 0.3 }));
+                            children.push(...parseHtmlElements(`<b>${String.fromCharCode(97+i)}.</b> ` + st.text, {}, { alignment: AlignmentType.JUSTIFIED, indentLeft: 0.3 }, equationFormat));
                         });
                     }
                     // Các phần khác (Essay, Fill-in) tự động sinh dòng kẻ nếu cần...
