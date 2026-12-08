@@ -111,14 +111,14 @@ const SettingsModal: React.FC<Props> = ({
             <ShieldCheck className="w-5 h-5 text-emerald-600 mt-0.5 flex-shrink-0" />
             <div className="text-xs text-emerald-900 leading-relaxed space-y-1">
               <p className="font-bold">
-                Cơ chế định tuyến & chống lỗi hạn mức (429) tự động
+                Cơ chế định tuyến, tối ưu tốc độ &amp; chống lỗi 504 / 429 tự động
               </p>
               <p>
-                Ở chế độ <strong>Tự động thông minh</strong>, hệ thống dùng{" "}
-                <strong>Flash</strong> cho Ma trận &amp; Bảng đặc tả để tính
-                toán nhanh; chuyển sang <strong>Pro</strong> khi soạn Đề thi chi
-                tiết và <strong>tự động chuyển êm sang Flash (suy luận cao)</strong>{" "}
-                nếu gặp lỗi quá tải hoặc hết hạn mức 429.
+                Ở chế độ <strong>Tự động thông minh</strong>, hệ thống ưu tiên{" "}
+                <strong>Flash</strong> với mức suy luận thích ứng (nhanh gọn khi
+                lập Ma trận &amp; Đặc tả, cân bằng khi soạn Đề thi) để phản hồi
+                mượt dưới giới hạn thời gian máy chủ và tự động chuyển dự phòng
+                nếu gặp lỗi 429 hoặc chậm phản hồi.
               </p>
             </div>
           </div>

@@ -19,27 +19,26 @@ import {
 
 export type AIModeId = "smart-auto" | "pro-priority" | "flash-economy";
 export type AITaskType = "matrix" | "specs" | "exam" | "extract";
+export type ThinkingStrategy = "none" | "low" | "medium" | "high";
 
-const FLASH_PRIMARY_CHAIN = [
+const FLASH_FAST_CHAIN = [
+  "gemini-2.5-flash",
+  "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
+  "gemini-flash-latest",
+];
+
+const FLASH_ECONOMY_CHAIN = [
+  "gemini-3.1-flash-lite",
   "gemini-2.5-flash",
   "gemini-4-hydrogen",
   "gemini-flash-latest",
-  "gemini-3.5-flash",
-  "gemini-3.1-flash-lite",
 ];
 
 const PRO_PRIMARY_CHAIN = [
   "gemini-2.5-pro",
   "gemini-3.1-pro-preview",
   "gemini-4-neon",
-];
-
-const FLASH_FALLBACK_CHAIN = [
-  "gemini-2.5-flash",
-  "gemini-4-hydrogen",
-  "gemini-3.5-flash",
-  "gemini-3.1-flash-lite",
-  "gemini-flash-latest",
 ];
 
 let cachedAi: GoogleGenAI | null = null;
@@ -84,38 +83,48 @@ function normalizeAIMode(requested?: unknown): AIModeId {
 function getCandidateModelsForTask(
   requestedMode: unknown,
   task: AITaskType
-): { candidates: string[]; highThinkingForExamFallback: boolean } {
+): { candidates: string[]; thinkingStrategy: ThinkingStrategy } {
   const mode = normalizeAIMode(requestedMode);
 
   if (mode === "pro-priority") {
+    if (task === "extract") {
+      return {
+        candidates: [...FLASH_FAST_CHAIN],
+        thinkingStrategy: "none",
+      };
+    }
     return {
       candidates: Array.from(
-        new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FALLBACK_CHAIN])
+        new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FAST_CHAIN])
       ),
-      highThinkingForExamFallback: true,
+      thinkingStrategy: task === "exam" ? "medium" : "low",
     };
   }
 
   if (mode === "flash-economy") {
     return {
-      candidates: [...FLASH_PRIMARY_CHAIN],
-      highThinkingForExamFallback: task === "exam",
+      candidates:
+        task === "exam" ? [...FLASH_FAST_CHAIN] : [...FLASH_ECONOMY_CHAIN],
+      thinkingStrategy: task === "exam" ? "low" : "none",
     };
   }
 
-  // smart-auto (default)
+  // smart-auto (default): Flash-first with adaptive thinking to ensure speed and avoid 504 timeouts
   if (task === "exam") {
     return {
-      candidates: Array.from(
-        new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FALLBACK_CHAIN])
-      ),
-      highThinkingForExamFallback: true,
+      candidates: [...FLASH_FAST_CHAIN],
+      thinkingStrategy: "medium",
     };
   }
-
+  if (task === "matrix" || task === "specs") {
+    return {
+      candidates: [...FLASH_FAST_CHAIN],
+      thinkingStrategy: "low",
+    };
+  }
   return {
-    candidates: [...FLASH_PRIMARY_CHAIN],
-    highThinkingForExamFallback: false,
+    candidates: [...FLASH_FAST_CHAIN],
+    thinkingStrategy: "none",
   };
 }
 
@@ -128,8 +137,23 @@ function isApiKeyInvalidError(err: any): boolean {
   );
 }
 
+function isTimeoutError(err: any): boolean {
+  const msg = String(err?.message || "").toLowerCase();
+  const status = err?.status || err?.statusCode;
+  return (
+    err?.name === "AbortError" ||
+    status === 408 ||
+    status === 504 ||
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("aborted") ||
+    msg.includes("etimedout")
+  );
+}
+
 function isFallbackableError(err: any): boolean {
   if (isApiKeyInvalidError(err)) return false;
+  if (isTimeoutError(err)) return true;
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || "");
   return (
@@ -166,8 +190,9 @@ function isThinkingConfigError(err: any): boolean {
 function buildConfigForModel(
   model: string,
   baseConfig?: Record<string, any>,
-  enableHighThinking = false,
-  stripThinking = false
+  thinkingStrategy: ThinkingStrategy = "low",
+  stripThinking = false,
+  abortSignal?: AbortSignal
 ): Record<string, any> | undefined {
   const cfg: Record<string, any> = baseConfig ? { ...baseConfig } : {};
 
@@ -178,20 +203,57 @@ function buildConfigForModel(
     delete cfg.candidateCount;
   }
 
-  if (!stripThinking && enableHighThinking) {
-    if (model.startsWith("gemini-4-") || model.startsWith("gemini-3.")) {
-      cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-    } else if (model.startsWith("gemini-2.5-")) {
-      cfg.thinkingConfig = { thinkingBudget: 8192 };
-    }
-  } else if (stripThinking) {
+  if (stripThinking) {
     delete cfg.thinkingConfig;
+  } else if (model === "gemini-3.1-flash-lite") {
+    const levelMap: Record<ThinkingStrategy, ThinkingLevel> = {
+      none: ThinkingLevel.MINIMAL,
+      low: ThinkingLevel.LOW,
+      medium: ThinkingLevel.MEDIUM,
+      high: ThinkingLevel.HIGH,
+    };
+    cfg.thinkingConfig = { thinkingLevel: levelMap[thinkingStrategy] };
+  } else if (model.startsWith("gemini-4-") || model.startsWith("gemini-3.")) {
+    // Gemini 4 models do not support ThinkingLevel.MINIMAL (400 error); use LOW as fastest floor.
+    const levelMap: Record<ThinkingStrategy, ThinkingLevel> = {
+      none: ThinkingLevel.LOW,
+      low: ThinkingLevel.LOW,
+      medium: ThinkingLevel.MEDIUM,
+      high: ThinkingLevel.HIGH,
+    };
+    cfg.thinkingConfig = { thinkingLevel: levelMap[thinkingStrategy] };
+  } else if (model === "gemini-2.5-pro") {
+    // gemini-2.5-pro cannot disable thinking (minimum budget is 128); keep bounded to avoid 60s timeouts.
+    const budgetMap: Record<ThinkingStrategy, number> = {
+      none: 512,
+      low: 512,
+      medium: 2048,
+      high: 4096,
+    };
+    cfg.thinkingConfig = { thinkingBudget: budgetMap[thinkingStrategy] };
+  } else if (model.startsWith("gemini-2.5-")) {
+    // Explicitly bound thinkingBudget so 2.5-flash does not spend 30-50s on dynamic thinking.
+    const budgetMap: Record<ThinkingStrategy, number> = {
+      none: 0,
+      low: 512,
+      medium: 1536,
+      high: 4096,
+    };
+    cfg.thinkingConfig = { thinkingBudget: budgetMap[thinkingStrategy] };
+  }
+
+  if (abortSignal) {
+    cfg.abortSignal = abortSignal;
   }
 
   return Object.keys(cfg).length > 0 ? cfg : undefined;
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+async function withRetry<T>(
+  fn: () => Promise<T>,
+  deadline: number,
+  maxRetries = 1
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
@@ -202,6 +264,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
       if (
         isZeroQuotaLimitError(err) ||
         isApiKeyInvalidError(err) ||
+        isTimeoutError(err) ||
         status === 400 ||
         status === 403 ||
         status === 404
@@ -209,10 +272,14 @@ async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
         throw err;
       }
       const isRetryable = status === 429 || status === 503 || status === 500;
-      if (!isRetryable || attempt === maxRetries) {
+      const delayMs = 700 * Math.pow(2, attempt);
+      if (
+        !isRetryable ||
+        attempt === maxRetries ||
+        deadline - Date.now() <= delayMs + 8000
+      ) {
         throw err;
       }
-      const delayMs = 800 * Math.pow(2, attempt);
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
@@ -225,47 +292,87 @@ async function generateContentWithFallback(
   contents: any,
   config?: Record<string, any>
 ) {
-  const { candidates, highThinkingForExamFallback } = getCandidateModelsForTask(
+  const { candidates, thinkingStrategy } = getCandidateModelsForTask(
     requestedMode,
     task
   );
+
+  const isVercel = Boolean(process.env.VERCEL);
+  const totalBudgetMs = isVercel ? 52_000 : 95_000;
+  const deadline = Date.now() + totalBudgetMs;
 
   let lastError: unknown;
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
     const hasNext = i < candidates.length - 1;
-    const isFlashModel = /flash|hydrogen/i.test(model);
-    const shouldUseHighThinking =
-      highThinkingForExamFallback && isFlashModel && task === "exam";
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 3_000) {
+      break;
+    }
+
+    const isProModel = /pro|neon/i.test(model);
+    let attemptTimeoutMs = remainingMs;
+    if (hasNext) {
+      if (isProModel) {
+        attemptTimeoutMs = Math.min(
+          isVercel ? 20_000 : 35_000,
+          Math.max(8_000, remainingMs - 18_000)
+        );
+      } else {
+        attemptTimeoutMs = Math.min(
+          isVercel ? 26_000 : 45_000,
+          Math.max(10_000, remainingMs - 12_000)
+        );
+      }
+    }
 
     const runAttempt = async (stripThinking: boolean) => {
-      const sanitizedConfig = buildConfigForModel(
-        model,
-        config,
-        shouldUseHighThinking,
-        stripThinking
+      const controller = new AbortController();
+      const timeoutError = Object.assign(
+        new Error(`Model "${model}" timed out after ${attemptTimeoutMs}ms`),
+        { statusCode: 504 }
       );
-      const callFn = () =>
-        getAI().models.generateContent({
+      const timer = setTimeout(
+        () => controller.abort(timeoutError),
+        attemptTimeoutMs
+      );
+      try {
+        const sanitizedConfig = buildConfigForModel(
           model,
-          contents,
-          ...(sanitizedConfig ? { config: sanitizedConfig } : {}),
-        });
-      // When fallback models are still available, switch immediately on 429/404/503 without stalling
-      return hasNext ? await callFn() : await withRetry(callFn, 2);
+          config,
+          thinkingStrategy,
+          stripThinking,
+          controller.signal
+        );
+        const callFn = () =>
+          getAI().models.generateContent({
+            model,
+            contents,
+            ...(sanitizedConfig ? { config: sanitizedConfig } : {}),
+          });
+        // When fallback models are still available, switch immediately on error without stalling
+        return hasNext ? await callFn() : await withRetry(callFn, deadline, 1);
+      } catch (err: any) {
+        if (controller.signal.aborted && !isTimeoutError(err)) {
+          throw timeoutError;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
     };
 
     try {
       return await runAttempt(false);
     } catch (err: any) {
-      if (shouldUseHighThinking && isThinkingConfigError(err)) {
+      if (isThinkingConfigError(err)) {
         try {
           return await runAttempt(true);
         } catch (retryErr: any) {
           lastError = retryErr;
           if (hasNext && isFallbackableError(retryErr)) {
             console.warn(
-              `[Gemini:${task}] Model "${model}" unavailable (${retryErr?.status || "error"}), silently switching to "${candidates[i + 1]}".`
+              `[Gemini:${task}] Model "${model}" unavailable (${retryErr?.status || retryErr?.statusCode || "error"}), switching to "${candidates[i + 1]}".`
             );
             continue;
           }
@@ -276,7 +383,7 @@ async function generateContentWithFallback(
       lastError = err;
       if (hasNext && isFallbackableError(err)) {
         console.warn(
-          `[Gemini:${task}] Model "${model}" unavailable (${err?.status || "error"}), silently switching to "${candidates[i + 1]}".`
+          `[Gemini:${task}] Model "${model}" unavailable (${err?.status || err?.statusCode || (isTimeoutError(err) ? "timeout" : "error")}), switching to "${candidates[i + 1]}".`
         );
         continue;
       }

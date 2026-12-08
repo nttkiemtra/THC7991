@@ -27,6 +27,18 @@ export function formatApiError(
         : 500;
 
   if (
+    status === 504 ||
+    status === 408 ||
+    err?.name === "AbortError" ||
+    rawMessage.toLowerCase().includes("timed out")
+  ) {
+    return {
+      status: 504,
+      message:
+        "Máy chủ AI xử lý quá thời gian (đã tự động chuyển mô hình dự phòng). Vui lòng thử lại hoặc chọn chế độ 'Tiết kiệm & Nhanh (Ưu tiên Flash)'.",
+    };
+  }
+  if (
     status === 403 ||
     rawMessage.includes("PERMISSION_DENIED") ||
     rawMessage.includes("API_KEY_INVALID")

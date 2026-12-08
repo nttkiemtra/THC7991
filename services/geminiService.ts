@@ -26,11 +26,11 @@ export const DEFAULT_AI_MODE: AIModeId = "smart-auto";
 export const AI_MODE_OPTIONS: AIModeOption[] = [
   {
     id: "smart-auto",
-    label: "[Mặc định] Tự động thông minh (Cân bằng chất lượng & Tốc độ)",
+    label: "[Mặc định] Tự động thông minh (Nhanh, ổn định & Chống quá giờ)",
     shortLabel: "✨ Tự động thông minh (Mặc định)",
     badge: "Khuyên dùng",
     description:
-      "Tự động dùng Flash tốc độ cao khi lập Ma trận & Bảng đặc tả; ưu tiên Pro khi biên soạn Đề thi chi tiết và tự động chuyển mượt sang Flash (suy luận cao) nếu gặp lỗi 429/hết hạn mức.",
+      "Ưu tiên dòng Flash thế hệ mới với mức suy luận thích ứng theo từng bước (siêu nhanh cho Ma trận & Đặc tả, suy luận cân bằng khi soạn Đề thi) giúp hoàn thành nhanh, hạn chế tối đa lỗi quá giờ (504) và lỗi 429.",
     isDefault: true,
   },
   {
@@ -39,15 +39,15 @@ export const AI_MODE_OPTIONS: AIModeOption[] = [
     shortLabel: "🧠 Chuyên sâu (Ưu tiên Pro)",
     badge: "Pro",
     description:
-      "Ưu tiên tối đa các mô hình Pro ở tất cả các bước biên soạn. Nếu gặp lỗi 429 hoặc quá tải vẫn tự động dự phòng sang Flash để không làm gián đoạn công việc.",
+      "Ưu tiên các mô hình Pro cho Ma trận, Đặc tả và Đề thi. Nếu Pro phản hồi chậm quá ngưỡng hoặc gặp lỗi 429, hệ thống tự động chuyển nhanh sang Flash để không bị lỗi 504.",
   },
   {
     id: "flash-economy",
-    label: "Tiết kiệm & Nhanh (Ưu tiên Flash)",
+    label: "Tiết kiệm & Nhanh (Ưu tiên Flash Lite / Flash)",
     shortLabel: "⚡ Tiết kiệm & Nhanh (Ưu tiên Flash)",
     badge: "Nhanh",
     description:
-      "Sử dụng các mô hình Flash cho toàn bộ quy trình, tối ưu tốc độ phản hồi nhanh và tiết kiệm tối đa hạn mức API.",
+      "Tối ưu tốc độ phản hồi nhanh nhất và tiết kiệm hạn mức API tối đa bằng các mô hình Flash nhẹ cho toàn bộ quy trình.",
   },
 ];
 
@@ -75,6 +75,15 @@ export function resolveModelRoutingPlan(
   const mode = normalizeAIMode(modeOrLegacy);
 
   if (mode === "pro-priority") {
+    if (task === "extract") {
+      return {
+        mode,
+        task,
+        primaryModels: ["gemini-2.5-flash", "gemini-4-hydrogen"],
+        fallbackModels: ["gemini-3.1-flash-lite", "gemini-flash-latest"],
+        highThinkingOnFallback: false,
+      };
+    }
     return {
       mode,
       task,
@@ -82,10 +91,10 @@ export function resolveModelRoutingPlan(
       fallbackModels: [
         "gemini-2.5-flash",
         "gemini-4-hydrogen",
-        "gemini-3.5-flash",
         "gemini-3.1-flash-lite",
+        "gemini-flash-latest",
       ],
-      highThinkingOnFallback: true,
+      highThinkingOnFallback: task === "exam",
     };
   }
 
@@ -93,39 +102,22 @@ export function resolveModelRoutingPlan(
     return {
       mode,
       task,
-      primaryModels: [
-        "gemini-2.5-flash",
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
-      ],
+      primaryModels:
+        task === "exam"
+          ? ["gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
+          : ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-4-hydrogen"],
       fallbackModels: ["gemini-flash-latest"],
-      highThinkingOnFallback: task === "exam",
+      highThinkingOnFallback: false,
     };
   }
 
-  // Default: smart-auto
-  if (task === "exam") {
-    return {
-      mode,
-      task,
-      primaryModels: ["gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-4-neon"],
-      fallbackModels: [
-        "gemini-2.5-flash",
-        "gemini-4-hydrogen",
-        "gemini-3.5-flash",
-        "gemini-3.1-flash-lite",
-      ],
-      highThinkingOnFallback: true,
-    };
-  }
-
+  // Default: smart-auto (Flash-first with adaptive thinking to prevent 504 timeouts)
   return {
     mode,
     task,
-    primaryModels: ["gemini-2.5-flash", "gemini-4-hydrogen", "gemini-flash-latest"],
-    fallbackModels: ["gemini-3.5-flash", "gemini-3.1-flash-lite"],
-    highThinkingOnFallback: false,
+    primaryModels: ["gemini-2.5-flash", "gemini-4-hydrogen"],
+    fallbackModels: ["gemini-3.1-flash-lite", "gemini-flash-latest"],
+    highThinkingOnFallback: task === "exam",
   };
 }
 
