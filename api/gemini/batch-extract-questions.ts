@@ -1,2 +1,2 @@
-import { handleBatchExtractQuestions } from "../../server/apiApp.ts";
+import { handleBatchExtractQuestions } from "../_bundle/apiApp.mjs";
 export default handleBatchExtractQuestions;

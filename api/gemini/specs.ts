@@ -1,2 +1,2 @@
-import { handleGenerateSpecs } from "../../server/apiApp.ts";
+import { handleGenerateSpecs } from "../_bundle/apiApp.mjs";
 export default handleGenerateSpecs;

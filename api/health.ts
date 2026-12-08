@@ -1,2 +1,2 @@
-import { handleHealth } from "../server/apiApp.ts";
+import { handleHealth } from "./_bundle/apiApp.mjs";
 export default handleHealth;

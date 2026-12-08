@@ -1,2 +1,2 @@
-import { handleGenerateMatrix } from "../../server/apiApp.ts";
+import { handleGenerateMatrix } from "../_bundle/apiApp.mjs";
 export default handleGenerateMatrix;

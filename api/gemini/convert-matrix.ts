@@ -1,2 +1,2 @@
-import { handleConvertMatrix } from "../../server/apiApp.ts";
+import { handleConvertMatrix } from "../_bundle/apiApp.mjs";
 export default handleConvertMatrix;
