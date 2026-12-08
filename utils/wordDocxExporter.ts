@@ -102,6 +102,7 @@ type DocxBlock = Paragraph | Table;
 export interface DocxExamOptions extends ExamFormatOptions {
   examFormat?: ExamAnswerFormat;
   visualConfig?: Partial<VisualConfig>;
+  skipFormatTransform?: boolean;
 }
 
 function parseAlignment(
@@ -871,24 +872,26 @@ export async function exportExamHtmlToDocxBlob(
   const marginLeftMm = vc?.margins?.left !== undefined ? vc.margins.left * 10 : portrait.marginsMm.left;
 
   let contentToExport = rawContent || "";
-  const splitMarker = "HƯỚNG DẪN CHẤM";
-  const splitIndex = contentToExport.indexOf(splitMarker);
+  if (!formatOptions?.skipFormatTransform) {
+    const splitMarker = "HƯỚNG DẪN CHẤM";
+    const splitIndex = contentToExport.indexOf(splitMarker);
 
-  if (splitIndex !== -1) {
-    if (splitMode === "exam") {
-      contentToExport = contentToExport.substring(0, splitIndex);
-    } else if (splitMode === "key") {
-      contentToExport =
-        `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
-        contentToExport.substring(splitIndex + splitMarker.length);
+    if (splitIndex !== -1) {
+      if (splitMode === "exam") {
+        contentToExport = contentToExport.substring(0, splitIndex);
+      } else if (splitMode === "key") {
+        contentToExport =
+          `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
+          contentToExport.substring(splitIndex + splitMarker.length);
+      }
     }
-  }
 
-  contentToExport = applyExamAnswerFormat(
-    contentToExport,
-    formatOptions?.examFormat || "direct",
-    formatOptions
-  );
+    contentToExport = applyExamAnswerFormat(
+      contentToExport,
+      formatOptions?.examFormat || "direct",
+      formatOptions
+    );
+  }
 
   // Extract all Scratch blocks & replace with tokens before HTML parsing
   const scratchEntries: Array<{ token: string; code: string }> = [];
@@ -1144,9 +1147,24 @@ function convertLandscapeTableElement(
     () => Array(totalCols).fill(null)
   );
 
+  const firstFooterRowIdx = rowElements.findIndex((tr, idx) => {
+    if (idx < headerRowCount) return false;
+    const txt = (tr.textContent || "").replace(/\u00a0/g, " ").toLowerCase();
+    return (
+      tr.closest("tfoot") !== null ||
+      txt.includes("tổng số câu") ||
+      txt.includes("tổng điểm") ||
+      txt.includes("tỉ lệ %") ||
+      txt.includes("tỷ lệ %") ||
+      txt.includes("tổng cộng")
+    );
+  });
+  const bodyEndRowIdx = firstFooterRowIdx !== -1 ? firstFooterRowIdx : rowElements.length;
+
   for (let rowIdx = 0; rowIdx < rowElements.length; rowIdx++) {
     const tr = rowElements[rowIdx];
     const isHeaderRow = rowIdx < headerRowCount || tr.closest("thead") !== null;
+    const isFooterRow = firstFooterRowIdx !== -1 && rowIdx >= firstFooterRowIdx;
     const cellElements = Array.from(tr.children).filter(
       (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
     ) as HTMLElement[];
@@ -1162,7 +1180,11 @@ function convertLandscapeTableElement(
       const rawColSpan = Math.max(1, parseInt(cellEl.getAttribute("colspan") || "1", 10) || 1);
       const colSpan = Math.min(rawColSpan, totalCols - colCursor);
       const rawRowSpan = Math.max(1, parseInt(cellEl.getAttribute("rowspan") || "1", 10) || 1);
-      const rowSpan = Math.min(rawRowSpan, rowElements.length - rowIdx);
+      const maxSpanLimit =
+        !isHeaderRow && !isFooterRow
+          ? bodyEndRowIdx - rowIdx
+          : rowElements.length - rowIdx;
+      const rowSpan = Math.max(1, Math.min(rawRowSpan, maxSpanLimit));
 
       let cellWidthTwips = 0;
       for (let c = colCursor; c < colCursor + colSpan; c++) {

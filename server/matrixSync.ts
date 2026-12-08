@@ -7,17 +7,21 @@ import {
   inferQuestionTypeFromLabel,
   getMatrixColWidths,
   getSpecsColWidths,
+  createEmptySlotMap,
+  formatActiveQuestionSummary,
   QUESTION_TYPE_ORDER,
   LEVEL_ORDER,
   type ActiveQuestionTypeInfo,
   type QuestionTypeKey,
+  type QuestionLevelKey,
+  type KeyedSlotMap,
 } from "../utils/questionTypeUtils.ts";
 
 export interface QuestionSpecEntry {
   num: number;
   code: string;
   type: keyof QuestionConfig;
-  level: "biet" | "hieu" | "van_dung";
+  level: QuestionLevelKey;
   levelCode: "NB" | "TH" | "VD";
   levelLabel: string;
   lessonName: string;
@@ -26,18 +30,7 @@ export interface QuestionSpecEntry {
   specRequirement?: string;
 }
 
-const SLOT_ORDER = buildSlotOrderForTypes(
-  QUESTION_TYPE_ORDER.map((key) => ({ key }))
-);
-
-function getCanonicalSlotIndex(
-  type: QuestionTypeKey,
-  level: "biet" | "hieu" | "van_dung"
-): number {
-  const typeIdx = QUESTION_TYPE_ORDER.indexOf(type);
-  const lvlIdx = level === "biet" ? 0 : level === "hieu" ? 1 : 2;
-  return (typeIdx >= 0 ? typeIdx : 0) * 3 + lvlIdx;
-}
+const BORDER_CSS = "1px solid #000000";
 
 function getEffectiveActiveTypes(config?: QuestionConfig | null): ActiveQuestionTypeInfo[] {
   const active = getActiveQuestionTypes(config);
@@ -51,85 +44,19 @@ function getEffectiveActiveTypes(config?: QuestionConfig | null): ActiveQuestion
   });
 }
 
-function detectIncomingTableTypeMapping(
-  $: cheerio.CheerioAPI,
-  table: cheerio.Cheerio<Element>,
-  kind: "matrix" | "specs",
-  fallbackActiveTypes: ActiveQuestionTypeInfo[]
-): QuestionTypeKey[] {
-  const headerRows = table.find("thead tr").toArray();
-  const rowsToCheck =
-    headerRows.length >= 2 ? headerRows : table.find("tr").toArray().slice(0, 3);
+function escapeHtmlText(text: string): string {
+  return (text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
-  if (rowsToCheck.length >= 2) {
-    const row2Cells = $(rowsToCheck[1]).children("th, td").toArray();
-    const dangCells = row2Cells.filter((c) => {
-      const colspan = parseInt($(c).attr("colspan") || "1", 10);
-      const txt = $(c).text();
-      return colspan === 3 || /dạng\s+[ivx]+/i.test(txt);
-    });
-
-    if (dangCells.length >= 1 && dangCells.length <= 5) {
-      const inferred = dangCells.map((c) =>
-        inferQuestionTypeFromLabel($(c).text())
-      );
-      if (inferred.every((k): k is QuestionTypeKey => k !== null)) {
-        return inferred;
-      }
-    }
-  }
-
-  // Fallback: inspect row 1 "Mức độ nhận thức" / "Số câu hỏi theo mức độ nhận thức" colspan
-  if (rowsToCheck.length >= 1) {
-    const row1Cells = $(rowsToCheck[0]).children("th, td").toArray();
-    for (const c of row1Cells) {
-      const txt = $(c).text().toLowerCase();
-      if (
-        txt.includes("mức độ nhận thức") ||
-        txt.includes("số câu hỏi")
-      ) {
-        const span = parseInt($(c).attr("colspan") || "0", 10);
-        if (span === 15) return [...QUESTION_TYPE_ORDER];
-        if (span > 0 && span % 3 === 0) {
-          const cnt = span / 3;
-          if (cnt === fallbackActiveTypes.length) {
-            return fallbackActiveTypes.map((t) => t.key);
-          }
-          return QUESTION_TYPE_ORDER.slice(0, cnt);
-        }
-      }
-    }
-  }
-
-  // Fallback: inspect body row length
-  const bodyRows = table
-    .find("tr")
-    .toArray()
-    .filter((tr) => {
-      const $tr = $(tr);
-      if ($tr.closest("thead, tfoot").length > 0) return false;
-      if (isFooterRowText($tr.text())) return false;
-      const cells = $tr.children("td, th").toArray();
-      return cells.length > 0 && !cells.every((c) => c.tagName.toLowerCase() === "th");
-    });
-
-  if (bodyRows.length > 0) {
-    const maxCells = Math.max(
-      ...bodyRows.map((tr) => $(tr).children("td, th").length)
-    );
-    const fixedOverhead = kind === "matrix" ? 7 : 4; // matrix: 3 leading + 4 summary; specs: 4 leading
-    const slotCount = maxCells - fixedOverhead;
-    if (slotCount === 15) return [...QUESTION_TYPE_ORDER];
-    if (slotCount > 0 && slotCount % 3 === 0) {
-      const cnt = slotCount / 3;
-      if (cnt === fallbackActiveTypes.length) {
-        return fallbackActiveTypes.map((t) => t.key);
-      }
-      return QUESTION_TYPE_ORDER.slice(0, cnt);
-    }
-  }
-
-  return fallbackActiveTypes.map((t) => t.key);
+function normalizeMatchKey(text: string): string {
+  return (text || "")
+    .replace(/\u00a0/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 function formatScore(num: number): string {
@@ -141,11 +68,11 @@ function formatScore(num: number): string {
 function formatPercent(points: number, totalPoints = 10): string {
   if (totalPoints <= 0) return "0%";
   const pct = Math.round((points / totalPoints) * 1000) / 10;
-  return Number.isInteger(pct) ? `${pct}%` : `${pct}%`;
+  return `${pct}%`;
 }
 
 function isFooterRowText(text: string): boolean {
-  const lower = text.toLowerCase().trim();
+  const lower = text.replace(/\u00a0/g, " ").toLowerCase().trim();
   return (
     lower.includes("tổng số câu") ||
     lower.includes("tổng điểm") ||
@@ -166,7 +93,6 @@ function parseSlotTokens(cellText: string): string[] {
   }
 
   // Match question tokens like C1, C13*, C17 (1.5đ), Câu 1
-  // Note: avoid splitting inside parentheses like "(1.5đ)"
   const matches = cleaned.match(/(?:C|Câu\s*)\d+\*?(?:\s*\([^)]*\))?/gi);
   if (matches && matches.length > 0) {
     return matches.map((m) => m.trim());
@@ -188,19 +114,203 @@ function formatSlotCodesHtml(codes: string[]): string {
     .map((code) => {
       const m = code.match(/^((?:C|Câu\s*)\d+\*?)\s*(\([^)]*\))$/i);
       if (m) {
-        return `<span style="white-space:nowrap;">${m[1]}</span> <span style="white-space:nowrap; font-size:9.5px;">${m[2]}</span>`;
+        return `<span style="white-space:nowrap;">${m[1]}</span> <span style="white-space:nowrap; font-size:9.5pt;">${m[2]}</span>`;
       }
       return `<span style="white-space:nowrap;">${code}</span>`;
     })
     .join(", ");
 }
 
-interface ParsedContentRow {
+function computePointsForSlot(typeKey: QuestionTypeKey, codes: string[]): number {
+  const cnt = codes.length;
+  if (cnt <= 0) return 0;
+  if (typeKey === "type1") return cnt * 0.25;
+  if (typeKey === "type2" || typeKey === "type3" || typeKey === "type4") return cnt * 1.0;
+  return codes.reduce((acc, c) => {
+    const m = c.match(/(\d+(?:\.\d+)?)\s*đ/i);
+    return acc + (m ? parseFloat(m[1]) : 0);
+  }, 0);
+}
+
+/**
+ * 2D rowspan/colspan-aware grid cell representation for safe HTML table parsing.
+ */
+interface GridCellRef {
+  el: Element;
+  isOrigin: boolean;
+  colSpan: number;
+  rowSpan: number;
+}
+
+interface ParsedGridRow {
   tr: Element;
-  leadingCells: Element[];
-  slotCounts: number[]; // canonical length 15
-  slotCodes: string[][]; // canonical length 15
-  rowPoints: number;
+  isHeader: boolean;
+  isFooter: boolean;
+  directCells: Element[];
+  cells: Array<GridCellRef | null>;
+}
+
+function parseTableTo2DGrid(
+  $: cheerio.CheerioAPI,
+  table: cheerio.Cheerio<Element>
+): ParsedGridRow[] {
+  const trList = table
+    .find("tr")
+    .toArray()
+    .filter((tr) => $(tr).closest("table")[0] === table[0]);
+
+  const occupied: Array<Array<GridCellRef | null>> = Array.from(
+    { length: trList.length },
+    () => []
+  );
+
+  const result: ParsedGridRow[] = [];
+
+  for (let r = 0; r < trList.length; r++) {
+    const tr = trList[r];
+    const $tr = $(tr);
+    const directCells = $tr.children("td, th").toArray();
+    const inThead = $tr.closest("thead").length > 0;
+    const allTh =
+      directCells.length > 0 &&
+      directCells.every((c) => c.tagName.toLowerCase() === "th");
+    const isFooter =
+      !inThead &&
+      !allTh &&
+      ($tr.closest("tfoot").length > 0 || isFooterRowText($tr.text()));
+    const isHeader = inThead || (allTh && result.every((prev) => prev.isHeader));
+
+    let colCursor = 0;
+    for (const cell of directCells) {
+      while (occupied[r][colCursor]) {
+        colCursor++;
+      }
+      const rawColSpan = Math.max(1, parseInt($(cell).attr("colspan") || "1", 10) || 1);
+      const rawRowSpan = Math.max(1, parseInt($(cell).attr("rowspan") || "1", 10) || 1);
+      // Never let a body cell span into footer rows
+      const maxRowSpan = Math.min(rawRowSpan, trList.length - r);
+
+      for (let dr = 0; dr < maxRowSpan; dr++) {
+        const targetRow = r + dr;
+        if (dr > 0 && !isHeader) {
+          const targetTr = trList[targetRow];
+          const $targetTr = $(targetTr);
+          if ($targetTr.closest("tfoot").length > 0 || isFooterRowText($targetTr.text())) {
+            break;
+          }
+        }
+        for (let dc = 0; dc < rawColSpan; dc++) {
+          if (!occupied[targetRow][colCursor + dc]) {
+            occupied[targetRow][colCursor + dc] = {
+              el: cell,
+              isOrigin: dr === 0 && dc === 0,
+              colSpan: rawColSpan,
+              rowSpan: maxRowSpan,
+            };
+          }
+        }
+      }
+      colCursor += rawColSpan;
+    }
+
+    result.push({
+      tr,
+      isHeader,
+      isFooter,
+      directCells,
+      cells: occupied[r],
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Detects which QuestionTypeKey corresponds to each 3-column group in an incoming table.
+ * NEVER uses QUESTION_TYPE_ORDER.slice(0, cnt) because disabling an earlier type (e.g. type4)
+ * would mis-map essay onto type4. Always resolves by header label or fallbackActiveTypes.
+ */
+function detectIncomingTableTypeMapping(
+  $: cheerio.CheerioAPI,
+  table: cheerio.Cheerio<Element>,
+  kind: "matrix" | "specs",
+  fallbackActiveTypes: ActiveQuestionTypeInfo[]
+): QuestionTypeKey[] {
+  const headerRows = table.find("thead tr").toArray();
+  const rowsToCheck =
+    headerRows.length >= 2 ? headerRows : table.find("tr").toArray().slice(0, 3);
+
+  // 1. Primary: Inspect row 2 Dạng headers by semantic label (Trắc nghiệm, Đúng/Sai, Ghép nối, Điền khuyết, Tự luận)
+  if (rowsToCheck.length >= 2) {
+    const row2Cells = $(rowsToCheck[1]).children("th, td").toArray();
+    const dangCells = row2Cells.filter((c) => {
+      const colspan = parseInt($(c).attr("colspan") || "1", 10);
+      const txt = $(c).text();
+      return colspan === 3 || /dạng\s+[ivx]+/i.test(txt);
+    });
+
+    if (dangCells.length >= 1 && dangCells.length <= 5) {
+      const inferred = dangCells.map((c) => inferQuestionTypeFromLabel($(c).text()));
+      if (inferred.every((k): k is QuestionTypeKey => k !== null)) {
+        return inferred;
+      }
+      if (dangCells.length === fallbackActiveTypes.length) {
+        return fallbackActiveTypes.map((t) => t.key);
+      }
+    }
+  }
+
+  // 2. Fallback: inspect row 1 "Mức độ nhận thức" / "Số câu hỏi" colspan
+  if (rowsToCheck.length >= 1) {
+    const row1Cells = $(rowsToCheck[0]).children("th, td").toArray();
+    for (const c of row1Cells) {
+      const txt = $(c).text().toLowerCase();
+      if (txt.includes("mức độ nhận thức") || txt.includes("số câu hỏi")) {
+        const span = parseInt($(c).attr("colspan") || "0", 10);
+        if (span === 15) return [...QUESTION_TYPE_ORDER];
+        if (span > 0 && span % 3 === 0) {
+          const cnt = span / 3;
+          if (cnt === fallbackActiveTypes.length) {
+            return fallbackActiveTypes.map((t) => t.key);
+          }
+          // Prefer matching active types first before appending remaining canonical types
+          const fallbackKeys = fallbackActiveTypes.map((t) => t.key);
+          if (cnt < fallbackKeys.length) return fallbackKeys.slice(0, cnt);
+          const extra = QUESTION_TYPE_ORDER.filter((k) => !fallbackKeys.includes(k));
+          return [...fallbackKeys, ...extra].slice(0, cnt);
+        }
+      }
+    }
+  }
+
+  // 3. Fallback: inspect body row length
+  const bodyRows = table
+    .find("tr")
+    .toArray()
+    .filter((tr) => {
+      const $tr = $(tr);
+      if ($tr.closest("thead, tfoot").length > 0) return false;
+      if (isFooterRowText($tr.text())) return false;
+      const cells = $tr.children("td, th").toArray();
+      return cells.length > 0 && !cells.every((c) => c.tagName.toLowerCase() === "th");
+    });
+
+  if (bodyRows.length > 0) {
+    const maxCells = Math.max(
+      ...bodyRows.map((tr) => $(tr).children("td, th").length)
+    );
+    const fixedOverhead = kind === "matrix" ? 7 : 4;
+    const slotCount = maxCells - fixedOverhead;
+    if (slotCount === 15) return [...QUESTION_TYPE_ORDER];
+    if (slotCount > 0 && slotCount % 3 === 0) {
+      const cnt = slotCount / 3;
+      if (cnt === fallbackActiveTypes.length) {
+        return fallbackActiveTypes.map((t) => t.key);
+      }
+    }
+  }
+
+  return fallbackActiveTypes.map((t) => t.key);
 }
 
 function buildMatrixHeaderHtml(activeTypes: ActiveQuestionTypeInfo[]): string {
@@ -213,29 +323,29 @@ function buildMatrixHeaderHtml(activeTypes: ActiveQuestionTypeInfo[]): string {
 
   return `<thead>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; width:3%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">TT</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:${topicW}; text-align:center; vertical-align:middle;">Chủ đề</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:${lessonW}; text-align:center; vertical-align:middle;">Nội dung/Đơn vị kiến thức</th>
-      <th colspan="${slotColSpan}" style="padding:4px; border:1px solid #000; text-align:center; vertical-align:middle;">Mức độ nhận thức</th>
-      <th colspan="3" style="padding:3px 2px; border:1px solid #000; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal;">Tổng</th>
-      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; width:7.5%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">Tỉ lệ % điểm</th>
+      <th rowspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:3%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">TT</th>
+      <th rowspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; width:${topicW}; text-align:center; vertical-align:middle; font-size:9.5pt;">Chủ đề</th>
+      <th rowspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; width:${lessonW}; text-align:center; vertical-align:middle; font-size:9.5pt;">Nội dung/Đơn vị kiến thức</th>
+      <th colspan="${slotColSpan}" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-size:9.5pt;">Mức độ nhận thức</th>
+      <th colspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">Tổng</th>
+      <th rowspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:7.5%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">Tỉ lệ % điểm</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
       ${activeTypes
         .map(
           (t) =>
-            `<th colspan="3" style="padding:3px; border:1px solid #000; text-align:center;">${t.dangLabel}<br>(${t.shortName})</th>`
+            `<th colspan="3" data-question-type="${t.id}" style="padding:2pt 2pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-size:9.5pt;">${t.dangLabel}<br>(${t.shortName})</th>`
         )
         .join("")}
-      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; width:3.8%; background-color:#e0f2fe; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">Biết</th>
-      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; width:3.8%; background-color:#f0fdf4; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">Hiểu</th>
-      <th rowspan="2" style="padding:3px 1px; border:1px solid #000; width:3.8%; background-color:#fefce8; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">VD</th>
+      <th rowspan="2" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:3.8%; background-color:#e0f2fe; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">Biết</th>
+      <th rowspan="2" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:3.8%; background-color:#f0fdf4; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">Hiểu</th>
+      <th rowspan="2" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:3.8%; background-color:#fefce8; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">VD</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
       ${activeSlots
         .map(
           (s) =>
-            `<th style="padding:3px 1px; border:1px solid #000; width:${slotW}; background-color:${s.bgColor}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">${s.level === "biet" ? "Biết" : s.level === "hieu" ? "Hiểu" : "VD"}</th>`
+            `<th data-question-type="${s.id}" data-level="${s.levelCode}" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:${slotW}; background-color:${s.bgColor}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">${s.level === "biet" ? "Biết" : s.level === "hieu" ? "Hiểu" : "VD"}</th>`
         )
         .join("")}
     </tr>
@@ -253,17 +363,17 @@ function buildSpecsHeaderHtml(activeTypes: ActiveQuestionTypeInfo[]): string {
 
   return `<thead>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
-      <th rowspan="3" style="padding:3px 2px; border:1px solid #000; width:3%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">TT</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:${topicW}; text-align:center; vertical-align:middle;">Chủ đề</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:${lessonW}; text-align:center; vertical-align:middle;">Nội dung/Đơn vị kiến thức</th>
-      <th rowspan="3" style="padding:4px; border:1px solid #000; width:${specW}; text-align:center; vertical-align:middle;">Mức độ kiểm tra, đánh giá</th>
-      <th colspan="${slotColSpan}" style="padding:4px; border:1px solid #000; text-align:center; vertical-align:middle;">Số câu hỏi theo mức độ nhận thức</th>
+      <th rowspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:3%; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">TT</th>
+      <th rowspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; width:${topicW}; text-align:center; vertical-align:middle; font-size:9.5pt;">Chủ đề</th>
+      <th rowspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; width:${lessonW}; text-align:center; vertical-align:middle; font-size:9.5pt;">Nội dung/Đơn vị kiến thức</th>
+      <th rowspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; width:${specW}; text-align:center; vertical-align:middle; font-size:9.5pt;">Mức độ kiểm tra, đánh giá</th>
+      <th colspan="${slotColSpan}" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-size:9.5pt;">Số câu hỏi theo mức độ nhận thức</th>
     </tr>
     <tr style="background-color:#f2f2f2; font-weight:bold; text-align:center;">
       ${activeTypes
         .map(
           (t) =>
-            `<th colspan="3" style="padding:3px; border:1px solid #000; text-align:center;">${t.dangLabel} (${t.shortName})</th>`
+            `<th colspan="3" data-question-type="${t.id}" style="padding:2pt 2pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-size:9.5pt;">${t.dangLabel}<br>(${t.shortName})</th>`
         )
         .join("")}
     </tr>
@@ -271,22 +381,56 @@ function buildSpecsHeaderHtml(activeTypes: ActiveQuestionTypeInfo[]): string {
       ${activeSlots
         .map(
           (s) =>
-            `<th style="padding:3px 1px; border:1px solid #000; width:${slotW}; background-color:${s.bgColor}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:11px;">${s.level === "biet" ? "Biết" : s.level === "hieu" ? "Hiểu" : "VD"}</th>`
+            `<th data-question-type="${s.id}" data-level="${s.levelCode}" style="padding:2pt 1.5pt; border:${BORDER_CSS}; width:${slotW}; background-color:${s.bgColor}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; overflow-wrap:normal; font-size:9.5pt;">${s.level === "biet" ? "Biết" : s.level === "hieu" ? "Hiểu" : "VD"}</th>`
         )
         .join("")}
     </tr>
   </thead>`;
 }
 
-function getSlotTargets(config: QuestionConfig): number[] {
-  return SLOT_ORDER.map((s) => Math.max(0, Number(config[s.type]?.[s.level]) || 0));
+interface StructuredMatrixRow {
+  topicName: string;
+  lessonName: string;
+  slotCounts: KeyedSlotMap<number>;
+  slotCodes: KeyedSlotMap<string[]>;
 }
 
-function parseMatrixContentRows(
+interface StructuredSpecsRow {
+  topicName: string;
+  lessonName: string;
+  specHtml: string;
+  slotCodes: KeyedSlotMap<string[]>;
+}
+
+function getFallbackLessons(data: InputData, selectedLessonIdsList: string[]) {
+  const idSet = new Set(selectedLessonIdsList);
+  const rows: {
+    topic: string;
+    lesson: string;
+    objectives?: { biet?: string; hieu?: string; van_dung?: string };
+  }[] = [];
+  (data.chapters || []).forEach((c) => {
+    const active = (c.lessons || []).filter((l) => idSet.has(l.id));
+    active.forEach((l) =>
+      rows.push({
+        topic: c.name,
+        lesson: l.name,
+        objectives: l.objectives,
+      })
+    );
+  });
+  return rows;
+}
+
+/**
+ * Extracts structured Matrix rows using 2D rowspan-aware coordinates and semantic QuestionTypeKey mapping.
+ * Also self-heals rows where AI omitted TT/Chủ đề due to a miscounted rowspan.
+ */
+function parseMatrixStructuredRows(
   $: cheerio.CheerioAPI,
   table: cheerio.Cheerio<Element>,
   fallbackActiveTypes: ActiveQuestionTypeInfo[]
-): { contentRows: ParsedContentRow[]; footerRows: Element[] } {
+): StructuredMatrixRow[] {
   const incomingTypes = detectIncomingTableTypeMapping(
     $,
     table,
@@ -294,78 +438,242 @@ function parseMatrixContentRows(
     fallbackActiveTypes
   );
   const incomingSlotCount = incomingTypes.length * 3;
-  const minRequiredCells = incomingSlotCount + 4 + 1; // at least 1 leading + incoming slots + 4 summary
+  const expectedTotalCols = 3 + incomingSlotCount + 4;
+  const grid = parseTableTo2DGrid($, table);
 
-  const allRows = table.find("tr").toArray();
-  const contentRows: ParsedContentRow[] = [];
-  const footerRows: Element[] = [];
+  const rows: StructuredMatrixRow[] = [];
+  let lastTopicName = "";
 
-  for (const tr of allRows) {
-    const $tr = $(tr);
-    if ($tr.closest("thead").length > 0) continue;
-    const cells = $tr.children("td, th").toArray();
-    if (cells.length === 0) continue;
+  for (const gRow of grid) {
+    if (gRow.isHeader || gRow.isFooter) continue;
+    if (gRow.directCells.length === 0) continue;
 
-    // Skip rows made purely of <th> header cells
-    if (cells.every((c) => c.tagName.toLowerCase() === "th")) continue;
+    // Extract visual cells (handling missing TT / Chủ đề when AI miscounted rowspan)
+    let visualCells = [...gRow.cells];
+    const visualLen = visualCells.length;
 
-    const rowText = $tr.text();
-    if ($tr.closest("tfoot").length > 0 || isFooterRowText(rowText)) {
-      footerRows.push(tr);
-      continue;
-    }
-
-    if (cells.length < minRequiredCells) continue;
-
+    // Check if row is 5-type body inside a 4-type table or vice versa
     let rowTypes = incomingTypes;
     let rowSlotCount = incomingSlotCount;
-    let leadingCount = cells.length - (rowSlotCount + 4);
-    if (leadingCount > 3 && cells.length >= 19) {
+    let rowExpectedCols = expectedTotalCols;
+
+    if (
+      visualLen === 22 &&
+      incomingTypes.length !== 5 &&
+      gRow.directCells.length >= 19
+    ) {
       rowTypes = [...QUESTION_TYPE_ORDER];
       rowSlotCount = 15;
-      leadingCount = cells.length - (rowSlotCount + 4);
-    }
-    if (leadingCount < 1 || leadingCount > 3) continue;
-
-    const leadingCells = cells.slice(0, leadingCount);
-    const rawSlotCells = cells.slice(leadingCount, leadingCount + rowSlotCount);
-
-    const slotCounts = new Array<number>(15).fill(0);
-    const slotCodes: string[][] = Array.from({ length: 15 }, () => []);
-
-    for (let i = 0; i < rawSlotCells.length; i++) {
-      const typeKey = rowTypes[Math.floor(i / 3)];
-      const lvl = LEVEL_ORDER[i % 3].level;
-      const canonicalIdx = getCanonicalSlotIndex(typeKey, lvl);
-      const parsed = parseSlotTokens($(rawSlotCells[i]).text());
-      slotCodes[canonicalIdx] = parsed;
-      slotCounts[canonicalIdx] = parsed.length;
+      rowExpectedCols = 22;
     }
 
-    contentRows.push({
-      tr,
-      leadingCells,
+    // If visual row is shorter by 1 or 2 columns than expected (broken rowspan omitted TT / Chủ đề),
+    // left-pad with null so the lesson name aligns at col 2 and slots align at col 3!
+    const deficit = rowExpectedCols - visualLen;
+    if ((deficit === 1 || deficit === 2) && gRow.directCells.length >= rowSlotCount + 1) {
+      const firstText = (visualCells[0]?.el ? $(visualCells[0].el).text() : "").trim();
+      const looksLikeTtNumber = /^\d+$/.test(firstText);
+      if (!looksLikeTtNumber) {
+        visualCells = [...Array(deficit).fill(null), ...visualCells];
+      }
+    }
+
+    // Skip rows that still don't have enough cells for lesson + slots
+    if (visualCells.length < 3 + rowSlotCount) continue;
+
+    const topicText = visualCells[1]?.el
+      ? $(visualCells[1].el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+    if (topicText) {
+      lastTopicName = topicText;
+    }
+    const lessonText = visualCells[2]?.el
+      ? $(visualCells[2].el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+
+    if (!lessonText && !lastTopicName) continue;
+
+    const slotCounts = createEmptySlotMap<number>(() => 0);
+    const slotCodes = createEmptySlotMap<string[]>(() => []);
+
+    const hasEssayFallback = fallbackActiveTypes.some((t) => t.key === "essay");
+
+    for (let tIdx = 0; tIdx < rowTypes.length; tIdx++) {
+      const typeKey = rowTypes[tIdx];
+      for (let lIdx = 0; lIdx < LEVEL_ORDER.length; lIdx++) {
+        const levelKey = LEVEL_ORDER[lIdx].level;
+        const colIdx = 3 + tIdx * 3 + lIdx;
+        const cellRef = visualCells[colIdx];
+        const rawText = cellRef?.el ? $(cellRef.el).text() : "";
+        const tokens = parseSlotTokens(rawText);
+        for (const tok of tokens) {
+          const isEssayScoredToken = /\(\s*\d+(?:\.\d+)?\s*đ\s*\)/i.test(tok);
+          const targetTypeKey: QuestionTypeKey =
+            isEssayScoredToken && hasEssayFallback ? "essay" : typeKey;
+          slotCodes[targetTypeKey][levelKey].push(tok);
+          slotCounts[targetTypeKey][levelKey] += 1;
+        }
+      }
+    }
+
+    rows.push({
+      topicName: lastTopicName || "Chủ đề",
+      lessonName: lessonText || lastTopicName || "Bài học",
       slotCounts,
       slotCodes,
-      rowPoints: 0,
     });
   }
 
-  return { contentRows, footerRows };
+  return rows;
 }
 
-function getFallbackLessons(data: InputData, selectedLessonIdsList: string[]) {
-  const idSet = new Set(selectedLessonIdsList);
-  const rows: { tt: number; topic: string; lesson: string }[] = [];
-  let idx = 1;
-  (data.chapters || []).forEach((c) => {
-    const active = (c.lessons || []).filter((l) => idSet.has(l.id));
-    if (active.length > 0) {
-      active.forEach((l) => rows.push({ tt: idx, topic: c.name, lesson: l.name }));
-      idx++;
+/**
+ * Extracts structured Specs rows using 2D rowspan-aware coordinates and semantic QuestionTypeKey mapping.
+ */
+function parseSpecsStructuredRows(
+  $: cheerio.CheerioAPI,
+  table: cheerio.Cheerio<Element>,
+  fallbackActiveTypes: ActiveQuestionTypeInfo[]
+): StructuredSpecsRow[] {
+  const incomingTypes = detectIncomingTableTypeMapping(
+    $,
+    table,
+    "specs",
+    fallbackActiveTypes
+  );
+  const incomingSlotCount = incomingTypes.length * 3;
+  const expectedTotalCols = 4 + incomingSlotCount;
+  const grid = parseTableTo2DGrid($, table);
+
+  const rows: StructuredSpecsRow[] = [];
+  let lastTopicName = "";
+
+  for (const gRow of grid) {
+    if (gRow.isHeader || gRow.isFooter) continue;
+    if (gRow.directCells.length === 0) continue;
+
+    let visualCells = [...gRow.cells];
+    let rowTypes = incomingTypes;
+    let rowSlotCount = incomingSlotCount;
+    let rowExpectedCols = expectedTotalCols;
+
+    if (
+      visualCells.length === 19 &&
+      incomingTypes.length !== 5 &&
+      gRow.directCells.length >= 16
+    ) {
+      rowTypes = [...QUESTION_TYPE_ORDER];
+      rowSlotCount = 15;
+      rowExpectedCols = 19;
+    }
+
+    const deficit = rowExpectedCols - visualCells.length;
+    if ((deficit === 1 || deficit === 2) && gRow.directCells.length >= rowSlotCount + 2) {
+      const firstText = (visualCells[0]?.el ? $(visualCells[0].el).text() : "").trim();
+      if (!/^\d+$/.test(firstText)) {
+        visualCells = [...Array(deficit).fill(null), ...visualCells];
+      }
+    }
+
+    if (visualCells.length < 4 + rowSlotCount) continue;
+
+    const topicText = visualCells[1]?.el
+      ? $(visualCells[1].el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+    if (topicText) {
+      lastTopicName = topicText;
+    }
+
+    const lessonText = visualCells[2]?.el
+      ? $(visualCells[2].el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()
+      : "";
+    const specHtml = visualCells[3]?.el ? ($(visualCells[3].el).html() || "").trim() : "";
+
+    if (!lessonText && !specHtml) continue;
+
+    const slotCodes = createEmptySlotMap<string[]>(() => []);
+
+    for (let tIdx = 0; tIdx < rowTypes.length; tIdx++) {
+      const typeKey = rowTypes[tIdx];
+      for (let lIdx = 0; lIdx < LEVEL_ORDER.length; lIdx++) {
+        const levelKey = LEVEL_ORDER[lIdx].level;
+        const colIdx = 4 + tIdx * 3 + lIdx;
+        const cellRef = visualCells[colIdx];
+        const rawText = cellRef?.el ? $(cellRef.el).text() : "";
+        const tokens = parseSlotTokens(rawText);
+        if (tokens.length > 0) {
+          slotCodes[typeKey][levelKey].push(...tokens);
+        }
+      }
+    }
+
+    rows.push({
+      topicName: lastTopicName || "Chủ đề",
+      lessonName: lessonText || lastTopicName || "Bài học",
+      specHtml,
+      slotCodes,
+    });
+  }
+
+  return rows;
+}
+
+function groupRowsByContiguousTopic<T extends { topicName: string }>(
+  rows: T[]
+): Array<{ topicName: string; items: T[] }> {
+  const groups: Array<{ topicName: string; items: T[] }> = [];
+  for (const row of rows) {
+    const key = normalizeMatchKey(row.topicName);
+    const prev = groups[groups.length - 1];
+    if (prev && normalizeMatchKey(prev.topicName) === key) {
+      prev.items.push(row);
+    } else {
+      groups.push({ topicName: row.topicName, items: [row] });
+    }
+  }
+  return groups;
+}
+
+function getRowQuestionTotal(
+  slotCounts: KeyedSlotMap<number>,
+  activeTypes: ActiveQuestionTypeInfo[]
+): number {
+  let total = 0;
+  for (const t of activeTypes) {
+    for (const lvl of LEVEL_ORDER) {
+      total += slotCounts[t.key][lvl.level];
+    }
+  }
+  return total;
+}
+
+/**
+ * Removes stale AI-generated breakdown lines (e.g. "8 (TN) + 2 (ĐS) + 1 (GN) + 2 (TL) = 13 câu")
+ * outside the Matrix table and appends a single dynamically computed right-aligned summary line.
+ */
+function syncMatrixSummaryParagraph(
+  $: cheerio.CheerioAPI,
+  table: cheerio.Cheerio<Element>,
+  summaryText: string
+): void {
+  const breakdownPattern = /\d+\s*\((?:TN|ĐS|GN|ĐK|TL)\)[\s\S]*?(?:=\s*\d+\s*câu|câu)/i;
+
+  $("p, div, span").each((_, el) => {
+    const $el = $(el);
+    if ($el.closest("table").length > 0) return;
+    if ($el.find("table").length > 0) return;
+    if ($el.hasClass("matrix-question-summary")) {
+      $el.remove();
+      return;
+    }
+    const text = $el.text().replace(/\u00a0/g, " ").trim();
+    if (breakdownPattern.test(text) && text.length < 220) {
+      $el.remove();
     }
   });
-  return rows;
+
+  const summaryHtml = `<p class="matrix-question-summary" style="text-align:right; font-family:'Times New Roman', serif; font-size:9.5pt; line-height:1.1; color:#000000; margin:4pt 0 0 0;"><strong>Tổng số câu:</strong> ${summaryText}</p>`;
+  table.after(summaryHtml);
 }
 
 export function reconcileMatrixHtml(
@@ -374,152 +682,195 @@ export function reconcileMatrixHtml(
   selectedLessonIdsList: string[]
 ): string {
   const activeTypes = getEffectiveActiveTypes(data.questionConfig);
-  const activeSlotIndices: number[] = [];
-  activeTypes.forEach((t) => {
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "biet"));
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "hieu"));
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "van_dung"));
-  });
+  const activeTypeKeys = new Set<QuestionTypeKey>(activeTypes.map((t) => t.key));
 
   const $ = cheerio.load(matrixHtml || "");
   let table = $("table").first();
 
   if (table.length === 0) {
     const fallbackRows = getFallbackLessons(data, selectedLessonIdsList);
-    const trailingEmptyCount = activeSlotIndices.length + 4;
+    const trailingEmptyCount = activeTypes.length * 3 + 4;
     const rowsHtml = fallbackRows
       .map(
         (r, i) => `<tr>
-          <td style="padding:3px; border:1px solid #000; text-align:center;">${i + 1}</td>
-          <td style="padding:3px; border:1px solid #000; font-weight:bold;">${r.topic}</td>
-          <td style="padding:3px; border:1px solid #000;">${r.lesson}</td>
-          ${Array(trailingEmptyCount).fill('<td style="padding:3px; border:1px solid #000; text-align:center;"></td>').join("")}
+          <td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:center;">${i + 1}</td>
+          <td style="padding:2pt 3pt; border:${BORDER_CSS}; font-weight:bold;">${escapeHtmlText(r.topic)}</td>
+          <td style="padding:2pt 3pt; border:${BORDER_CSS};">${escapeHtmlText(r.lesson)}</td>
+          ${Array(trailingEmptyCount).fill(`<td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center;"></td>`).join("")}
         </tr>`
       )
       .join("");
-    const fallbackDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><table border="1" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:10pt;">${buildMatrixHeaderHtml(activeTypes)}<tbody>${rowsHtml}</tbody></table></body></html>`;
+    const fallbackDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body><table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">${buildMatrixHeaderHtml(activeTypes)}<tbody>${rowsHtml}</tbody></table></body></html>`;
     return reconcileMatrixHtml(fallbackDoc, data, selectedLessonIdsList);
   }
 
-  // Parse incoming content rows BEFORE replacing thead so incoming column layout is accurately detected
-  const { contentRows, footerRows } = parseMatrixContentRows(
-    $,
-    table,
-    activeTypes
-  );
+  // 1. Parse incoming Matrix rows BEFORE modifying thead (2D rowspan-aware + semantic QuestionTypeKey)
+  let rows = parseMatrixStructuredRows($, table, activeTypes);
 
-  // Standardize table styling and inject dynamic colgroup
-  table.attr("border", "1");
-  table.attr(
-    "style",
-    "border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:10pt;"
-  );
-  table.find("colgroup").remove();
-  table.prepend(buildColgroupHtml(getMatrixColWidths(activeTypes.length)));
-
-  // Normalize thead with ONLY active question types
-  const existingThead = table.find("thead");
-  if (existingThead.length > 0) {
-    existingThead.replaceWith(buildMatrixHeaderHtml(activeTypes));
-  } else {
-    table
-      .find("tr")
-      .toArray()
-      .slice(0, 3)
-      .forEach((tr) => {
-        if ($(tr).children("th").length > 0) $(tr).remove();
-      });
-    table.find("colgroup").after(buildMatrixHeaderHtml(activeTypes));
+  if (rows.length === 0) {
+    const fallbackLessons = getFallbackLessons(data, selectedLessonIdsList);
+    rows = fallbackLessons.map((r) => ({
+      topicName: r.topic,
+      lessonName: r.lesson,
+      slotCounts: createEmptySlotMap<number>(() => 0),
+      slotCodes: createEmptySlotMap<string[]>(() => []),
+    }));
   }
 
-  if (contentRows.length === 0) {
+  if (rows.length === 0) {
     return $.html();
   }
 
-  // Remove old footer rows & tfoot so we rebuild exact ones
-  footerRows.forEach((fr) => $(fr).remove());
-  table.find("tfoot").remove();
-
-  // Reconcile 15 canonical slot counts against data.questionConfig
-  const targets = getSlotTargets(data.questionConfig);
-  const slotAllocatedCounts: number[][] = contentRows.map((r) => [...r.slotCounts]);
-
-  for (let s = 0; s < 15; s++) {
-    const target = targets[s];
-    let current = slotAllocatedCounts.reduce((sum, r) => sum + r[s], 0);
-
-    // Trim excess questions cleanly from rows with largest count in this slot (bottom-up)
-    while (current > target) {
-      let bestRow = -1;
-      let maxInSlot = 0;
-      for (let r = contentRows.length - 1; r >= 0; r--) {
-        if (slotAllocatedCounts[r][s] > maxInSlot) {
-          maxInSlot = slotAllocatedCounts[r][s];
-          bestRow = r;
+  // 2. Zero out any inactive question types so they never contribute counts or shift slots
+  for (const row of rows) {
+    for (const typeKey of QUESTION_TYPE_ORDER) {
+      if (!activeTypeKeys.has(typeKey)) {
+        for (const lvl of LEVEL_ORDER) {
+          row.slotCounts[typeKey][lvl.level] = 0;
+          row.slotCodes[typeKey][lvl.level] = [];
         }
       }
-      if (bestRow === -1) break;
-      slotAllocatedCounts[bestRow][s]--;
-      current--;
-    }
-
-    // Add missing questions to rows with fewest total questions so lessons stay balanced
-    while (current < target) {
-      let bestRow = 0;
-      let minTotal = Infinity;
-      for (let r = 0; r < contentRows.length; r++) {
-        const rowTotal = slotAllocatedCounts[r].reduce((a, b) => a + b, 0);
-        if (rowTotal < minTotal) {
-          minTotal = rowTotal;
-          bestRow = r;
-        }
-      }
-      slotAllocatedCounts[bestRow][s]++;
-      current++;
     }
   }
 
-  // Assign deterministic sequential question codes C1..CN across active types
+  // 3. Reconcile slot counts strictly per (activeType.key, level) against data.questionConfig
+  for (const activeT of activeTypes) {
+    for (const lvl of LEVEL_ORDER) {
+      const target = Math.max(0, Number(data.questionConfig?.[activeT.key]?.[lvl.level]) || 0);
+      let current = rows.reduce(
+        (sum, row) => sum + row.slotCounts[activeT.key][lvl.level],
+        0
+      );
+
+      // Trim excess from rows with highest count in this (type, level)
+      while (current > target) {
+        let bestRow = -1;
+        let maxInSlot = 0;
+        for (let r = rows.length - 1; r >= 0; r--) {
+          const val = rows[r].slotCounts[activeT.key][lvl.level];
+          if (val > maxInSlot) {
+            maxInSlot = val;
+            bestRow = r;
+          }
+        }
+        if (bestRow === -1) break;
+        rows[bestRow].slotCounts[activeT.key][lvl.level]--;
+        current--;
+      }
+
+      // Add missing questions to rows with fewest total questions so all lessons stay covered
+      while (current < target) {
+        let bestRow = 0;
+        let minTotal = Infinity;
+        for (let r = 0; r < rows.length; r++) {
+          const rowTotal = getRowQuestionTotal(rows[r].slotCounts, activeTypes);
+          if (rowTotal < minTotal) {
+            minTotal = rowTotal;
+            bestRow = r;
+          }
+        }
+        rows[bestRow].slotCounts[activeT.key][lvl.level]++;
+        current++;
+      }
+    }
+  }
+
+  // 4. Lesson Coverage Constraint: Ensure EVERY lesson listed in Matrix has >= 1 question (> 0%)
+  //    whenever total questions >= number of lessons (preserving exact column/type/level totals!).
+  const totalConfiguredQuestions = activeTypes.reduce((sum, t) => sum + t.total, 0);
+  if (totalConfiguredQuestions >= rows.length) {
+    const donorTypePriority: QuestionTypeKey[] = [
+      "type1",
+      "type2",
+      "type3",
+      "type4",
+      "essay",
+    ].filter((k): k is QuestionTypeKey => activeTypeKeys.has(k as QuestionTypeKey));
+
+    for (let r = 0; r < rows.length; r++) {
+      if (getRowQuestionTotal(rows[r].slotCounts, activeTypes) > 0) continue;
+
+      let transferred = false;
+      // Try donating 1 question within the SAME (typeKey, levelKey) column from a row with >= 2 questions
+      for (const typeKey of donorTypePriority) {
+        let bestDonorRow = -1;
+        let bestDonorLevel: QuestionLevelKey | null = null;
+        let bestScore = -1;
+
+        for (let d = 0; d < rows.length; d++) {
+          if (d === r) continue;
+          const donorRowTotal = getRowQuestionTotal(rows[d].slotCounts, activeTypes);
+          if (donorRowTotal < 2) continue;
+
+          for (const lvl of LEVEL_ORDER) {
+            const slotVal = rows[d].slotCounts[typeKey][lvl.level];
+            if (slotVal <= 0) continue;
+            // Prefer donor with largest row total & largest slot count
+            const priorityScore = donorRowTotal * 10 + slotVal;
+            if (priorityScore > bestScore) {
+              bestScore = priorityScore;
+              bestDonorRow = d;
+              bestDonorLevel = lvl.level;
+            }
+          }
+        }
+
+        if (bestDonorRow !== -1 && bestDonorLevel) {
+          rows[bestDonorRow].slotCounts[typeKey][bestDonorLevel]--;
+          rows[r].slotCounts[typeKey][bestDonorLevel]++;
+          transferred = true;
+          break;
+        }
+      }
+
+      if (!transferred) break;
+    }
+  }
+
+  // 5. Assign deterministic sequential codes C1..CN by looping strictly over activeTypes -> LEVEL_ORDER
   const essayDist = data.essayScoreDistribution || { biet: [], hieu: [], van_dung: [] };
-  const essayIndices = { biet: 0, hieu: 0, van_dung: 0 };
-  const slotRenderedCodes: string[][][] = contentRows.map(() =>
-    Array.from({ length: 15 }, () => [])
-  );
-  const rowEssayPoints = new Array<number>(contentRows.length).fill(0);
+  const essayIndices: Record<QuestionLevelKey, number> = {
+    biet: 0,
+    hieu: 0,
+    van_dung: 0,
+  };
+  const rowEssayPoints = new Array<number>(rows.length).fill(0);
+
+  for (const row of rows) {
+    row.slotCodes = createEmptySlotMap<string[]>(() => []);
+  }
 
   let qCounter = 1;
   for (const activeT of activeTypes) {
-    for (let lvlIdx = 0; lvlIdx < 3; lvlIdx++) {
-      const s = getCanonicalSlotIndex(activeT.key, LEVEL_ORDER[lvlIdx].level);
-      const slotMeta = SLOT_ORDER[s];
-      for (let r = 0; r < contentRows.length; r++) {
-        const count = slotAllocatedCounts[r][s];
+    for (const lvl of LEVEL_ORDER) {
+      for (let r = 0; r < rows.length; r++) {
+        const count = rows[r].slotCounts[activeT.key][lvl.level];
         for (let k = 0; k < count; k++) {
           let code = `C${qCounter}`;
           if (
-            slotMeta.type === "type2" ||
-            slotMeta.type === "type3" ||
-            slotMeta.type === "type4"
+            activeT.key === "type2" ||
+            activeT.key === "type3" ||
+            activeT.key === "type4"
           ) {
             code = `C${qCounter}*`;
-          } else if (slotMeta.type === "essay") {
-            const arr = essayDist[slotMeta.level] || [];
-            const idx = essayIndices[slotMeta.level]++;
+          } else if (activeT.key === "essay") {
+            const arr = essayDist[lvl.level] || [];
+            const idx = essayIndices[lvl.level]++;
             const score =
               typeof arr[idx] === "number" && arr[idx] > 0 ? arr[idx] : 1.0;
             rowEssayPoints[r] += score;
             code = `C${qCounter} (${formatScore(score)}đ)`;
           }
-          slotRenderedCodes[r][s].push(code);
+          rows[r].slotCodes[activeT.key][lvl.level].push(code);
           qCounter++;
         }
       }
     }
   }
 
-  // Write exact active slot cells, row totals, and row % into each content row
-  const colSlotTotals = new Array<number>(15).fill(0);
-  const colSlotPoints = new Array<number>(15).fill(0);
+  // 6. Compute column/type/level totals dynamically from the ACTUAL rendered cells
+  const colSlotTotals = createEmptySlotMap<number>(() => 0);
+  const colSlotPoints = createEmptySlotMap<number>(() => 0);
   let grandTotalBiet = 0;
   let grandTotalHieu = 0;
   let grandTotalVd = 0;
@@ -527,139 +878,181 @@ export function reconcileMatrixHtml(
   let grandTotalHieuPts = 0;
   let grandTotalVdPts = 0;
 
-  for (let r = 0; r < contentRows.length; r++) {
-    const row = contentRows[r];
-    let rowBiet = 0;
-    let rowHieu = 0;
-    let rowVd = 0;
-    let rowPoints = rowEssayPoints[r];
+  // 7. Rebuild tbody cleanly grouped by contiguous topic with EXACT rowspan (zero drift/missing borders)
+  const topicGroups = groupRowsByContiguousTopic(rows);
+  const bodyRowsHtml: string[] = [];
+  let flatRowIndex = 0;
 
-    const slotCellsHtmlParts: string[] = [];
+  topicGroups.forEach((group, groupIdx) => {
+    const groupSpan = group.items.length;
 
-    for (const s of activeSlotIndices) {
-      const cnt = slotAllocatedCounts[r][s];
-      const meta = SLOT_ORDER[s];
-      const codes = slotRenderedCodes[r][s];
+    group.items.forEach((row, itemIdx) => {
+      const r = flatRowIndex++;
+      let rowBiet = 0;
+      let rowHieu = 0;
+      let rowVd = 0;
+      let rowPoints = rowEssayPoints[r];
 
-      colSlotTotals[s] += cnt;
+      const leadingCellsHtml =
+        itemIdx === 0
+          ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td>` +
+            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-weight:bold; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`
+          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`;
 
-      let slotPts = 0;
-      if (meta.type === "type1") slotPts = cnt * 0.25;
-      else if (meta.type === "type2" || meta.type === "type3" || meta.type === "type4")
-        slotPts = cnt * 1.0;
-      else if (meta.type === "essay") {
-        slotPts = codes.reduce((acc, c) => {
-          const m = c.match(/(\d+(?:\.\d+)?)\s*đ/i);
-          return acc + (m ? parseFloat(m[1]) : 0);
-        }, 0);
+      const slotCellsHtmlParts: string[] = [];
+
+      // Loop strictly over activeTypes & LEVEL_ORDER (keyed by activeT.key & lvl.level)
+      for (const activeT of activeTypes) {
+        for (const lvl of LEVEL_ORDER) {
+          const codes = row.slotCodes[activeT.key][lvl.level];
+          const cnt = codes.length;
+          const slotPts = computePointsForSlot(activeT.key, codes);
+
+          colSlotTotals[activeT.key][lvl.level] += cnt;
+          colSlotPoints[activeT.key][lvl.level] += slotPts;
+          if (activeT.key !== "essay") rowPoints += slotPts;
+
+          if (lvl.level === "biet") {
+            rowBiet += cnt;
+            grandTotalBietPts += slotPts;
+          } else if (lvl.level === "hieu") {
+            rowHieu += cnt;
+            grandTotalHieuPts += slotPts;
+          } else {
+            rowVd += cnt;
+            grandTotalVdPts += slotPts;
+          }
+
+          const isSingleShortCode = codes.length <= 1 && !codes[0]?.includes("(");
+          const cellStyle = `padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:${lvl.bgColor}; font-size:9.5pt; white-space:${isSingleShortCode ? "nowrap" : "normal"}; word-break:normal; overflow-wrap:normal;`;
+          slotCellsHtmlParts.push(
+            `<td data-question-type="${activeT.id}" data-level="${lvl.levelCode}" style="${cellStyle}">${formatSlotCodesHtml(codes)}</td>`
+          );
+        }
       }
 
-      colSlotPoints[s] += slotPts;
-      if (meta.type !== "essay") rowPoints += slotPts;
+      grandTotalBiet += rowBiet;
+      grandTotalHieu += rowHieu;
+      grandTotalVd += rowVd;
 
-      if (meta.level === "biet") {
-        rowBiet += cnt;
-        grandTotalBietPts += slotPts;
-      } else if (meta.level === "hieu") {
-        rowHieu += cnt;
-        grandTotalHieuPts += slotPts;
-      } else {
-        rowVd += cnt;
-        grandTotalVdPts += slotPts;
-      }
+      const summaryCellsHtml = [
+        { val: rowBiet, bg: "#e0f2fe" },
+        { val: rowHieu, bg: "#f0fdf4" },
+        { val: rowVd, bg: "#fefce8" },
+      ]
+        .map(
+          (item) =>
+            `<td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-weight:bold; background-color:${item.bg}; white-space:nowrap; word-break:normal; font-size:9.5pt;">${item.val}</td>`
+        )
+        .join("");
 
-      const isSingleShortCode = codes.length <= 1 && !codes[0]?.includes("(");
-      const cellStyle = `padding:3px 1px; border:1px solid #000; text-align:center; vertical-align:middle; background-color:${meta.bgColor}; font-size:11px; white-space:${isSingleShortCode ? "nowrap" : "normal"}; word-break:normal; overflow-wrap:normal;`;
-      slotCellsHtmlParts.push(`<td style="${cellStyle}">${formatSlotCodesHtml(codes)}</td>`);
-    }
+      const pctCellHtml = `<td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; font-weight:bold; white-space:nowrap; word-break:normal; font-size:9.5pt;">${formatPercent(rowPoints, 10)}</td>`;
 
-    if (row.leadingCells.length >= 3) {
-      $(row.leadingCells[0]).attr(
-        "style",
-        "padding:3px 2px; border:1px solid #000; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal;"
+      bodyRowsHtml.push(
+        `<tr>${leadingCellsHtml}${slotCellsHtmlParts.join("")}${summaryCellsHtml}${pctCellHtml}</tr>`
       );
-    }
-
-    grandTotalBiet += rowBiet;
-    grandTotalHieu += rowHieu;
-    grandTotalVd += rowVd;
-
-    const totalRowCount = [rowBiet, rowHieu, rowVd];
-    const totalColors = ["#e0f2fe", "#f0fdf4", "#fefce8"];
-    const summaryCellsHtml = totalRowCount
-      .map(
-        (val, i) =>
-          `<td style="padding:3px 2px; border:1px solid #000; text-align:center; vertical-align:middle; font-weight:bold; background-color:${totalColors[i]}; white-space:nowrap; word-break:normal; font-size:11px;">${val > 0 ? String(val) : "0"}</td>`
-      )
-      .join("");
-
-    const pctCellHtml = `<td style="padding:3px 2px; border:1px solid #000; text-align:center; vertical-align:middle; font-weight:bold; white-space:nowrap; word-break:normal; font-size:11px;">${formatPercent(rowPoints, 10)}</td>`;
-
-    // Rebuild row children cleanly so cell count strictly matches activeTypes
-    const $tr = $(row.tr);
-    $tr.children("td, th").slice(row.leadingCells.length).remove();
-    $tr.append(slotCellsHtmlParts.join("") + summaryCellsHtml + pctCellHtml);
-  }
+    });
+  });
 
   const grandTotalQuestions = grandTotalBiet + grandTotalHieu + grandTotalVd;
   const grandTotalPoints = grandTotalBietPts + grandTotalHieuPts + grandTotalVdPts;
 
-  const activeTypePoints = activeTypes.map((t) => {
-    const bIdx = getCanonicalSlotIndex(t.key, "biet");
-    const hIdx = getCanonicalSlotIndex(t.key, "hieu");
-    const vIdx = getCanonicalSlotIndex(t.key, "van_dung");
-    return colSlotPoints[bIdx] + colSlotPoints[hIdx] + colSlotPoints[vIdx];
-  });
+  const actualCountsByType: Partial<Record<QuestionTypeKey, number>> = {};
+  const activeTypePoints: number[] = [];
 
-  // Append canonical footer rows to tbody
-  const tbody = table.find("tbody").first();
-  const targetParent = tbody.length > 0 ? tbody : table;
+  for (const activeT of activeTypes) {
+    const typeCount =
+      colSlotTotals[activeT.key].biet +
+      colSlotTotals[activeT.key].hieu +
+      colSlotTotals[activeT.key].van_dung;
+    const typePts =
+      colSlotPoints[activeT.key].biet +
+      colSlotPoints[activeT.key].hieu +
+      colSlotPoints[activeT.key].van_dung;
+    actualCountsByType[activeT.key] = typeCount;
+    activeTypePoints.push(typePts);
+  }
 
   const footerRow1 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="3" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tổng số câu</td>
-    ${activeSlotIndices
-      .map(
-        (sIdx) =>
-          `<td style="padding:3px 1px; border:1px solid #000; text-align:center; background-color:${SLOT_ORDER[sIdx].bgColor}; white-space:nowrap; font-size:11px;">${colSlotTotals[sIdx]}</td>`
+    <td colspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; font-size:9.5pt;">Tổng số câu</td>
+    ${activeTypes
+      .map((activeT) =>
+        LEVEL_ORDER.map(
+          (lvl) =>
+            `<td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:${lvl.bgColor}; white-space:nowrap; font-size:9.5pt;">${colSlotTotals[activeT.key][lvl.level]}</td>`
+        ).join("")
       )
       .join("")}
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#e0f2fe; white-space:nowrap; font-size:11px;">${grandTotalBiet}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#f0fdf4; white-space:nowrap; font-size:11px;">${grandTotalHieu}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#fefce8; white-space:nowrap; font-size:11px;">${grandTotalVd}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${grandTotalQuestions}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#e0f2fe; white-space:nowrap; font-size:9.5pt;">${grandTotalBiet}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#f0fdf4; white-space:nowrap; font-size:9.5pt;">${grandTotalHieu}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#fefce8; white-space:nowrap; font-size:9.5pt;">${grandTotalVd}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${grandTotalQuestions}</td>
   </tr>`;
 
   const footerRow2 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="3" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tổng điểm</td>
+    <td colspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; font-size:9.5pt;">Tổng điểm</td>
     ${activeTypePoints
       .map(
         (pts) =>
-          `<td colspan="3" style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${formatScore(pts)}</td>`
+          `<td colspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${formatScore(pts)}</td>`
       )
       .join("")}
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#e0f2fe; white-space:nowrap; font-size:11px;">${formatScore(grandTotalBietPts)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#f0fdf4; white-space:nowrap; font-size:11px;">${formatScore(grandTotalHieuPts)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#fefce8; white-space:nowrap; font-size:11px;">${formatScore(grandTotalVdPts)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${formatScore(grandTotalPoints)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#e0f2fe; white-space:nowrap; font-size:9.5pt;">${formatScore(grandTotalBietPts)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#f0fdf4; white-space:nowrap; font-size:9.5pt;">${formatScore(grandTotalHieuPts)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#fefce8; white-space:nowrap; font-size:9.5pt;">${formatScore(grandTotalVdPts)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${formatScore(grandTotalPoints)}</td>
   </tr>`;
 
   const footerRow3 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="3" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tỉ lệ %</td>
+    <td colspan="3" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; font-size:9.5pt;">Tỉ lệ %</td>
     ${activeTypePoints
       .map(
         (pts) =>
-          `<td colspan="3" style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${formatPercent(pts, grandTotalPoints || 10)}</td>`
+          `<td colspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${formatPercent(pts, grandTotalPoints || 10)}</td>`
       )
       .join("")}
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#e0f2fe; white-space:nowrap; font-size:11px;">${formatPercent(grandTotalBietPts, grandTotalPoints || 10)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#f0fdf4; white-space:nowrap; font-size:11px;">${formatPercent(grandTotalHieuPts, grandTotalPoints || 10)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; background-color:#fefce8; white-space:nowrap; font-size:11px;">${formatPercent(grandTotalVdPts, grandTotalPoints || 10)}</td>
-    <td style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">100%</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#e0f2fe; white-space:nowrap; font-size:9.5pt;">${formatPercent(grandTotalBietPts, grandTotalPoints || 10)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#f0fdf4; white-space:nowrap; font-size:9.5pt;">${formatPercent(grandTotalHieuPts, grandTotalPoints || 10)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:#fefce8; white-space:nowrap; font-size:9.5pt;">${formatPercent(grandTotalVdPts, grandTotalPoints || 10)}</td>
+    <td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">100%</td>
   </tr>`;
 
-  targetParent.append(footerRow1 + footerRow2 + footerRow3);
+  // 8. Replace table contents cleanly with exact colgroup, thead, tbody, and dynamic summary line
+  table.attr("border", "1");
+  table.attr("cellspacing", "0");
+  table.attr("cellpadding", "0");
+  table.attr(
+    "style",
+    `border-collapse:collapse; border-spacing:0; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt; line-height:1.0; color:#000000; border:${BORDER_CSS};`
+  );
+  table.html(
+    `${buildColgroupHtml(getMatrixColWidths(activeTypes.length))}${buildMatrixHeaderHtml(activeTypes)}<tbody>${bodyRowsHtml.join("")}${footerRow1}${footerRow2}${footerRow3}</tbody>`
+  );
+
+  const dynamicSummaryText = formatActiveQuestionSummary(activeTypes, actualCountsByType);
+  syncMatrixSummaryParagraph($, table, dynamicSummaryText);
 
   return $.html();
+}
+
+function buildFallbackSpecHtmlForLesson(
+  lessonName: string,
+  data: InputData
+): string {
+  const targetKey = normalizeMatchKey(lessonName);
+  for (const ch of data.chapters || []) {
+    for (const l of ch.lessons || []) {
+      const lk = normalizeMatchKey(l.name);
+      if (lk === targetKey || lk.includes(targetKey) || targetKey.includes(lk)) {
+        const b = l.objectives?.biet?.trim() || `Nhận biết được các kiến thức cơ bản của ${l.name}.`;
+        const h = l.objectives?.hieu?.trim() || `Hiểu và giải thích được nội dung trọng tâm của ${l.name}.`;
+        const v = l.objectives?.van_dung?.trim() || `Vận dụng được kiến thức của ${l.name} vào bài tập và thực tiễn.`;
+        return `<strong>Biết:</strong> ${escapeHtmlText(b)}<br/><strong>Hiểu:</strong> ${escapeHtmlText(h)}<br/><strong>Vận dụng:</strong> ${escapeHtmlText(v)}`;
+      }
+    }
+  }
+  return `<strong>Biết:</strong> Nhận biết được các kiến thức cơ bản của ${escapeHtmlText(lessonName)}.<br/><strong>Hiểu:</strong> Hiểu và giải thích được nội dung trọng tâm của ${escapeHtmlText(lessonName)}.<br/><strong>Vận dụng:</strong> Vận dụng được kiến thức của ${escapeHtmlText(lessonName)} vào tình huống thực tế.`;
 }
 
 export function reconcileSpecsHtml(
@@ -668,235 +1061,199 @@ export function reconcileSpecsHtml(
   data: InputData
 ): string {
   const activeTypes = getEffectiveActiveTypes(data.questionConfig);
-  const activeSlotIndices: number[] = [];
-  activeTypes.forEach((t) => {
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "biet"));
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "hieu"));
-    activeSlotIndices.push(getCanonicalSlotIndex(t.key, "van_dung"));
-  });
 
   const $m = cheerio.load(matrixHtml || "");
   const mTable = $m("table").first();
-  const { contentRows: mRows } =
+  const mRows =
     mTable.length > 0
-      ? parseMatrixContentRows($m, mTable, activeTypes)
-      : { contentRows: [] };
+      ? parseMatrixStructuredRows($m, mTable, activeTypes)
+      : [];
 
   const $s = cheerio.load(specsHtml || "");
-  let sTable = $s("table").first();
+  const sTable = $s("table").first();
 
   if (sTable.length === 0) {
     return specsHtml;
   }
 
-  // Detect incoming Specs slot mapping before modifying thead
-  const incomingSpecsTypes = detectIncomingTableTypeMapping(
-    $s,
-    sTable,
-    "specs",
-    activeTypes
-  );
-  const incomingSpecsSlotCount = incomingSpecsTypes.length * 3;
+  const parsedSpecRows = parseSpecsStructuredRows($s, sTable, activeTypes);
 
-  // Enforce fixed 100% width and dynamic <colgroup>
-  sTable.attr("border", "1");
-  sTable.attr(
-    "style",
-    "border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:10pt;"
-  );
-  sTable.find("colgroup").remove();
-  sTable.prepend(buildColgroupHtml(getSpecsColWidths(activeTypes.length)));
-
-  // Standardize thead with ONLY active question types
-  const existingThead = sTable.find("thead");
-  if (existingThead.length > 0) {
-    existingThead.replaceWith(buildSpecsHeaderHtml(activeTypes));
-  } else {
-    sTable
-      .find("tr")
-      .toArray()
-      .slice(0, 3)
-      .forEach((tr) => {
-        if ($s(tr).children("th").length > 0) $s(tr).remove();
-      });
-    sTable.find("colgroup").after(buildSpecsHeaderHtml(activeTypes));
-  }
-
-  // Collect specs content rows and remove old footers
-  const allSpecRows = sTable.find("tr").toArray();
-  const specContentRows: {
-    tr: Element;
-    leadingCells: Element[];
-  }[] = [];
-
-  for (const tr of allSpecRows) {
-    const $tr = $s(tr);
-    if ($tr.closest("thead").length > 0) continue;
-    const cells = $tr.children("td, th").toArray();
-    if (cells.length === 0) continue;
-    if (cells.every((c) => c.tagName.toLowerCase() === "th")) continue;
-
-    if ($tr.closest("tfoot").length > 0 || isFooterRowText($tr.text())) {
-      $tr.remove();
-      continue;
-    }
-
-    if (cells.length < incomingSpecsSlotCount + 1) continue;
-    let leadingCount = cells.length - incomingSpecsSlotCount;
-    if (leadingCount > 4 && cells.length >= 16) {
-      leadingCount = cells.length - 15;
-    }
-    if (leadingCount < 1 || leadingCount > 4) continue;
-    const leadingCells = cells.slice(0, leadingCount);
-    specContentRows.push({ tr, leadingCells });
-  }
-  sTable.find("tfoot").remove();
-
-  // Copy exact slot codes from Matrix rows into Specs rows (1:1 alignment for active slots)
-  const colSlotTotals = new Array<number>(15).fill(0);
-  const colSlotPoints = new Array<number>(15).fill(0);
+  // Align Specs rows 1:1 with Matrix rows (matching by normalized lesson name first, then unused index)
+  const finalRows: Array<{
+    topicName: string;
+    lessonName: string;
+    specHtml: string;
+    slotCodes: KeyedSlotMap<string[]>;
+  }> = [];
 
   if (mRows.length > 0) {
-    const syncCount = Math.min(specContentRows.length, mRows.length);
-    for (let r = 0; r < syncCount; r++) {
-      const mRow = mRows[r];
-      const sRow = specContentRows[r];
+    const usedSpecIndices = new Set<number>();
+
+    const findBestSpecRow = (lessonName: string, fallbackIdx: number): StructuredSpecsRow | null => {
+      const targetKey = normalizeMatchKey(lessonName);
+      // 1. Exact normalized match
+      for (let i = 0; i < parsedSpecRows.length; i++) {
+        if (usedSpecIndices.has(i)) continue;
+        if (normalizeMatchKey(parsedSpecRows[i].lessonName) === targetKey) {
+          usedSpecIndices.add(i);
+          return parsedSpecRows[i];
+        }
+      }
+      // 2. Substring match
+      for (let i = 0; i < parsedSpecRows.length; i++) {
+        if (usedSpecIndices.has(i)) continue;
+        const sk = normalizeMatchKey(parsedSpecRows[i].lessonName);
+        if (sk && targetKey && (sk.includes(targetKey) || targetKey.includes(sk))) {
+          usedSpecIndices.add(i);
+          return parsedSpecRows[i];
+        }
+      }
+      // 3. Same positional index if unused
+      if (fallbackIdx < parsedSpecRows.length && !usedSpecIndices.has(fallbackIdx)) {
+        usedSpecIndices.add(fallbackIdx);
+        return parsedSpecRows[fallbackIdx];
+      }
+      // 4. First remaining unused row
+      for (let i = 0; i < parsedSpecRows.length; i++) {
+        if (!usedSpecIndices.has(i)) {
+          usedSpecIndices.add(i);
+          return parsedSpecRows[i];
+        }
+      }
+      return null;
+    };
+
+    mRows.forEach((mRow, idx) => {
+      const matched = findBestSpecRow(mRow.lessonName, idx);
+      const specHtml =
+        matched && matched.specHtml.trim().length > 0
+          ? matched.specHtml
+          : buildFallbackSpecHtmlForLesson(mRow.lessonName, data);
+      finalRows.push({
+        topicName: mRow.topicName,
+        lessonName: mRow.lessonName,
+        specHtml,
+        slotCodes: mRow.slotCodes,
+      });
+    });
+  } else if (parsedSpecRows.length > 0) {
+    parsedSpecRows.forEach((sRow) => {
+      finalRows.push({
+        topicName: sRow.topicName,
+        lessonName: sRow.lessonName,
+        specHtml: sRow.specHtml || buildFallbackSpecHtmlForLesson(sRow.lessonName, data),
+        slotCodes: sRow.slotCodes,
+      });
+    });
+  } else {
+    return $s.html();
+  }
+
+  // Compute exact column totals and points directly from finalRows (keyed by activeT.key & lvl.level)
+  const colSlotTotals = createEmptySlotMap<number>(() => 0);
+  const colSlotPoints = createEmptySlotMap<number>(() => 0);
+
+  const topicGroups = groupRowsByContiguousTopic(finalRows);
+  const bodyRowsHtml: string[] = [];
+
+  topicGroups.forEach((group, groupIdx) => {
+    const groupSpan = group.items.length;
+
+    group.items.forEach((row, itemIdx) => {
+      const leadingCellsHtml =
+        itemIdx === 0
+          ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td>` +
+            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; font-weight:bold; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>`
+          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>`;
+
       const slotCellsHtmlParts: string[] = [];
 
-      for (const s of activeSlotIndices) {
-        const codes = mRow.slotCodes[s];
-        const meta = SLOT_ORDER[s];
-        const cnt = codes.length;
-        colSlotTotals[s] += cnt;
+      // Loop strictly over activeTypes & LEVEL_ORDER (zero fixed-index access)
+      for (const activeT of activeTypes) {
+        for (const lvl of LEVEL_ORDER) {
+          const codes = row.slotCodes[activeT.key][lvl.level] || [];
+          const cnt = codes.length;
+          colSlotTotals[activeT.key][lvl.level] += cnt;
+          colSlotPoints[activeT.key][lvl.level] += computePointsForSlot(activeT.key, codes);
 
-        let slotPts = 0;
-        if (meta.type === "type1") slotPts = cnt * 0.25;
-        else if (meta.type === "type2" || meta.type === "type3" || meta.type === "type4")
-          slotPts = cnt * 1.0;
-        else if (meta.type === "essay") {
-          slotPts = codes.reduce((acc, c) => {
-            const m = c.match(/(\d+(?:\.\d+)?)\s*đ/i);
-            return acc + (m ? parseFloat(m[1]) : 0);
-          }, 0);
-        }
-        colSlotPoints[s] += slotPts;
-
-        const isSingleShortCode = codes.length <= 1 && !codes[0]?.includes("(");
-        const cellStyle = `padding:3px 1px; border:1px solid #000; text-align:center; vertical-align:middle; background-color:${meta.bgColor}; font-size:11px; white-space:${isSingleShortCode ? "nowrap" : "normal"}; word-break:normal; overflow-wrap:normal;`;
-        slotCellsHtmlParts.push(`<td style="${cellStyle}">${formatSlotCodesHtml(codes)}</td>`);
-      }
-
-      const $tr = $s(sRow.tr);
-      $tr.children("td, th").slice(sRow.leadingCells.length).remove();
-      $tr.append(slotCellsHtmlParts.join(""));
-    }
-
-    // Also include any excess Matrix rows if AI omitted rows in Specs
-    for (let r = syncCount; r < mRows.length; r++) {
-      const mRow = mRows[r];
-      for (const s of activeSlotIndices) {
-        const codes = mRow.slotCodes[s];
-        const meta = SLOT_ORDER[s];
-        const cnt = codes.length;
-        colSlotTotals[s] += cnt;
-        if (meta.type === "type1") colSlotPoints[s] += cnt * 0.25;
-        else if (meta.type !== "essay") colSlotPoints[s] += cnt * 1.0;
-        else {
-          colSlotPoints[s] += codes.reduce((acc, c) => {
-            const m = c.match(/(\d+(?:\.\d+)?)\s*đ/i);
-            return acc + (m ? parseFloat(m[1]) : 0);
-          }, 0);
+          const isSingleShortCode = codes.length <= 1 && !codes[0]?.includes("(");
+          const cellStyle = `padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:${lvl.bgColor}; font-size:9.5pt; white-space:${isSingleShortCode ? "nowrap" : "normal"}; word-break:normal; overflow-wrap:normal;`;
+          slotCellsHtmlParts.push(
+            `<td data-question-type="${activeT.id}" data-level="${lvl.levelCode}" style="${cellStyle}">${formatSlotCodesHtml(codes)}</td>`
+          );
         }
       }
-    }
-  } else {
-    // Fallback compute from data.questionConfig
-    const targets = getSlotTargets(data.questionConfig);
-    activeSlotIndices.forEach((s) => {
-      const cnt = targets[s];
-      colSlotTotals[s] = cnt;
-      const meta = SLOT_ORDER[s];
-      if (meta.type === "type1") colSlotPoints[s] = cnt * 0.25;
-      else if (meta.type !== "essay") colSlotPoints[s] = cnt * 1.0;
+
+      bodyRowsHtml.push(`<tr>${leadingCellsHtml}${slotCellsHtmlParts.join("")}</tr>`);
     });
-    const dist = data.essayScoreDistribution;
-    if (dist) {
-      colSlotPoints[12] = (dist.biet || []).reduce((a, b) => a + b, 0);
-      colSlotPoints[13] = (dist.hieu || []).reduce((a, b) => a + b, 0);
-      colSlotPoints[14] = (dist.van_dung || []).reduce((a, b) => a + b, 0);
-    }
-  }
-
-  // Style leading cells in Specs nicely so long text wraps cleanly without pushing columns
-  for (const sRow of specContentRows) {
-    const leadingCount = sRow.leadingCells.length;
-    for (let i = 0; i < leadingCount; i++) {
-      const $c = $s(sRow.leadingCells[i]);
-      const isTtCell = i === 0 && leadingCount === 4;
-      const align = isTtCell ? "center" : "left";
-      $c.attr(
-        "style",
-        isTtCell
-          ? "padding:4px 2px; border:1px solid #000; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal;"
-          : `padding:5px 6px; border:1px solid #000; text-align:${align}; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.4;`
-      );
-    }
-  }
-
-  const activeTypePoints = activeTypes.map((t) => {
-    const bIdx = getCanonicalSlotIndex(t.key, "biet");
-    const hIdx = getCanonicalSlotIndex(t.key, "hieu");
-    const vIdx = getCanonicalSlotIndex(t.key, "van_dung");
-    return colSlotPoints[bIdx] + colSlotPoints[hIdx] + colSlotPoints[vIdx];
   });
+
+  const activeTypePoints = activeTypes.map(
+    (activeT) =>
+      colSlotPoints[activeT.key].biet +
+      colSlotPoints[activeT.key].hieu +
+      colSlotPoints[activeT.key].van_dung
+  );
   const grandTotalPoints = activeTypePoints.reduce((a, b) => a + b, 0) || 10;
 
-  const tbody = sTable.find("tbody").first();
-  const targetParent = tbody.length > 0 ? tbody : sTable;
-
+  // Complete bordered colspan="4" footer cells on all 3 summary rows (seals bottom-left rectangle)
   const footerRow1 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="4" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tổng số câu</td>
-    ${activeSlotIndices
-      .map(
-        (sIdx) =>
-          `<td style="padding:3px 1px; border:1px solid #000; text-align:center; background-color:${SLOT_ORDER[sIdx].bgColor}; white-space:nowrap; font-size:11px;">${colSlotTotals[sIdx]}</td>`
+    <td colspan="4" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; background-color:#f9f9f9; font-size:9.5pt;">Tổng số câu</td>
+    ${activeTypes
+      .map((activeT) =>
+        LEVEL_ORDER.map(
+          (lvl) =>
+            `<td style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; background-color:${lvl.bgColor}; white-space:nowrap; font-size:9.5pt;">${colSlotTotals[activeT.key][lvl.level]}</td>`
+        ).join("")
       )
       .join("")}
   </tr>`;
 
   const footerRow2 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="4" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tổng điểm</td>
+    <td colspan="4" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; background-color:#f9f9f9; font-size:9.5pt;">Tổng điểm</td>
     ${activeTypePoints
       .map(
         (pts) =>
-          `<td colspan="3" style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${formatScore(pts)}</td>`
+          `<td colspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${formatScore(pts)}</td>`
       )
       .join("")}
   </tr>`;
 
   const footerRow3 = `<tr style="background-color:#f9f9f9; font-weight:bold; text-align:center;">
-    <td colspan="4" style="padding:4px; border:1px solid #000; text-align:right; font-weight:bold;">Tỉ lệ %</td>
+    <td colspan="4" style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:right; vertical-align:middle; font-weight:bold; background-color:#f9f9f9; font-size:9.5pt;">Tỉ lệ %</td>
     ${activeTypePoints
       .map(
         (pts) =>
-          `<td colspan="3" style="padding:3px 2px; border:1px solid #000; text-align:center; white-space:nowrap; font-size:11px;">${formatPercent(pts, grandTotalPoints)}</td>`
+          `<td colspan="3" style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; font-size:9.5pt;">${formatPercent(pts, grandTotalPoints)}</td>`
       )
       .join("")}
   </tr>`;
 
-  targetParent.append(footerRow1 + footerRow2 + footerRow3);
+  sTable.attr("border", "1");
+  sTable.attr("cellspacing", "0");
+  sTable.attr("cellpadding", "0");
+  sTable.attr(
+    "style",
+    `border-collapse:collapse; border-spacing:0; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt; line-height:1.0; color:#000000; border:${BORDER_CSS};`
+  );
+  sTable.html(
+    `${buildColgroupHtml(getSpecsColWidths(activeTypes.length))}${buildSpecsHeaderHtml(activeTypes)}<tbody>${bodyRowsHtml.join("")}${footerRow1}${footerRow2}${footerRow3}</tbody>`
+  );
 
   return $s.html();
 }
 
 function extractLevelRequirementFromSpecCell(
   rawText: string,
-  level: "biet" | "hieu" | "van_dung"
+  level: QuestionLevelKey
 ): string {
   const normalized = rawText.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   if (!normalized) return "";
 
-  const patterns: Record<"biet" | "hieu" | "van_dung", RegExp> = {
+  const patterns: Record<QuestionLevelKey, RegExp> = {
     biet: /(?:Nhận\s*biết|Biết)\s*[:：]\s*([\s\S]*?)(?=(?:Thông\s*hiểu|Hiểu|Vận\s*dụng(?:\s*cao)?)\s*[:：]|$)/i,
     hieu: /(?:Thông\s*hiểu|Hiểu)\s*[:：]\s*([\s\S]*?)(?=(?:Vận\s*dụng(?:\s*cao)?)\s*[:：]|$)/i,
     van_dung: /(?:Vận\s*dụng(?:\s*cao)?)\s*[:：]\s*([\s\S]*?)$/i,
@@ -916,99 +1273,74 @@ export function extractSpecsManifest(
 ): QuestionSpecEntry[] {
   const $ = cheerio.load(specsHtml || "");
   const table = $("table").first();
-  const entries: QuestionSpecEntry[] = [];
-
-  if (table.length === 0) return entries;
+  if (table.length === 0) return [];
 
   const activeTypes = getEffectiveActiveTypes(data.questionConfig);
-  const incomingTypes = detectIncomingTableTypeMapping(
-    $,
-    table,
-    "specs",
-    activeTypes
-  );
-  const incomingSlotCount = incomingTypes.length * 3;
+  const specRows = parseSpecsStructuredRows($, table, activeTypes);
 
-  let activeTopic = "";
-  const rawEntriesBySlot: QuestionSpecEntry[][] = Array.from({ length: 15 }, () => []);
+  const entries: QuestionSpecEntry[] = [];
 
-  table.find("tr").each((_, tr) => {
-    const $tr = $(tr);
-    if ($tr.closest("thead").length > 0 || $tr.closest("tfoot").length > 0) return;
-    if (isFooterRowText($tr.text())) return;
+  for (const activeT of activeTypes) {
+    for (const lvl of LEVEL_ORDER) {
+      for (const sRow of specRows) {
+        const tokens = sRow.slotCodes[activeT.key][lvl.level] || [];
+        if (tokens.length === 0) continue;
 
-    const cells = $tr.children("td, th").toArray();
-    if (cells.length === 0 || cells.every((c) => c.tagName.toLowerCase() === "th")) return;
-    if (cells.length < incomingSlotCount + 1) return;
+        const specPlainText = cheerio
+          .load(`<div>${sRow.specHtml}</div>`)("div")
+          .text()
+          .replace(/\s+/g, " ")
+          .trim();
+        const specRequirement = extractLevelRequirementFromSpecCell(
+          specPlainText,
+          lvl.level
+        );
 
-    const leadingCount = cells.length - incomingSlotCount;
-    let lessonName = "";
-    if (leadingCount >= 4) {
-      activeTopic = $(cells[1]).text().trim() || activeTopic;
-      lessonName = $(cells[2]).text().trim();
-    } else if (leadingCount === 3) {
-      activeTopic = $(cells[0]).text().trim() || activeTopic;
-      lessonName = $(cells[1]).text().trim();
-    } else if (leadingCount === 2) {
-      lessonName = $(cells[0]).text().trim();
-    } else if (leadingCount === 1) {
-      lessonName = activeTopic;
-    }
+        tokens.forEach((tok) => {
+          const numMatch = tok.match(/\d+/);
+          const num = numMatch ? parseInt(numMatch[0], 10) : 0;
+          const scoreMatch = tok.match(/(\d+(?:\.\d+)?)\s*đ/i);
+          let score = 0.25;
+          if (activeT.key === "type1") score = 0.25;
+          else if (
+            activeT.key === "type2" ||
+            activeT.key === "type3" ||
+            activeT.key === "type4"
+          ) {
+            score = 1.0;
+          } else if (activeT.key === "essay") {
+            score = scoreMatch ? parseFloat(scoreMatch[1]) : 1.0;
+          }
 
-    const specCellRawText =
-      leadingCount >= 1
-        ? $(cells[leadingCount - 1]).text().replace(/\s+/g, " ").trim()
-        : "";
-
-    const slotCells = cells.slice(leadingCount, leadingCount + incomingSlotCount);
-    for (let i = 0; i < incomingSlotCount; i++) {
-      const typeKey = incomingTypes[Math.floor(i / 3)];
-      const lvl = LEVEL_ORDER[i % 3].level;
-      const canonicalIdx = getCanonicalSlotIndex(typeKey, lvl);
-      const meta = SLOT_ORDER[canonicalIdx];
-
-      const specRequirement = extractLevelRequirementFromSpecCell(
-        specCellRawText,
-        meta.level
-      );
-      const tokens = parseSlotTokens($(slotCells[i]).text());
-      tokens.forEach((tok) => {
-        const numMatch = tok.match(/\d+/);
-        const num = numMatch ? parseInt(numMatch[0], 10) : 0;
-        const scoreMatch = tok.match(/(\d+(?:\.\d+)?)\s*đ/i);
-        let score = 0.25;
-        if (meta.type === "type1") score = 0.25;
-        else if (meta.type === "type2" || meta.type === "type3" || meta.type === "type4")
-          score = 1.0;
-        else if (meta.type === "essay") score = scoreMatch ? parseFloat(scoreMatch[1]) : 1.0;
-
-        rawEntriesBySlot[canonicalIdx].push({
-          num,
-          code: tok,
-          type: meta.type,
-          level: meta.level,
-          levelCode: meta.levelCode,
-          levelLabel: meta.levelLabel,
-          lessonName,
-          topicName: activeTopic,
-          score,
-          specRequirement,
+          entries.push({
+            num,
+            code: tok,
+            type: activeT.key,
+            level: lvl.level,
+            levelCode: lvl.levelCode,
+            levelLabel: lvl.levelLabel,
+            lessonName: sRow.lessonName,
+            topicName: sRow.topicName,
+            score,
+            specRequirement,
+          });
         });
-      });
+      }
     }
-  });
-
-  // Flatten sorted cleanly by question number (or slot order)
-  const flattened = rawEntriesBySlot.flat();
-  if (flattened.every((e) => e.num > 0)) {
-    flattened.sort((a, b) => a.num - b.num);
   }
 
-  // Ensure essay scores match essayScoreDistribution if available
+  if (entries.every((e) => e.num > 0)) {
+    entries.sort((a, b) => a.num - b.num);
+  }
+
   const essayDist = data.essayScoreDistribution;
   if (essayDist) {
-    const idxMap = { biet: 0, hieu: 0, van_dung: 0 };
-    flattened.forEach((entry) => {
+    const idxMap: Record<QuestionLevelKey, number> = {
+      biet: 0,
+      hieu: 0,
+      van_dung: 0,
+    };
+    entries.forEach((entry) => {
       if (entry.type === "essay") {
         const arr = essayDist[entry.level] || [];
         const i = idxMap[entry.level]++;
@@ -1019,7 +1351,7 @@ export function extractSpecsManifest(
     });
   }
 
-  return flattened;
+  return entries;
 }
 
 function generateBalancedLetters(n: number): ("A" | "B" | "C" | "D")[] {

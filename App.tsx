@@ -30,6 +30,14 @@ import {
 } from "./utils/documentFormatConfig";
 import { applyExamAnswerFormat } from "./utils/examFormatTransformer";
 import {
+  buildMultiCodeAnswerKeyExcelBlob,
+  buildMultiCodeAnswerKeyHtml,
+  generateExamCodeList,
+  generateShuffledExamVariants,
+  parseExamCodeInput,
+  resolveExamCodes,
+} from "./utils/examShuffler";
+import {
   getActiveQuestionTypes,
   QUESTION_TYPE_META,
 } from "./utils/questionTypeUtils";
@@ -111,6 +119,9 @@ import {
   ZoomIn,
   ZoomOut,
   Maximize2,
+  Shuffle,
+  EyeOff,
+  ListChecks,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -854,7 +865,17 @@ const App: React.FC = () => {
     tikzRetries: 2,
     examFormat: "direct",
     examCode: "101",
+    examCodeCount: 1,
+    examCodes: ["101"],
+    shuffleMcqByLevel: false,
+    hideLevelTagsOnExam: true,
   });
+
+  // -- Multi-Code Exam Shuffle & Preview States --
+  const [activePreviewCode, setActivePreviewCode] = useState<string>("101");
+  const [previewExamViewMode, setPreviewExamViewMode] = useState<"exam" | "multi-key">("exam");
+  const [shuffleSeed, setShuffleSeed] = useState<number>(0);
+  const [step4CodesDraft, setStep4CodesDraft] = useState<string>("101");
 
   // -- Exam & AI Configuration States --
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
@@ -1224,25 +1245,104 @@ const App: React.FC = () => {
     };
   }, [inputData.questionConfig, inputData.essayScoreDistribution]);
 
+  const resolvedExamCodes = useMemo(
+    () =>
+      resolveExamCodes(
+        inputData.examCodeCount,
+        inputData.examCodes,
+        inputData.examCode
+      ),
+    [inputData.examCodeCount, inputData.examCodes, inputData.examCode]
+  );
+
+  useEffect(() => {
+    setStep4CodesDraft(resolvedExamCodes.join(", "));
+    if (!resolvedExamCodes.includes(activePreviewCode)) {
+      setActivePreviewCode(resolvedExamCodes[0] || "101");
+    }
+    if (resolvedExamCodes.length <= 1 && previewExamViewMode === "multi-key") {
+      setPreviewExamViewMode("exam");
+    }
+  }, [resolvedExamCodes.join(",")]);
+
+  const shuffledExamBundle = useMemo(() => {
+    if (!genState.exam) return null;
+    return generateShuffledExamVariants(genState.exam, {
+      examCodes: resolvedExamCodes,
+      shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
+      seedOffset: shuffleSeed,
+    });
+  }, [
+    genState.exam,
+    resolvedExamCodes.join(","),
+    inputData.shuffleMcqByLevel,
+    shuffleSeed,
+  ]);
+
+  const activeExamVariant = useMemo(() => {
+    if (!shuffledExamBundle || shuffledExamBundle.variants.length === 0) {
+      return null;
+    }
+    return (
+      shuffledExamBundle.variants.find((v) => v.code === activePreviewCode) ||
+      shuffledExamBundle.variants[0]
+    );
+  }, [shuffledExamBundle, activePreviewCode]);
+
+  const multiCodeAnswerKeyHtml = useMemo(() => {
+    if (!shuffledExamBundle || shuffledExamBundle.variants.length === 0) {
+      return "";
+    }
+    return buildMultiCodeAnswerKeyHtml(shuffledExamBundle, {
+      subject: inputData.subject,
+      grade: inputData.grade,
+      examType: inputData.examType,
+      duration: inputData.duration,
+    });
+  }, [
+    shuffledExamBundle,
+    inputData.subject,
+    inputData.grade,
+    inputData.examType,
+    inputData.duration,
+  ]);
+
   const displayedExamHtml = useMemo(() => {
     if (!genState.exam) return "";
+    if (
+      previewExamViewMode === "multi-key" &&
+      shuffledExamBundle &&
+      shuffledExamBundle.variants.length > 1
+    ) {
+      return multiCodeAnswerKeyHtml;
+    }
+    const sourceHtml = activeExamVariant?.fullHtml || genState.exam;
+    const codeForHeader =
+      activeExamVariant?.code || resolvedExamCodes[0] || inputData.examCode || "101";
     return applyExamAnswerFormat(
-      genState.exam,
+      sourceHtml,
       inputData.examFormat || "direct",
       {
         examType: inputData.examType,
         subject: inputData.subject,
         duration: inputData.duration,
-        examCode: inputData.examCode,
+        examCode: codeForHeader,
+        hideLevelTags: inputData.hideLevelTagsOnExam !== false,
       },
     );
   }, [
     genState.exam,
+    previewExamViewMode,
+    shuffledExamBundle,
+    multiCodeAnswerKeyHtml,
+    activeExamVariant,
+    resolvedExamCodes,
     inputData.examFormat,
     inputData.examType,
     inputData.subject,
     inputData.duration,
     inputData.examCode,
+    inputData.hideLevelTagsOnExam,
   ]);
 
   // --- Handlers ---
@@ -2145,14 +2245,21 @@ const App: React.FC = () => {
 
   const getExcelBlob = (htmlContent: string) => {
     try {
+      const lowerRaw = (htmlContent || "").toLowerCase();
+      const inferredKind: "matrix" | "specs" =
+        lowerRaw.includes("mức độ kiểm tra") ||
+        lowerRaw.includes("số câu hỏi theo mức độ nhận thức")
+          ? "specs"
+          : "matrix";
+      const normalizedHtml = normalizeLandscapeTableHtml(htmlContent, inferredKind);
+
       const div = document.createElement("div");
-      div.innerHTML = htmlContent;
+      div.innerHTML = normalizedHtml;
       const table = div.querySelector("table");
       if (!table) return null;
       const wb = XLSX.utils.table_to_book(table, { sheet: "Sheet1" });
       const ws = wb.Sheets["Sheet1"];
       if (ws) {
-        const headerText = (table.querySelector("thead")?.textContent || table.textContent || "").toLowerCase();
         const colElements = table.querySelectorAll("colgroup col");
         const firstRowSpan = Array.from(table.querySelector("tr")?.children || []).reduce(
           (sum, el) => sum + (parseInt(el.getAttribute("colspan") || "1", 10) || 1),
@@ -2160,13 +2267,7 @@ const App: React.FC = () => {
         );
         const colCount = colElements.length || firstRowSpan;
         if (colCount >= 7) {
-          const isSpecs =
-            headerText.includes("mức độ kiểm tra") ||
-            headerText.includes("số câu hỏi theo mức độ nhận thức");
-          ws["!cols"] = buildExcelColumnWidths(
-            isSpecs ? "specs" : "matrix",
-            colCount
-          );
+          ws["!cols"] = buildExcelColumnWidths(inferredKind, colCount);
         }
       }
       const wbout = XLSX.write(wb, { bookType: "xlsx", type: "array" });
@@ -2420,18 +2521,34 @@ const App: React.FC = () => {
     content: string,
     fileName: string,
     splitMode: "full" | "exam" | "key" = "full",
+    overrideOptions?: {
+      examCode?: string;
+      skipFormatTransform?: boolean;
+      hideLevelTags?: boolean;
+    },
   ) => {
     const orientation =
       currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS
         ? "landscape"
         : "portrait";
     try {
+      const effectiveCode =
+        overrideOptions?.examCode ||
+        activeExamVariant?.code ||
+        resolvedExamCodes[0] ||
+        inputData.examCode ||
+        "101";
       const formatOptions = {
         examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
         examType: inputData.examType,
         subject: inputData.subject,
         duration: inputData.duration,
-        examCode: inputData.examCode,
+        examCode: effectiveCode,
+        hideLevelTags:
+          overrideOptions?.hideLevelTags !== undefined
+            ? overrideOptions.hideLevelTags
+            : inputData.hideLevelTagsOnExam !== false,
+        skipFormatTransform: Boolean(overrideOptions?.skipFormatTransform),
         visualConfig,
       };
       const blob =
@@ -2454,6 +2571,24 @@ const App: React.FC = () => {
     } catch (e: any) {
       alert("Lỗi khi xuất file Word: " + (e?.message || String(e)));
     }
+  };
+
+  const handleDownloadMultiCodeAnswerKeyExcel = () => {
+    if (!shuffledExamBundle || shuffledExamBundle.variants.length === 0) return;
+    const blob = buildMultiCodeAnswerKeyExcelBlob(shuffledExamBundle, {
+      subject: inputData.subject,
+      grade: inputData.grade,
+      examType: inputData.examType,
+      duration: inputData.duration,
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "04_Bang_Dap_An_Cac_Ma_De.xlsx";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleDownloadAll = async () => {
@@ -2489,39 +2624,93 @@ const App: React.FC = () => {
       );
       folder.file("02_Bang_dac_ta.docx", specsWord);
 
-      // 3. Real .docx Exam & Answer Key files (with high-res Scratch PNGs & SSOT margins/typography)
+      // 3. Real .docx Exam & Answer Key files (supports 1 to 8 shuffled exam codes!)
       const examContent = getLiveStepContent(AppStep.EXAM) || editValue;
-      const formatOptions = {
+      const exportBundle = generateShuffledExamVariants(examContent, {
+        examCodes: resolvedExamCodes,
+        shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
+        seedOffset: shuffleSeed,
+      });
+
+      const baseFormatOptions = {
         examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
         examType: inputData.examType,
         subject: inputData.subject,
         duration: inputData.duration,
-        examCode: inputData.examCode,
+        hideLevelTags: inputData.hideLevelTagsOnExam !== false,
         visualConfig,
       };
-      const wordExam = await exportExamHtmlToDocxBlob(
-        examContent,
-        "03_De_thi",
-        "exam",
-        formatOptions,
-      );
-      folder.file("03_De_thi.docx", wordExam);
 
-      const wordKey = await exportExamHtmlToDocxBlob(
-        examContent,
-        "04_Huong_dan_cham",
-        "key",
-        formatOptions,
-      );
-      folder.file("04_Huong_dan_cham.docx", wordKey);
+      if (exportBundle.variants.length > 1) {
+        // Export a separate .docx file for EACH shuffled exam code (student exam only)
+        for (const variant of exportBundle.variants) {
+          const safeCode = variant.code.replace(/[^A-Za-z0-9_-]/g, "");
+          const examDocx = await exportExamHtmlToDocxBlob(
+            variant.fullHtml,
+            `03_De_thi_Ma_${safeCode}`,
+            "exam",
+            {
+              ...baseFormatOptions,
+              examCode: variant.code,
+            },
+          );
+          folder.file(`03_De_thi_Ma_${safeCode}.docx`, examDocx);
+        }
 
-      const wordFull = await exportExamHtmlToDocxBlob(
-        examContent,
-        "05_De_thi_va_Dap_an",
-        "full",
-        formatOptions,
-      );
-      folder.file("05_De_thi_va_Dap_an.docx", wordFull);
+        // Export consolidated Multi-Code Answer Key (.docx + OMR-ready .xlsx)
+        const combinedKeyHtml = buildMultiCodeAnswerKeyHtml(exportBundle, {
+          subject: inputData.subject,
+          grade: inputData.grade,
+          examType: inputData.examType,
+          duration: inputData.duration,
+        });
+        const combinedKeyDocx = await exportExamHtmlToDocxBlob(
+          combinedKeyHtml,
+          "04_Bang_Dap_An_Cac_Ma_De",
+          "full",
+          {
+            ...baseFormatOptions,
+            skipFormatTransform: true,
+          },
+        );
+        folder.file("04_Bang_Dap_An_Cac_Ma_De.docx", combinedKeyDocx);
+
+        const combinedKeyExcel = buildMultiCodeAnswerKeyExcelBlob(exportBundle, {
+          subject: inputData.subject,
+          grade: inputData.grade,
+          examType: inputData.examType,
+          duration: inputData.duration,
+        });
+        folder.file("04_Bang_Dap_An_Cac_Ma_De.xlsx", combinedKeyExcel);
+      } else {
+        const singleCode = resolvedExamCodes[0] || inputData.examCode || "101";
+        const safeCode = singleCode.replace(/[^A-Za-z0-9_-]/g, "");
+        const singleOpts = { ...baseFormatOptions, examCode: singleCode };
+
+        const wordExam = await exportExamHtmlToDocxBlob(
+          examContent,
+          `03_De_thi_Ma_${safeCode}`,
+          "exam",
+          singleOpts,
+        );
+        folder.file(`03_De_thi_Ma_${safeCode}.docx`, wordExam);
+
+        const wordKey = await exportExamHtmlToDocxBlob(
+          examContent,
+          "04_Huong_dan_cham",
+          "key",
+          singleOpts,
+        );
+        folder.file("04_Huong_dan_cham.docx", wordKey);
+
+        const wordFull = await exportExamHtmlToDocxBlob(
+          examContent,
+          `05_De_thi_va_Dap_an_Ma_${safeCode}`,
+          "full",
+          singleOpts,
+        );
+        folder.file(`05_De_thi_va_Dap_an_Ma_${safeCode}.docx`, wordFull);
+      }
 
       const content = await zip.generateAsync({ type: "blob" });
       const url = URL.createObjectURL(content);
@@ -3031,6 +3220,8 @@ const App: React.FC = () => {
                 examType={inputData.examType}
                 examFormat={inputData.examFormat || "direct"}
                 examCode={inputData.examCode ?? "101"}
+                examCodeCount={inputData.examCodeCount ?? 1}
+                examCodes={inputData.examCodes}
                 onSubjectChange={handleSubjectChange}
                 onGradeChange={handleGradeChange}
                 onDurationChange={handleDurationChange}
@@ -3040,6 +3231,12 @@ const App: React.FC = () => {
                 }
                 onExamCodeChange={(code) =>
                   setInputData((prev) => ({ ...prev, examCode: code }))
+                }
+                onExamCodeCountChange={(count) =>
+                  setInputData((prev) => ({ ...prev, examCodeCount: count }))
+                }
+                onExamCodesChange={(codes) =>
+                  setInputData((prev) => ({ ...prev, examCodes: codes }))
                 }
               />
 
@@ -4075,13 +4272,20 @@ const App: React.FC = () => {
                               ? genState.matrix
                               : currentStep === AppStep.SPECS
                                 ? genState.specs
-                                : displayedExamHtml || genState.exam,
+                                : genState.exam,
                           )
                         }
                         icon={<Pencil className="w-4 h-4" />}
                         className="whitespace-nowrap shrink-0"
+                        title={
+                          currentStep === AppStep.EXAM && resolvedExamCodes.length > 1
+                            ? "Chỉnh sửa đề gốc (tự động cập nhật cho tất cả các mã đề)"
+                            : undefined
+                        }
                       >
-                        Chỉnh sửa
+                        {currentStep === AppStep.EXAM && resolvedExamCodes.length > 1
+                          ? "Sửa đề gốc"
+                          : "Chỉnh sửa"}
                       </Button>
                     </div>
                   ) : (
@@ -4137,6 +4341,83 @@ const App: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {/* Multi-Code Preview Switcher Bar (Step 4) */}
+              {currentStep === AppStep.EXAM && !isEditing && genState.exam && (
+                <div className="bg-slate-50/90 border-x border-b border-slate-200 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide mr-1 flex items-center gap-1">
+                      <Shuffle className="w-3.5 h-3.5 text-blue-600" />
+                      Xem mã đề:
+                    </span>
+                    {resolvedExamCodes.map((code, idx) => {
+                      const isActive =
+                        previewExamViewMode === "exam" &&
+                        (activeExamVariant?.code || resolvedExamCodes[0]) === code;
+                      return (
+                        <button
+                          key={code}
+                          type="button"
+                          onClick={() => {
+                            setPreviewExamViewMode("exam");
+                            setActivePreviewCode(code);
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums transition-all cursor-pointer border ${
+                            isActive
+                              ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                              : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:border-blue-300"
+                          }`}
+                        >
+                          Mã đề {code}
+                          {idx === 0 && resolvedExamCodes.length > 1 ? " (Gốc)" : ""}
+                        </button>
+                      );
+                    })}
+                    {resolvedExamCodes.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setPreviewExamViewMode("multi-key")}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer border flex items-center gap-1 ${
+                          previewExamViewMode === "multi-key"
+                            ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                            : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
+                        }`}
+                      >
+                        <ListChecks className="w-3.5 h-3.5" />
+                        <span>Bảng đáp án ({resolvedExamCodes.length} mã)</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    {previewExamViewMode === "exam" &&
+                      activeExamVariant &&
+                      activeExamVariant.stats.mcqCount > 0 && (
+                        <span
+                          className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-0.5 tabular-nums"
+                          title="Phân bổ đáp án đúng phần Trắc nghiệm của mã đề đang xem"
+                        >
+                          <span>TN:</span>
+                          <span>A:{activeExamVariant.stats.mcqDistribution.A}</span>
+                          <span>B:{activeExamVariant.stats.mcqDistribution.B}</span>
+                          <span>C:{activeExamVariant.stats.mcqDistribution.C}</span>
+                          <span>D:{activeExamVariant.stats.mcqDistribution.D}</span>
+                        </span>
+                      )}
+                    {resolvedExamCodes.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setShuffleSeed((s) => s + 1)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 transition-colors cursor-pointer"
+                        title="Sinh bộ hoán vị trộn đề mới tức thì (không gọi lại AI)"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Trộn lại</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="flex-1 bg-slate-100 border border-slate-200 rounded-b-xl h-auto overflow-hidden relative">
                 {genState.isLoading ? (
@@ -4929,11 +5210,11 @@ const App: React.FC = () => {
                         Tải toàn bộ (Zip)
                       </Button>
 
-                      {/* Section 3: Mẫu đề & Xuất Word */}
+                      {/* Section 3: Mẫu đề, Trộn mã đề & Xuất Word */}
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-2 border-t border-slate-100">
-                        Mẫu đề & Xuất Word (.docx)
+                        Mẫu đề & Trộn nhiều mã đề
                       </p>
-                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2">
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2.5">
                         <div className="grid grid-cols-2 gap-1.5">
                           <button
                             type="button"
@@ -4968,69 +5249,217 @@ const App: React.FC = () => {
                             Mẫu 2: Phiếu tô
                           </button>
                         </div>
-                        {inputData.examFormat === "omr-sheet" && (
-                          <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-200/70">
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              Mã đề thi:
+
+                        {/* Số lượng mã đề (1-8) */}
+                        <div className="pt-2 border-t border-slate-200/70 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-bold text-slate-600">
+                              Số lượng mã đề:
                             </span>
+                            <span className="text-[11px] font-bold text-blue-600 tabular-nums">
+                              {resolvedExamCodes.length} mã
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-8 gap-1">
+                            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => {
+                              const active = resolvedExamCodes.length === n;
+                              return (
+                                <button
+                                  key={n}
+                                  type="button"
+                                  onClick={() => {
+                                    const nextCodes = generateExamCodeList(
+                                      n,
+                                      resolvedExamCodes[0] || inputData.examCode || "101",
+                                    );
+                                    setInputData((prev) => ({
+                                      ...prev,
+                                      examCodeCount: n,
+                                      examCode: nextCodes[0],
+                                      examCodes: nextCodes,
+                                    }));
+                                  }}
+                                  className={`py-1 rounded-md text-[11px] font-bold tabular-nums transition-all cursor-pointer border ${
+                                    active
+                                      ? "bg-blue-600 text-white border-blue-600"
+                                      : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50"
+                                  }`}
+                                >
+                                  {n}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Danh sách mã đề tùy chỉnh */}
+                        <div className="pt-1.5 border-t border-slate-200/70 space-y-1">
+                          <span className="block text-[11px] font-semibold text-slate-600">
+                            {resolvedExamCodes.length > 1
+                              ? "Danh sách mã đề (sửa tự do):"
+                              : "Mã đề thi:"}
+                          </span>
+                          <input
+                            type="text"
+                            value={step4CodesDraft}
+                            onChange={(e) => setStep4CodesDraft(e.target.value)}
+                            onBlur={() => {
+                              const parsed = parseExamCodeInput(
+                                step4CodesDraft,
+                                resolvedExamCodes.length,
+                                inputData.examCode || "101",
+                              );
+                              setInputData((prev) => ({
+                                ...prev,
+                                examCodeCount: parsed.length,
+                                examCode: parsed[0] || "101",
+                                examCodes: parsed,
+                              }));
+                              setStep4CodesDraft(parsed.join(", "));
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                (e.target as HTMLInputElement).blur();
+                              }
+                            }}
+                            placeholder="101, 102, 103, 104"
+                            className="w-full border border-slate-300 rounded-md px-2 py-1 text-xs font-bold text-slate-800 bg-white focus:ring-1 focus:ring-blue-500 outline-none tabular-nums"
+                          />
+                        </div>
+
+                        {/* Tùy chọn hiển thị & trộn */}
+                        <div className="pt-1.5 border-t border-slate-200/70 space-y-1.5">
+                          <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
                             <input
-                              type="text"
-                              maxLength={8}
-                              value={inputData.examCode ?? "101"}
+                              type="checkbox"
+                              checked={inputData.hideLevelTagsOnExam !== false}
                               onChange={(e) =>
                                 setInputData((prev) => ({
                                   ...prev,
-                                  examCode: e.target.value,
+                                  hideLevelTagsOnExam: e.target.checked,
                                 }))
                               }
-                              placeholder="101"
-                              className="w-20 border border-slate-300 rounded-md px-2 py-0.5 text-xs font-bold text-slate-800 text-center bg-white focus:ring-1 focus:ring-blue-500 outline-none"
+                              className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
                             />
-                          </div>
-                        )}
+                            <EyeOff className="w-3 h-3 text-slate-500 shrink-0" />
+                            <span>Ẩn nhãn (NB/TH/VD) trên đề in</span>
+                          </label>
+                          {resolvedExamCodes.length > 1 && (
+                            <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(inputData.shuffleMcqByLevel)}
+                                onChange={(e) =>
+                                  setInputData((prev) => ({
+                                    ...prev,
+                                    shuffleMcqByLevel: e.target.checked,
+                                  }))
+                                }
+                                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                              />
+                              <Shuffle className="w-3 h-3 text-slate-500 shrink-0" />
+                              <span>Giữ nhóm NB → TH → VD (TN)</span>
+                            </label>
+                          )}
+                        </div>
                       </div>
+
+                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-1">
+                        Xuất file Word & Excel
+                      </p>
                       <Button
                         variant="outline"
                         className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
-                        onClick={() =>
+                        onClick={() => {
+                          const code =
+                            activeExamVariant?.code ||
+                            resolvedExamCodes[0] ||
+                            "101";
                           handleExportWord(
-                            genState.exam || editValue,
-                            "05_De_thi_va_Dap_an",
-                            "full",
-                          )
-                        }
-                        icon={<FileText className="w-4 h-4 shrink-0" />}
-                      >
-                        Đề thi đầy đủ (Đề & Đáp án)
-                      </Button>
-                      <Button
-                        variant="outline"
-                        className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
-                        onClick={() =>
-                          handleExportWord(
-                            genState.exam || editValue,
-                            "03_De_thi",
+                            activeExamVariant?.fullHtml ||
+                              genState.exam ||
+                              editValue,
+                            `03_De_thi_Ma_${code}`,
                             "exam",
-                          )
-                        }
+                            { examCode: code },
+                          );
+                        }}
                         icon={<FileSignature className="w-4 h-4 shrink-0" />}
                       >
-                        Chỉ Đề thi
+                        Chỉ Đề thi (Mã{" "}
+                        {activeExamVariant?.code || resolvedExamCodes[0] || "101"})
                       </Button>
                       <Button
                         variant="outline"
                         className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
-                        onClick={() =>
+                        onClick={() => {
+                          const code =
+                            activeExamVariant?.code ||
+                            resolvedExamCodes[0] ||
+                            "101";
                           handleExportWord(
-                            genState.exam || editValue,
-                            "04_Huong_dan_cham",
-                            "key",
-                          )
-                        }
-                        icon={<Split className="w-4 h-4 shrink-0" />}
+                            activeExamVariant?.fullHtml ||
+                              genState.exam ||
+                              editValue,
+                            `05_De_thi_va_Dap_an_Ma_${code}`,
+                            "full",
+                            { examCode: code },
+                          );
+                        }}
+                        icon={<FileText className="w-4 h-4 shrink-0" />}
                       >
-                        Chỉ Đáp án
+                        Đề & Đáp án (Mã{" "}
+                        {activeExamVariant?.code || resolvedExamCodes[0] || "101"})
                       </Button>
+                      {resolvedExamCodes.length > 1 ? (
+                        <>
+                          <Button
+                            variant="outline"
+                            className="w-full px-3 py-2.5 text-sm text-emerald-700 border-emerald-200 hover:bg-emerald-50"
+                            onClick={() =>
+                              handleExportWord(
+                                multiCodeAnswerKeyHtml,
+                                "04_Bang_Dap_An_Cac_Ma_De",
+                                "full",
+                                { skipFormatTransform: true },
+                              )
+                            }
+                            icon={<ListChecks className="w-4 h-4 shrink-0" />}
+                          >
+                            Bảng Đáp án {resolvedExamCodes.length} mã (.docx)
+                          </Button>
+                          <Button
+                            variant="outline"
+                            className="w-full px-3 py-2.5 text-sm text-emerald-700 border-emerald-200 hover:bg-emerald-50"
+                            onClick={handleDownloadMultiCodeAnswerKeyExcel}
+                            icon={<FileSpreadsheet className="w-4 h-4 shrink-0" />}
+                          >
+                            Bảng Đáp án OMR (.xlsx)
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          variant="outline"
+                          className="w-full px-3 py-2.5 text-sm text-blue-600 border-blue-200 hover:bg-blue-50"
+                          onClick={() => {
+                            const code =
+                              activeExamVariant?.code ||
+                              resolvedExamCodes[0] ||
+                              "101";
+                            handleExportWord(
+                              activeExamVariant?.fullHtml ||
+                                genState.exam ||
+                                editValue,
+                              `04_Huong_dan_cham_Ma_${code}`,
+                              "key",
+                              { examCode: code },
+                            );
+                          }}
+                          icon={<Split className="w-4 h-4 shrink-0" />}
+                        >
+                          Chỉ Đáp án
+                        </Button>
+                      )}
 
                       {/* Section 4: In ấn & Dữ liệu khác */}
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-2 border-t border-slate-100">

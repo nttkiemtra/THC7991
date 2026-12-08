@@ -3,10 +3,19 @@ import type { QuestionConfig } from "../types";
 export const ROMAN_NUMERALS = ["I", "II", "III", "IV", "V"] as const;
 
 export type QuestionTypeKey = keyof QuestionConfig;
+export type QuestionTypeId =
+  | "multiple_choice"
+  | "true_false"
+  | "matching"
+  | "fill_blank"
+  | "essay";
+export type QuestionTypeAbbrev = "TN" | "ĐS" | "GN" | "ĐK" | "TL";
 export type QuestionLevelKey = "biet" | "hieu" | "van_dung";
 
 export interface ActiveQuestionTypeInfo {
+  id: QuestionTypeId;
   key: QuestionTypeKey;
+  abbrev: QuestionTypeAbbrev;
   index: number;
   roman: string;
   dangLabel: string;
@@ -21,6 +30,7 @@ export interface ActiveQuestionTypeInfo {
 }
 
 export interface QuestionSlotMeta {
+  id: QuestionTypeId;
   type: QuestionTypeKey;
   level: QuestionLevelKey;
   levelCode: "NB" | "TH" | "VD";
@@ -38,29 +48,45 @@ export const QUESTION_TYPE_ORDER: readonly QuestionTypeKey[] = [
 
 export const QUESTION_TYPE_META: Record<
   QuestionTypeKey,
-  { shortName: string; fullName: string; pointsPerQuestion: number | null }
+  {
+    id: QuestionTypeId;
+    abbrev: QuestionTypeAbbrev;
+    shortName: string;
+    fullName: string;
+    pointsPerQuestion: number | null;
+  }
 > = {
   type1: {
+    id: "multiple_choice",
+    abbrev: "TN",
     shortName: "Trắc nghiệm",
     fullName: "Trắc nghiệm nhiều lựa chọn",
     pointsPerQuestion: 0.25,
   },
   type2: {
+    id: "true_false",
+    abbrev: "ĐS",
     shortName: "Đúng/Sai",
     fullName: "Đúng/Sai",
     pointsPerQuestion: 1.0,
   },
   type3: {
+    id: "matching",
+    abbrev: "GN",
     shortName: "Ghép nối",
     fullName: "Ghép nối",
     pointsPerQuestion: 1.0,
   },
   type4: {
+    id: "fill_blank",
+    abbrev: "ĐK",
     shortName: "Điền khuyết",
     fullName: "Điền khuyết",
     pointsPerQuestion: 1.0,
   },
   essay: {
+    id: "essay",
+    abbrev: "TL",
     shortName: "Tự luận",
     fullName: "Tự luận",
     pointsPerQuestion: null,
@@ -97,6 +123,18 @@ export const LEVEL_ORDER: readonly {
   },
 ] as const;
 
+export type KeyedSlotMap<T> = Record<QuestionTypeKey, Record<QuestionLevelKey, T>>;
+
+export function createEmptySlotMap<T>(factory: () => T): KeyedSlotMap<T> {
+  return {
+    type1: { biet: factory(), hieu: factory(), van_dung: factory() },
+    type2: { biet: factory(), hieu: factory(), van_dung: factory() },
+    type3: { biet: factory(), hieu: factory(), van_dung: factory() },
+    type4: { biet: factory(), hieu: factory(), van_dung: factory() },
+    essay: { biet: factory(), hieu: factory(), van_dung: factory() },
+  };
+}
+
 /**
  * Filters question types to only those with total > 0 and re-indexes
  * their Roman numerals (I, II, III, IV, V) sequentially.
@@ -121,7 +159,9 @@ export function getActiveQuestionTypes(
     const meta = QUESTION_TYPE_META[key];
 
     active.push({
+      id: meta.id,
       key,
+      abbrev: meta.abbrev,
       index,
       roman,
       dangLabel: `Dạng ${roman}`,
@@ -144,8 +184,10 @@ export function buildSlotOrderForTypes(
 ): QuestionSlotMeta[] {
   const slots: QuestionSlotMeta[] = [];
   for (const t of types) {
+    const meta = QUESTION_TYPE_META[t.key];
     for (const lvl of LEVEL_ORDER) {
       slots.push({
+        id: meta.id,
         type: t.key,
         level: lvl.level,
         levelCode: lvl.levelCode,
@@ -157,14 +199,29 @@ export function buildSlotOrderForTypes(
   return slots;
 }
 
+export function formatActiveQuestionSummary(
+  activeTypes: readonly { key: QuestionTypeKey; abbrev?: QuestionTypeAbbrev }[],
+  countsByType: Partial<Record<QuestionTypeKey, number>>
+): string {
+  let grandTotal = 0;
+  const parts: string[] = [];
+  for (const t of activeTypes) {
+    const count = Math.max(0, Number(countsByType[t.key]) || 0);
+    grandTotal += count;
+    const abbrev = t.abbrev || QUESTION_TYPE_META[t.key].abbrev;
+    parts.push(`${count} (${abbrev})`);
+  }
+  return `${parts.join(" + ")} = ${grandTotal} câu`;
+}
+
 export function inferQuestionTypeFromLabel(label: string): QuestionTypeKey | null {
   const text = (label || "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!text) return null;
-  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn/i.test(text)) return "type1";
-  if (/đúng\s*\/?\s*sai/i.test(text)) return "type2";
-  if (/ghép\s*nối/i.test(text)) return "type3";
-  if (/điền\s*khuyết/i.test(text)) return "type4";
-  if (/tự\s*luận/i.test(text)) return "essay";
+  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn|\(\s*tn\s*\)/i.test(text)) return "type1";
+  if (/đúng\s*\/?\s*sai|\(\s*đs\s*\)/i.test(text)) return "type2";
+  if (/ghép\s*nối|\(\s*gn\s*\)/i.test(text)) return "type3";
+  if (/điền\s*khuyết|\(\s*đk\s*\)/i.test(text)) return "type4";
+  if (/tự\s*luận|\(\s*tl\s*\)/i.test(text)) return "essay";
   return null;
 }
 

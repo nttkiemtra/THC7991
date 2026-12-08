@@ -90,6 +90,10 @@ export interface InputData {
   // Exam answer sheet format ('direct' = Mẫu 1, 'omr-sheet' = Mẫu 2 Phiếu chấm trắc nghiệm)
   examFormat?: ExamAnswerFormat;
   examCode?: string;
+  examCodeCount?: number;
+  examCodes?: string[];
+  shuffleMcqByLevel?: boolean;
+  hideLevelTagsOnExam?: boolean;
 
   // New configuration options
   temperature?: number;

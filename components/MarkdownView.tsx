@@ -9,8 +9,12 @@ import {
   SCRATCH_TAG_REGEX,
 } from '../utils/scratchblocksHelper';
 import {
+  formatActiveQuestionSummary,
   getMatrixColWidths,
   getSpecsColWidths,
+  inferQuestionTypeFromLabel,
+  QUESTION_TYPE_META,
+  type QuestionTypeKey,
 } from '../utils/questionTypeUtils';
 import { DOCUMENT_FORMAT_SSOT } from '../utils/documentFormatConfig';
 
@@ -377,16 +381,23 @@ export function normalizeLandscapeTableHtml(
       }
     }
 
-    // Detect active question type count (1..5) from row 2 Dạng headers or row 1 colspan
+    // Detect active question types (1..5) and their semantic keys from row 2 Dạng headers
     let activeCount = 0;
+    let detectedTypeKeys: QuestionTypeKey[] = [];
     const secondRow = allRows[1];
     if (secondRow) {
-      const dangCount = Array.from(secondRow.children).filter((el) => {
+      const dangEls = Array.from(secondRow.children).filter((el) => {
         const cs = parseInt(el.getAttribute("colspan") || "1", 10) || 1;
         return cs === 3 || /dạng\s+[ivx]+/i.test(el.textContent || "");
-      }).length;
-      if (dangCount >= 1 && dangCount <= 5) {
-        activeCount = dangCount;
+      });
+      if (dangEls.length >= 1 && dangEls.length <= 5) {
+        activeCount = dangEls.length;
+        const inferred = dangEls.map((el) =>
+          inferQuestionTypeFromLabel(el.textContent || "")
+        );
+        if (inferred.every((k): k is QuestionTypeKey => k !== null)) {
+          detectedTypeKeys = inferred;
+        }
       }
     }
     if (activeCount === 0 && firstRow) {
@@ -411,6 +422,7 @@ export function normalizeLandscapeTableHtml(
       kind === "matrix"
         ? getMatrixColWidths(activeCount)
         : getSpecsColWidths(activeCount);
+    const totalExpectedCols = widths.length;
     const slotW = kind === "matrix" ? widths[3] || "3.3%" : widths[4] || "2.9%";
 
     const { landscape, typography } = DOCUMENT_FORMAT_SSOT;
@@ -423,6 +435,194 @@ export function normalizeLandscapeTableHtml(
     );
     table.querySelectorAll("colgroup").forEach((cg) => cg.remove());
     table.insertAdjacentHTML("afterbegin", buildLandscapeColgroupHtml(kind, activeCount));
+
+    // Structural guard: identify header rows & footer rows, clamp body rowspans so they
+    // never bleed into footer rows, seal Specs colspan="4" footers, and pad any short row.
+    const isFooterRowEl = (tr: Element): boolean => {
+      if (tr.closest("thead")) return false;
+      const txt = (tr.textContent || "").replace(/\u00a0/g, " ").toLowerCase();
+      return (
+        tr.closest("tfoot") !== null ||
+        txt.includes("tổng số câu") ||
+        txt.includes("tổng điểm") ||
+        txt.includes("tỉ lệ %") ||
+        txt.includes("tỷ lệ %") ||
+        txt.includes("tổng cộng")
+      );
+    };
+
+    const directRows = Array.from(table.querySelectorAll("tr")).filter(
+      (tr) => tr.closest("table") === table
+    );
+    let headerRowCount = 0;
+    for (let i = 0; i < directRows.length; i++) {
+      const tr = directRows[i];
+      const cells = Array.from(tr.children).filter(
+        (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
+      );
+      const allTh = cells.length > 0 && cells.every((c) => c.tagName.toLowerCase() === "th");
+      if (tr.closest("thead") !== null || allTh) {
+        headerRowCount = i + 1;
+      } else {
+        break;
+      }
+    }
+
+    const firstFooterRowIdx = directRows.findIndex(
+      (tr, idx) => idx >= headerRowCount && isFooterRowEl(tr)
+    );
+    const bodyEndIdx = firstFooterRowIdx !== -1 ? firstFooterRowIdx : directRows.length;
+
+    // 1. Clamp any body cell rowspan that would cross into footer rows
+    for (let r = headerRowCount; r < bodyEndIdx; r++) {
+      const cells = Array.from(directRows[r].children).filter(
+        (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
+      );
+      for (const cell of cells) {
+        const rs = parseInt(cell.getAttribute("rowspan") || "1", 10) || 1;
+        if (rs > 1 && r + rs > bodyEndIdx) {
+          const clamped = bodyEndIdx - r;
+          if (clamped > 1) {
+            cell.setAttribute("rowspan", String(clamped));
+          } else {
+            cell.removeAttribute("rowspan");
+          }
+        }
+      }
+    }
+
+    // 2. Enforce complete bordered colspan="4" (Specs) or colspan="3" (Matrix) on all footer rows
+    const expectedFooterLabelSpan = kind === "specs" ? 4 : 3;
+    for (let r = bodyEndIdx; r < directRows.length; r++) {
+      const tr = directRows[r];
+      if (!isFooterRowEl(tr)) continue;
+      const cells = Array.from(tr.children).filter(
+        (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
+      ) as HTMLElement[];
+      if (cells.length === 0) continue;
+
+      // If footer row has leading empty cells before the label cell (e.g. <td></td><td></td><td></td><td>Tổng số câu</td>),
+      // collapse them into one complete bordered <td colspan="4"> (Specs) or <td colspan="3"> (Matrix).
+      const labelIdx = cells.findIndex((c) =>
+        /tổng số câu|tổng điểm|tỉ lệ %|tỷ lệ %|tổng cộng/i.test(c.textContent || "")
+      );
+      if (labelIdx > 0 && labelIdx < expectedFooterLabelSpan) {
+        const labelText = (cells[labelIdx].textContent || "").trim();
+        let removedSpan = 0;
+        for (let k = 0; k < labelIdx; k++) {
+          removedSpan += parseInt(cells[k].getAttribute("colspan") || "1", 10) || 1;
+          cells[k].remove();
+        }
+        const labelOwnSpan = parseInt(cells[labelIdx].getAttribute("colspan") || "1", 10) || 1;
+        cells[labelIdx].setAttribute(
+          "colspan",
+          String(Math.max(expectedFooterLabelSpan, removedSpan + labelOwnSpan))
+        );
+        cells[labelIdx].textContent = labelText;
+      }
+
+      const firstFooterCell = tr.querySelector("td, th") as HTMLElement | null;
+      if (firstFooterCell) {
+        const currentSpan = parseInt(firstFooterCell.getAttribute("colspan") || "1", 10) || 1;
+        if (currentSpan < expectedFooterLabelSpan) {
+          firstFooterCell.setAttribute("colspan", String(expectedFooterLabelSpan));
+        }
+        firstFooterCell.style.border = landscape.borderCss;
+        firstFooterCell.style.textAlign = "right";
+        firstFooterCell.style.verticalAlign = "middle";
+        firstFooterCell.style.fontWeight = "bold";
+        firstFooterCell.style.backgroundColor = "#f9f9f9";
+      }
+    }
+
+    // 3. Track 2D occupancy for body rows and pad any missing trailing cells so right border
+    //    (e.g. Tổng - VD | Tỉ lệ % điểm) is never dropped
+    const occupiedGrid: boolean[][] = Array.from({ length: directRows.length }, () =>
+      Array(totalExpectedCols).fill(false)
+    );
+    for (let r = 0; r < directRows.length; r++) {
+      const cells = Array.from(directRows[r].children).filter(
+        (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
+      );
+      let colCursor = 0;
+      for (const cell of cells) {
+        while (colCursor < totalExpectedCols && occupiedGrid[r][colCursor]) {
+          colCursor++;
+        }
+        const cs = Math.max(1, parseInt(cell.getAttribute("colspan") || "1", 10) || 1);
+        const rs = Math.max(1, parseInt(cell.getAttribute("rowspan") || "1", 10) || 1);
+        for (let dr = 0; dr < rs && r + dr < directRows.length; dr++) {
+          for (let dc = 0; dc < cs && colCursor + dc < totalExpectedCols; dc++) {
+            occupiedGrid[r + dr][colCursor + dc] = true;
+          }
+        }
+        colCursor += cs;
+      }
+
+      if (r >= headerRowCount && r < bodyEndIdx) {
+        let filledCount = 0;
+        for (let c = 0; c < totalExpectedCols; c++) {
+          if (occupiedGrid[r][c]) filledCount++;
+        }
+        if (filledCount > 0 && filledCount < totalExpectedCols) {
+          for (let missing = filledCount; missing < totalExpectedCols; missing++) {
+            const padTd = doc.createElement("td");
+            padTd.setAttribute(
+              "style",
+              `padding:2pt 1.5pt; border:${landscape.borderCss}; text-align:center; vertical-align:middle; font-size:${landscape.fontSizeCss};`
+            );
+            padTd.innerHTML = "&nbsp;";
+            directRows[r].appendChild(padTd);
+            occupiedGrid[r][missing] = true;
+          }
+        }
+      }
+    }
+
+    // 4. Sync Matrix bottom-right summary breakdown dynamically from the actual "Tổng số câu" row
+    if (kind === "matrix" && detectedTypeKeys.length === activeCount && firstFooterRowIdx !== -1) {
+      const countRow = directRows[firstFooterRowIdx];
+      if (countRow && /tổng số câu/i.test(countRow.textContent || "")) {
+        const countCells = Array.from(countRow.children).filter(
+          (c) => c.tagName.toLowerCase() === "td" || c.tagName.toLowerCase() === "th"
+        );
+        // Cell 0 is "Tổng số câu" (colspan=3), followed by activeCount * 3 slot count cells
+        if (countCells.length >= 1 + activeCount * 3) {
+          const countsByType: Partial<Record<QuestionTypeKey, number>> = {};
+          for (let tIdx = 0; tIdx < activeCount; tIdx++) {
+            const key = detectedTypeKeys[tIdx];
+            const b = parseInt((countCells[1 + tIdx * 3]?.textContent || "0").trim(), 10) || 0;
+            const h = parseInt((countCells[1 + tIdx * 3 + 1]?.textContent || "0").trim(), 10) || 0;
+            const v = parseInt((countCells[1 + tIdx * 3 + 2]?.textContent || "0").trim(), 10) || 0;
+            countsByType[key] = b + h + v;
+          }
+          const dynamicSummary = formatActiveQuestionSummary(
+            detectedTypeKeys.map((key) => ({ key, abbrev: QUESTION_TYPE_META[key].abbrev })),
+            countsByType
+          );
+
+          const breakdownRegex = /\d+\s*\((?:TN|ĐS|GN|ĐK|TL)\)[\s\S]*?(?:=\s*\d+\s*câu|câu)/i;
+          let updatedExisting = false;
+          doc.body.querySelectorAll("p, div, span").forEach((node) => {
+            if (node.closest("table") || node.querySelector("table")) return;
+            const txt = (node.textContent || "").replace(/\u00a0/g, " ").trim();
+            if (node.classList.contains("matrix-question-summary") || (breakdownRegex.test(txt) && txt.length < 220)) {
+              if (!updatedExisting) {
+                node.classList.add("matrix-question-summary");
+                (node as HTMLElement).setAttribute(
+                  "style",
+                  `text-align:right; font-family:${typography.fontFamilyCss}; font-size:${landscape.fontSizeCss}; line-height:1.1; color:${typography.textColorHex}; margin:4pt 0 0 0;`
+                );
+                node.innerHTML = `<strong>Tổng số câu:</strong> ${dynamicSummary}`;
+                updatedExisting = true;
+              } else {
+                node.remove();
+              }
+            }
+          });
+        }
+      }
+    }
 
     const headerNarrowWidths =
       kind === "matrix"
@@ -503,9 +703,12 @@ export function normalizeLandscapeTableHtml(
           el.style.textAlign = "center";
           el.style.verticalAlign = "middle";
         } else {
-          el.style.verticalAlign = "top";
+          const isFooterLabel = /^(Tổng số câu|Tổng điểm|Tỉ lệ %|Tỷ lệ %|Tổng cộng)$/i.test(rawText);
+          el.style.verticalAlign = isFooterLabel ? "middle" : "top";
           const currentAlign = (el.style.textAlign || "").toLowerCase();
-          if (currentAlign !== "right" && currentAlign !== "center") {
+          if (isFooterLabel) {
+            el.style.textAlign = "right";
+          } else if (currentAlign !== "right" && currentAlign !== "center") {
             el.style.textAlign = "justify";
           }
         }

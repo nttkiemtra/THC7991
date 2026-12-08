@@ -37,7 +37,7 @@ export const DOCUMENT_FORMAT_SSOT = {
     paragraphAfterPt: 0,
     paragraphAfterTwips: 0,
     borderPt: 0.5,
-    borderCss: "0.5pt solid #000000",
+    borderCss: "1px solid #000000",
     borderWordSize: 4, // 4 eighths of a point = 0.5pt
     cellPaddingCss: "2pt 3pt",
     cellMarginsTwips: {
@@ -78,7 +78,7 @@ export const DOCUMENT_FORMAT_SSOT = {
     paragraphAfterPt: 0,
     paragraphAfterTwips: 0,
     borderPt: 0.5,
-    borderCss: "0.5pt solid #000000",
+    borderCss: "1px solid #000000",
     borderWordSize: 4, // 0.5pt
   },
 

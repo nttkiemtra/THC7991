@@ -814,16 +814,17 @@ ${targetCountsLines}
   2. **CẤU TRÚC BẢNG BẮT BUỘC (KHỚP CHÍNH XÁC ${matrixWidths.length} CỘT):**
      Sử dụng chính xác cấu trúc Header sau:
      ${headerStructure}
-  3. **NỘI DUNG VÀ TỔNG CỘT (QUY TẮC CỰC KỲ NGHIÊM NGẶT):**
-     - Merge cells (rowspan) cho cột "Chủ đề".
-     - Phân phối ĐÚNG số lượng mã câu hỏi mục tiêu (VD: C1, C2, C13*, C17 (1.5đ)) vào đúng ô mức độ nhận thức (${totalQuestionCols} cột tương ứng với ${activeTypes.length} dạng thức đang chọn). Mỗi ô chỉ chứa các câu hỏi thuộc đúng dạng và mức độ đó.
+  3. **NỘI DUNG, PHÂN BỔ BÀI HỌC VÀ TỔNG CỘT (QUY TẮC CỰC KỲ NGHIÊM NGẶT):**
+     - Merge cells (\`rowspan\`) CHÍNH XÁC cho cột "TT" và "Chủ đề" theo đúng số bài của từng chủ đề (tuyệt đối không tràn \`rowspan\` xuống các hàng Footer).
+     - **RÀNG BUỘC PHÂN BỔ BÀI HỌC:** Mọi bài học / đơn vị kiến thức liệt kê trong Ma trận PHẢI có **ít nhất 1 câu hỏi** (tổng điểm hàng > 0%), TUYỆT ĐỐI KHÔNG để bất kỳ hàng bài học nào có \`0 | 0 | 0 | 0%\`.
+     - Phân phối ĐÚNG số lượng mã câu hỏi mục tiêu (VD: C1, C2, C13*, C17 (1.5đ)) vào đúng ô mức độ nhận thức (${totalQuestionCols} cột tương ứng với ${activeTypes.length} dạng thức đang chọn). Câu Tự luận (có điểm trong ngoặc) PHẢI nằm đúng trong 3 cột của dạng Tự luận, tuyệt đối không lệch cột.
      - **Tính toán 3 cột Tổng (Biết, Hiểu, VD):** Đối với mỗi hàng, tính tổng số lượng câu hỏi thuộc mức Biết, Hiểu, VD xuất hiện trên toàn bộ các câu của hàng đó.
-     - **Tính toán cột "Tỉ lệ % điểm":** Tính tổng điểm của hàng đó rồi đổi thành % trên tổng 10 điểm (ví dụ 1.5đ -> "15%").
+     - **Tính toán cột "Tỉ lệ % điểm":** Tính tổng điểm của hàng đó rồi đổi thành % trên tổng 10 điểm (ví dụ 1.5đ -> "15%"). Mỗi hàng bài học phải có đủ ${matrixWidths.length} cột (tính cả các ô gộp \`rowspan\`) với đường viền \`border:1px solid #000000\`.
   4. **FOOTER (TỔNG KẾT) - BẮT BUỘC:**
-     - Hàng 1: Tổng số câu (theo từng cột và tổng 3 cột Biết, Hiểu, VD, và Tổng toàn bài)
-     - Hàng 2: Tổng điểm (Trắc nghiệm - Tự luận - Tổng 10.0)
-     - Hàng 3: Tỉ lệ % (Biết % - Hiểu % - Vận dụng % - Tổng 100%)
-  5. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:10pt;">.
+     - Hàng 1: Tổng số câu (ô đầu \`colspan="3"\`, theo từng cột và tổng 3 cột Biết, Hiểu, VD, và Tổng toàn bài)
+     - Hàng 2: Tổng điểm (ô đầu \`colspan="3"\`, từng dạng \`colspan="3"\`, tổng Biết/Hiểu/VD, và 10.0)
+     - Hàng 3: Tỉ lệ % (ô đầu \`colspan="3"\`, từng dạng \`colspan="3"\`, Biết%/Hiểu%/VD%, và 100%)
+  5. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
 
   const response = await generateContentWithFallback(
@@ -963,10 +964,11 @@ export async function serverGenerateStep2Specs(
        <strong>Hiểu:</strong> [Nội dung chi tiết]<br/>
        <strong>Vận dụng:</strong> [Nội dung chi tiết]
   4. **CÁC CỘT ${activeDangList}:**
-     - Điền CHÍNH XÁC mã câu hỏi (C1, C2...) lấy đúng từng ô từ Ma trận sang.
-  5. **FOOTER (TỔNG KẾT):**
-     Hiển thị 3 hàng footer: Tổng số câu, Tổng điểm, Tỉ lệ % (100%).
-  6. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:10pt;">.
+     - Điền CHÍNH XÁC mã câu hỏi (C1, C2, C13*, C17 (1.5đ)...) lấy đúng từng hàng và đúng từng dạng thức từ Ma trận sang. Giữ đúng số hàng bài học 1:1 với Ma trận và \`rowspan\` chính xác cho cột TT và Chủ đề (không tràn xuống Footer).
+  5. **FOOTER (TỔNG KẾT) - KÍN KHUNG:**
+     - Hiển thị đầy đủ 3 hàng footer: Tổng số câu, Tổng điểm, Tỉ lệ % (100%).
+     - Ở cả 3 hàng footer, ô bên trái BẮT BUỘC dùng \`<td colspan="4" style="border:1px solid #000000; text-align:right; font-weight:bold;">\` (gộp đủ 4 cột TT, Chủ đề, Nội dung, Mức độ kiểm tra đánh giá) để bảng kín khung hình chữ nhật.
+  6. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
 
   const response = await generateContentWithFallback(

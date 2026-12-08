@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Clock, FileText, Search, X } from "lucide-react";
+import { Check, ChevronDown, Clock, FileText, Search, Shuffle, X } from "lucide-react";
 import type { ExamAnswerFormat } from "../types";
+import {
+  generateExamCodeList,
+  parseExamCodeInput,
+  resolveExamCodes,
+} from "../utils/examShuffler";
 
 export const EXAM_TYPE_OPTIONS = [
   "Kiểm tra thường xuyên (15 phút)",
@@ -162,12 +167,16 @@ interface GeneralInfoSectionProps {
   examType: string;
   examFormat?: ExamAnswerFormat;
   examCode?: string;
+  examCodeCount?: number;
+  examCodes?: string[];
   onSubjectChange: (subject: string) => void;
   onGradeChange: (grade: string) => void;
   onDurationChange: (duration: number) => void;
   onExamTypeChange: (examType: string) => void;
   onExamFormatChange: (format: ExamAnswerFormat) => void;
   onExamCodeChange: (code: string) => void;
+  onExamCodeCountChange: (count: number) => void;
+  onExamCodesChange: (codes: string[]) => void;
 }
 
 type OpenDropdownKey = "subject" | "grade" | "duration" | "examType" | null;
@@ -179,16 +188,32 @@ const GeneralInfoSection: React.FC<GeneralInfoSectionProps> = ({
   examType,
   examFormat = "direct",
   examCode = "101",
+  examCodeCount = 1,
+  examCodes,
   onSubjectChange,
   onGradeChange,
   onDurationChange,
   onExamTypeChange,
   onExamFormatChange,
   onExamCodeChange,
+  onExamCodeCountChange,
+  onExamCodesChange,
 }) => {
   const [openMenu, setOpenMenu] = useState<OpenDropdownKey>(null);
   const [subjectQuery, setSubjectQuery] = useState("");
   const [isFilteringSubject, setIsFilteringSubject] = useState(false);
+
+  const resolvedCodes = useMemo(
+    () => resolveExamCodes(examCodeCount, examCodes, examCode),
+    [examCodeCount, examCodes, examCode]
+  );
+  const [customCodesDraft, setCustomCodesDraft] = useState(
+    resolvedCodes.join(", ")
+  );
+
+  useEffect(() => {
+    setCustomCodesDraft(resolvedCodes.join(", "));
+  }, [resolvedCodes.join(",")]);
 
   const subjectRef = useRef<HTMLDivElement>(null);
   const gradeRef = useRef<HTMLDivElement>(null);
@@ -644,21 +669,27 @@ const GeneralInfoSection: React.FC<GeneralInfoSectionProps> = ({
             <label className="block text-sm font-bold text-slate-700">
               Hình thức làm bài (Mẫu đề)
             </label>
-            {examFormat === "omr-sheet" && (
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Mã đề:
-                </span>
-                <input
-                  type="text"
-                  maxLength={8}
-                  value={examCode}
-                  onChange={(e) => onExamCodeChange(e.target.value)}
-                  placeholder="101"
-                  className="w-20 border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 text-center bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none tabular-nums"
-                />
-              </div>
-            )}
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-slate-500">
+                Mã đề gốc:
+              </span>
+              <input
+                type="text"
+                maxLength={8}
+                value={examCode}
+                onChange={(e) => {
+                  const nextBase = e.target.value;
+                  onExamCodeChange(nextBase);
+                  const nextList = generateExamCodeList(
+                    examCodeCount,
+                    nextBase.trim() || "101"
+                  );
+                  onExamCodesChange(nextList);
+                }}
+                placeholder="101"
+                className="w-20 border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-800 text-center bg-slate-50 focus:bg-white focus:ring-2 focus:ring-blue-500 outline-none tabular-nums"
+              />
+            </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
@@ -720,6 +751,72 @@ const GeneralInfoSection: React.FC<GeneralInfoSectionProps> = ({
                 Bỏ khung điểm & bảng đáp án; Đúng/Sai dạng a,b,c,d; Ghép nối 2 cột A & B.
               </p>
             </button>
+          </div>
+
+          {/* Số lượng mã đề cần tạo (Trộn/Đảo đề tự động 1-8 mã) */}
+          <div className="mt-3 p-3 rounded-xl border border-slate-200 bg-slate-50/75 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <Shuffle className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span>Số lượng mã đề cần tạo (Trộn tự động)</span>
+              </label>
+              <div className="flex items-center gap-1">
+                {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => {
+                  const active = (examCodeCount || 1) === n;
+                  return (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => {
+                        onExamCodeCountChange(n);
+                        onExamCodesChange(
+                          generateExamCodeList(n, examCode || "101")
+                        );
+                      }}
+                      className={`w-7 h-7 rounded-lg text-xs font-bold tabular-nums transition-all cursor-pointer border ${
+                        active
+                          ? "bg-blue-600 text-white border-blue-600 shadow-xs"
+                          : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:border-blue-300"
+                      }`}
+                      title={`Tạo ${n} mã đề`}
+                    >
+                      {n}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {resolvedCodes.length > 1 && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1.5 border-t border-slate-200/70">
+                <span className="text-[11px] font-semibold text-slate-600 shrink-0">
+                  Danh sách mã đề:
+                </span>
+                <input
+                  type="text"
+                  value={customCodesDraft}
+                  onChange={(e) => setCustomCodesDraft(e.target.value)}
+                  onBlur={() => {
+                    const parsed = parseExamCodeInput(
+                      customCodesDraft,
+                      examCodeCount,
+                      examCode || "101"
+                    );
+                    onExamCodeCountChange(parsed.length);
+                    onExamCodeChange(parsed[0] || "101");
+                    onExamCodesChange(parsed);
+                    setCustomCodesDraft(parsed.join(", "));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  placeholder="101, 102, 103, 104"
+                  className="flex-1 border border-slate-300 rounded-lg px-2.5 py-1 text-xs font-semibold text-slate-800 bg-white focus:ring-2 focus:ring-blue-500/25 focus:border-blue-500 outline-none tabular-nums"
+                />
+              </div>
+            )}
           </div>
         </div>
       </div>
