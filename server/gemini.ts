@@ -48,7 +48,7 @@ function getAI(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     const err = new Error(
-      "Chưa cấu hình GEMINI_API_KEY trên máy chủ. Vui lòng kiểm tra API Key trong mục Settings > Secrets."
+      "Chưa cấu hình GEMINI_API_KEY trên máy chủ. Trên AI Studio: kiểm tra Settings > Secrets; trên Vercel: thêm biến môi trường GEMINI_API_KEY trong Project Settings > Environment Variables rồi Redeploy."
     ) as Error & { statusCode?: number };
     err.statusCode = 500;
     throw err;

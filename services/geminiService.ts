@@ -217,10 +217,21 @@ async function postGeminiEndpoint<T>(url: string, body: unknown): Promise<T> {
 
   const payload = await response.json().catch(() => null);
   if (!response.ok) {
+    let fallbackMessage = `Lỗi kết nối máy chủ AI (HTTP ${response.status}).`;
+    if (response.status === 404) {
+      fallbackMessage =
+        "Không tìm thấy đường dẫn API máy chủ AI (HTTP 404). Nếu đang chạy trên Vercel, hãy đảm bảo đã deploy thư mục api/ cùng file vercel.json và cấu hình GEMINI_API_KEY.";
+    } else if (response.status === 413) {
+      fallbackMessage =
+        "Dung lượng tài liệu gửi lên vượt giới hạn máy chủ (HTTP 413). Vui lòng giảm dung lượng file dưới 3MB hoặc tải từng file.";
+    } else if (response.status === 504) {
+      fallbackMessage =
+        "Máy chủ AI xử lý quá thời gian (HTTP 504). Vui lòng thử lại hoặc chọn chế độ 'Tiết kiệm & Nhanh (Ưu tiên Flash)'.";
+    }
     const message =
       payload && typeof payload.error === "string"
         ? payload.error
-        : `Lỗi kết nối máy chủ AI (HTTP ${response.status}).`;
+        : fallbackMessage;
     throw new Error(message);
   }
   return payload as T;
