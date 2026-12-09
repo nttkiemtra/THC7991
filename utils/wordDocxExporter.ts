@@ -94,6 +94,7 @@ interface DocxRenderRuntime {
   lineSpacingTwips: number;
   paragraphAfterTwips: number;
   textColorHex: string;
+  forceBlackForStudentExam?: boolean;
 }
 
 type DocxRun = TextRun | ImageRun;
@@ -252,6 +253,10 @@ function collectInlineRuns(
     return;
   }
 
+  if (runtime.forceBlackForStudentExam && el.hasAttribute("data-review-hint")) {
+    return;
+  }
+
   if (tag === "br") {
     runs.push(new TextRun({ break: 1 }));
     return;
@@ -287,8 +292,12 @@ function collectInlineRuns(
   if (tag === "sup") nextStyle.superScript = true;
   if (tag === "sub") nextStyle.subScript = true;
 
+  const isReviewHighlightEl = el.hasAttribute("data-review-highlight");
   if (el.style) {
-    if (el.style.fontWeight === "bold" || parseInt(el.style.fontWeight || "0", 10) >= 600) {
+    if (
+      (el.style.fontWeight === "bold" || parseInt(el.style.fontWeight || "0", 10) >= 600) &&
+      (!runtime.forceBlackForStudentExam || !isReviewHighlightEl)
+    ) {
       nextStyle.bold = true;
     }
     if (el.style.fontStyle === "italic") {
@@ -297,9 +306,11 @@ function collectInlineRuns(
     if (el.style.textDecoration?.includes("underline")) {
       nextStyle.underline = true;
     }
-    const colorHex = parseColorHex(el.style.color);
-    if (colorHex && colorHex !== "000000") {
-      nextStyle.color = colorHex;
+    if (!runtime.forceBlackForStudentExam) {
+      const colorHex = parseColorHex(el.style.color);
+      if (colorHex && colorHex !== "000000") {
+        nextStyle.color = colorHex;
+      }
     }
   }
 
@@ -460,6 +471,22 @@ function convertExamTableElement(
         ? DOCUMENT_FORMAT_SSOT.examFormats.directAnswerGrid.fontSizeWordHalfPoints
         : runtime.baseFontSizeHalfPoints;
 
+      const cellColorHex = !runtime.forceBlackForStudentExam
+        ? parseColorHex(cellEl.style?.color)
+        : undefined;
+      const cellWeightBold =
+        !runtime.forceBlackForStudentExam &&
+        (cellEl.style?.fontWeight === "bold" ||
+          parseInt(cellEl.style?.fontWeight || "0", 10) >= 600);
+      const cellStyle: InlineStyle = {
+        bold:
+          isHeaderCell || isOmrExamCodeCell || (isAnswerGrid && cellIdx === 0) || cellWeightBold
+            ? true
+            : undefined,
+        size: cellFontSize,
+        color: cellColorHex && cellColorHex !== "000000" ? cellColorHex : undefined,
+      };
+
       const cellBlocks: DocxBlock[] = [];
       const hasBlockChild = Array.from(cellEl.children).some((c) =>
         BLOCK_LEVEL_TAGS.has(c.tagName.toLowerCase())
@@ -471,10 +498,7 @@ function convertExamTableElement(
             child,
             {
               alignment: cellAlign,
-              style: {
-                bold: isHeaderCell || isOmrExamCodeCell || (isAnswerGrid && cellIdx === 0) ? true : undefined,
-                size: cellFontSize,
-              },
+              style: cellStyle,
             },
             pngMap,
             codeFallbackMap,
@@ -487,10 +511,7 @@ function convertExamTableElement(
           Array.from(cellEl.childNodes),
           {
             alignment: cellAlign,
-            style: {
-              bold: isHeaderCell || isOmrExamCodeCell || (isAnswerGrid && cellIdx === 0) ? true : undefined,
-              size: cellFontSize,
-            },
+            style: cellStyle,
             spacingBefore: 0,
             spacingAfter: 0,
           },
@@ -776,6 +797,19 @@ function convertNodeToDocxBlocks(
       ? DOCUMENT_FORMAT_SSOT.examFormats.omr.tfIndentTwips
       : undefined;
 
+    const blockColorHex = !runtime.forceBlackForStudentExam
+      ? parseColorHex(el.style?.color)
+      : undefined;
+    const blockWeightBold =
+      !runtime.forceBlackForStudentExam &&
+      (el.style?.fontWeight === "bold" ||
+        parseInt(el.style?.fontWeight || "0", 10) >= 600);
+    const localStyle: InlineStyle = {
+      ...context.style,
+      ...(blockWeightBold ? { bold: true } : {}),
+      ...(blockColorHex && blockColorHex !== "000000" ? { color: blockColorHex } : {}),
+    };
+
     const childList = Array.from(el.childNodes);
     const containsBlockChild = childList.some(
       (c) => c.nodeType === Node.ELEMENT_NODE && BLOCK_LEVEL_TAGS.has((c as HTMLElement).tagName.toLowerCase())
@@ -786,7 +820,7 @@ function convertNodeToDocxBlocks(
         childList,
         {
           alignment: hasOnlyScratchToken(el.textContent || "") ? AlignmentType.LEFT : localAlign,
-          style: context.style,
+          style: localStyle,
           indentLeftTwips,
         },
         pngMap,
@@ -802,7 +836,7 @@ function convertNodeToDocxBlocks(
       if (inlineBuffer.length === 0) return;
       const p = buildParagraphFromInlineNodes(
         inlineBuffer,
-        { alignment: localAlign, style: context.style, indentLeftTwips },
+        { alignment: localAlign, style: localStyle, indentLeftTwips },
         pngMap,
         codeFallbackMap,
         runtime
@@ -819,7 +853,7 @@ function convertNodeToDocxBlocks(
         flushInlineBuffer();
         convertNodeToDocxBlocks(
           child,
-          { alignment: localAlign, style: context.style },
+          { alignment: localAlign, style: localStyle },
           pngMap,
           codeFallbackMap,
           outBlocks,
@@ -856,6 +890,7 @@ export async function exportExamHtmlToDocxBlob(
   const { portrait, typography, scratch } = DOCUMENT_FORMAT_SSOT;
   const vc = formatOptions?.visualConfig;
 
+  const forceBlackForStudentExam = splitMode === "exam";
   const fontSizePt = parseFontSizePt(vc?.fontSize, portrait.fontSizePt);
   const lineHeight = parseLineHeight(vc?.lineHeight, portrait.lineHeight);
   const runtime: DocxRenderRuntime = {
@@ -863,7 +898,10 @@ export async function exportExamHtmlToDocxBlob(
     baseFontSizeHalfPoints: ptToHalfPoints(fontSizePt),
     lineSpacingTwips: lineHeightToTwips(lineHeight),
     paragraphAfterTwips: portrait.paragraphAfterTwips,
-    textColorHex: parseColorHex(vc?.primaryColor) || typography.textColorWord,
+    textColorHex: forceBlackForStudentExam
+      ? "000000"
+      : parseColorHex(vc?.primaryColor) || typography.textColorWord,
+    forceBlackForStudentExam,
   };
 
   const marginTopMm = vc?.margins?.top !== undefined ? vc.margins.top * 10 : portrait.marginsMm.top;
@@ -889,7 +927,12 @@ export async function exportExamHtmlToDocxBlob(
     contentToExport = applyExamAnswerFormat(
       contentToExport,
       formatOptions?.examFormat || "direct",
-      formatOptions
+      {
+        ...formatOptions,
+        highlightAnswersForReview: forceBlackForStudentExam
+          ? false
+          : Boolean(formatOptions?.highlightAnswersForReview),
+      }
     );
   }
 
@@ -946,6 +989,23 @@ export async function exportExamHtmlToDocxBlob(
   if (isHtmlContent && typeof DOMParser !== "undefined") {
     const parser = new DOMParser();
     const parsedDoc = parser.parseFromString(normalizedHtml, "text/html");
+    if (forceBlackForStudentExam) {
+      parsedDoc.body.querySelectorAll("[data-review-hint]").forEach((n) => n.remove());
+      parsedDoc.body.querySelectorAll("[data-review-styled]").forEach((n) => {
+        const styledEl = n as HTMLElement;
+        styledEl.style.removeProperty("color");
+        styledEl.style.removeProperty("font-weight");
+        styledEl.removeAttribute("data-review-styled");
+      });
+      parsedDoc.body.querySelectorAll("span[data-review-highlight]").forEach((span) => {
+        const parent = span.parentNode;
+        if (!parent) return;
+        while (span.firstChild) {
+          parent.insertBefore(span.firstChild, span);
+        }
+        parent.removeChild(span);
+      });
+    }
     const rootNodes = Array.from(parsedDoc.body.childNodes);
 
     let topInlineBuffer: Node[] = [];
@@ -1412,7 +1472,7 @@ function convertLandscapeTableElement(
 /**
  * Exports Matrix or Specification HTML to native OOXML .docx (A4 Landscape: 297mm × 210mm).
  * Strictly enforces DOCUMENT_FORMAT_SSOT:
- * - Margins: Top 15mm, Right 15mm, Bottom 15mm, Left 20mm
+ * - Margins: Top 20mm, Right 15mm, Bottom 20mm, Left 20mm
  * - Font: Times New Roman, 9.5pt uniform, line-height 1.0, 0pt after, #000000
  * - Fixed table layout with dynamic column widths summing to 100%, 0.5pt borders, 2pt 3pt cell padding
  * - Native w:cantSplit on all rows and w:tblHeader on repeating table header rows

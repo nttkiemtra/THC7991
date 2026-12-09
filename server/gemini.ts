@@ -2,7 +2,8 @@ import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { SYSTEM_INSTRUCTION } from "../constants.ts";
 import { INFORMATICS_SPECS_REFERENCE } from "../services/informaticsSpecs.ts";
 import {
-  extractSpecsManifest,
+  buildCompactMatrixForSpecsPrompt,
+  buildCompactSpecsForExamPrompt,
   postProcessExamHtml,
   reconcileMatrixHtml,
   reconcileSpecsHtml,
@@ -19,31 +20,51 @@ import {
 
 export type AIModeId = "smart-auto" | "pro-priority" | "flash-economy";
 export type AITaskType = "matrix" | "specs" | "exam" | "extract";
-export type ThinkingStrategy = "none" | "low" | "medium" | "high";
+export type ThinkingStrategy = "low" | "high";
+export type ThinkingLevelValue = "low" | "medium" | "high" | "xhigh" | "minimal";
 
-const FLASH_FAST_CHAIN = [
-  "gemini-2.5-flash",
+export interface ValidModelCatalog {
+  flash: string[];
+  flashLite: string[];
+  pro: string[];
+  all: string[];
+  source: "api-v1beta" | "fallback";
+  discoveredAt: number;
+}
+
+export interface GeminiExecutionMeta {
+  modelUsed: string;
+  modelDisplayName: string;
+  thinkingLevel: ThinkingLevelValue;
+  thinkingLabel: string;
+  modeLabel: string;
+}
+
+const STATIC_FLASH_FALLBACK = [
   "gemini-4-hydrogen",
-  "gemini-3.1-flash-lite",
-  "gemini-flash-latest",
+  "gemini-3.8-flash",
+  "gemini-2.5-flash",
+  "gemini-3-flash-preview",
 ];
 
-const FLASH_ECONOMY_CHAIN = [
+const STATIC_FLASH_LITE_FALLBACK = [
+  "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-2.5-flash",
-  "gemini-4-hydrogen",
-  "gemini-flash-latest",
+  "gemini-2.5-flash-lite",
 ];
 
-const PRO_PRIMARY_CHAIN = [
+const STATIC_PRO_FALLBACK = [
+  "gemini-4-neon",
   "gemini-2.5-pro",
   "gemini-3.1-pro-preview",
-  "gemini-4-neon",
 ];
 
+const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
 let cachedAi: GoogleGenAI | null = null;
+let cachedModelCatalog: { keySuffix: string; data: ValidModelCatalog } | null =
+  null;
 
-function getAI(): GoogleGenAI {
+function getRequiredApiKey(): string {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     const err = new Error(
@@ -52,9 +73,15 @@ function getAI(): GoogleGenAI {
     err.statusCode = 500;
     throw err;
   }
+  return apiKey;
+}
+
+function getAI(): GoogleGenAI {
+  const apiKey = getRequiredApiKey();
   if (!cachedAi) {
     cachedAi = new GoogleGenAI({
       apiKey,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build",
@@ -63,6 +90,170 @@ function getAI(): GoogleGenAI {
     });
   }
   return cachedAi;
+}
+
+function isDeprecatedOrNonTextModel(id: string): boolean {
+  const lower = id.toLowerCase();
+  if (
+    lower.endsWith("-latest") ||
+    lower.includes("gemini-1.5") ||
+    lower.includes("gemini-2.0") ||
+    lower === "gemini-pro" ||
+    lower.startsWith("gemini-pro-") ||
+    lower.includes("gemma") ||
+    lower.includes("nano-banana") ||
+    lower.includes("customtools") ||
+    lower.includes("deep-research") ||
+    lower.includes("embedding") ||
+    lower.includes("tts") ||
+    lower.includes("image") ||
+    lower.includes("imagen") ||
+    lower.includes("veo") ||
+    lower.includes("omni") ||
+    lower.includes("genie") ||
+    lower.includes("lyria") ||
+    lower.includes("transcribe") ||
+    lower.includes("live") ||
+    lower.includes("robotics") ||
+    lower.includes("computer-use")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function rankByPreference(models: string[], priorityOrder: string[]): string[] {
+  const unique = Array.from(new Set(models));
+  return unique.sort((a, b) => {
+    const idxA = priorityOrder.indexOf(a);
+    const idxB = priorityOrder.indexOf(b);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+/**
+ * Dynamically discovers active Gemini models supporting generateContent via v1beta/models.
+ * Cached in-memory per API key for 15 minutes to avoid redundant discovery calls.
+ */
+export async function getValidModels(
+  forceRefresh = false
+): Promise<ValidModelCatalog> {
+  const apiKey = getRequiredApiKey();
+  const keySuffix = apiKey.slice(-6);
+  const now = Date.now();
+
+  if (
+    !forceRefresh &&
+    cachedModelCatalog &&
+    cachedModelCatalog.keySuffix === keySuffix &&
+    now - cachedModelCatalog.data.discoveredAt < MODEL_CACHE_TTL_MS
+  ) {
+    return cachedModelCatalog.data;
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`,
+        {
+          method: "GET",
+          signal: controller.signal,
+          headers: { "User-Agent": "aistudio-build" },
+        }
+      );
+
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          models?: Array<{
+            name?: string;
+            supportedGenerationMethods?: string[];
+          }>;
+        };
+
+        const rawNames = (json.models || [])
+          .filter(
+            (m) =>
+              typeof m?.name === "string" &&
+              Array.isArray(m?.supportedGenerationMethods) &&
+              m.supportedGenerationMethods.includes("generateContent")
+          )
+          .map((m) => m.name!.replace(/^models\//, "").trim())
+          .filter((id) => id.length > 0 && !isDeprecatedOrNonTextModel(id));
+
+        const flashCandidates = rawNames.filter(
+          (id) =>
+            (id.includes("flash") || id.includes("hydrogen")) &&
+            !id.includes("lite")
+        );
+        const flashLiteCandidates = rawNames.filter(
+          (id) => id.includes("lite") && (id.includes("flash") || id.includes("3.1"))
+        );
+        const proCandidates = rawNames.filter(
+          (id) => id.includes("pro") || id.includes("neon")
+        );
+
+        const flash = rankByPreference(flashCandidates, [
+          "gemini-4-hydrogen",
+          "gemini-3.8-flash",
+          "gemini-2.5-flash",
+          "gemini-3-flash-preview",
+        ]);
+        const flashLite = rankByPreference(flashLiteCandidates, [
+          "gemini-3.5-flash-lite",
+          "gemini-3.1-flash-lite",
+          "gemini-2.5-flash-lite",
+        ]);
+        const pro = rankByPreference(proCandidates, [
+          "gemini-4-neon",
+          "gemini-2.5-pro",
+          "gemini-3.1-pro-preview",
+          "gemini-3-pro-preview",
+        ]);
+
+        if (flash.length > 0 || flashLite.length > 0 || pro.length > 0) {
+          const catalog: ValidModelCatalog = {
+            flash: flash.length > 0 ? flash : [...STATIC_FLASH_FALLBACK],
+            flashLite:
+              flashLite.length > 0
+                ? flashLite
+                : [...STATIC_FLASH_LITE_FALLBACK],
+            pro: pro.length > 0 ? pro : [...STATIC_PRO_FALLBACK],
+            all: Array.from(new Set([...flash, ...flashLite, ...pro])),
+            source: "api-v1beta",
+            discoveredAt: now,
+          };
+          cachedModelCatalog = { keySuffix, data: catalog };
+          return catalog;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    console.warn("[Gemini:models] v1beta discovery failed, using static catalog:", err);
+  }
+
+  const fallbackCatalog: ValidModelCatalog = {
+    flash: [...STATIC_FLASH_FALLBACK],
+    flashLite: [...STATIC_FLASH_LITE_FALLBACK],
+    pro: [...STATIC_PRO_FALLBACK],
+    all: Array.from(
+      new Set([
+        ...STATIC_FLASH_FALLBACK,
+        ...STATIC_FLASH_LITE_FALLBACK,
+        ...STATIC_PRO_FALLBACK,
+      ])
+    ),
+    source: "fallback",
+    discoveredAt: now,
+  };
+  cachedModelCatalog = { keySuffix, data: fallbackCatalog };
+  return fallbackCatalog;
 }
 
 function normalizeAIMode(requested?: unknown): AIModeId {
@@ -80,61 +271,150 @@ function normalizeAIMode(requested?: unknown): AIModeId {
   return "smart-auto";
 }
 
+function getModeDisplayLabel(mode: AIModeId): string {
+  if (mode === "pro-priority") return "Chuyên sâu · Paid";
+  if (mode === "flash-economy") return "Tiết kiệm & Nhanh";
+  return "Tự động thông minh";
+}
+
+export function formatModelDisplayName(modelId: string): string {
+  const known: Record<string, string> = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
+    "gemini-3-flash-preview": "Gemini 3 Flash",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
+    "gemini-2.5-pro": "Gemini 2.5 Pro",
+    "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
+  };
+  if (known[modelId]) return known[modelId];
+  return modelId
+    .split("-")
+    .map((part) =>
+      part.length > 0 ? part[0].toUpperCase() + part.slice(1) : part
+    )
+    .join(" ");
+}
+
+export function getThinkingLabel(level: ThinkingLevelValue): string {
+  if (level === "xhigh") return "Suy luận tối đa";
+  if (level === "high") return "Suy luận cao";
+  if (level === "medium") return "Suy luận cân bằng";
+  if (level === "minimal") return "Tối giản · Siêu tốc";
+  return "Suy luận thấp · Siêu tốc";
+}
+
+function buildOrderedCandidates(
+  preferredOrder: string[],
+  fallbackPool: string[],
+  catalog: ValidModelCatalog
+): string[] {
+  const availableSet = new Set(catalog.all);
+  const pickedPreferred =
+    catalog.source === "api-v1beta"
+      ? preferredOrder.filter((m) => availableSet.has(m))
+      : preferredOrder;
+  return Array.from(new Set([...pickedPreferred, ...fallbackPool]));
+}
+
 function getCandidateModelsForTask(
   requestedMode: unknown,
-  task: AITaskType
-): { candidates: string[]; thinkingStrategy: ThinkingStrategy } {
+  task: AITaskType,
+  catalog: ValidModelCatalog
+): {
+  candidates: string[];
+  thinkingStrategy: ThinkingStrategy;
+  modeLabel: string;
+} {
   const mode = normalizeAIMode(requestedMode);
+  const modeLabel = getModeDisplayLabel(mode);
+  const flashGroup =
+    catalog.flash.length > 0 ? catalog.flash : STATIC_FLASH_FALLBACK;
+  const liteGroup =
+    catalog.flashLite.length > 0 ? catalog.flashLite : STATIC_FLASH_LITE_FALLBACK;
+  const proGroup = catalog.pro.length > 0 ? catalog.pro : STATIC_PRO_FALLBACK;
 
+  // Mode 3: Tiết kiệm & Nhanh -> gemini-3.5-flash-lite -> gemini-3.8-flash -> gemini-4-hydrogen (suy luận thấp)
+  if (mode === "flash-economy") {
+    return {
+      candidates: buildOrderedCandidates(
+        ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+        [...liteGroup, ...flashGroup],
+        catalog
+      ),
+      thinkingStrategy: "low",
+      modeLabel,
+    };
+  }
+
+  // Mode 2: Chuyên sâu (Cần API Key trả phí)
+  // - Bước soạn đề: gemini-4-neon (high) -> lùi mượt về gemini-4-hydrogen (high) -> gemini-3.8-flash -> gemini-3.5-flash-lite
+  // - Bước trích xuất / ma trận / đặc tả: gemini-4-hydrogen (low) -> gemini-3.8-flash -> gemini-3.5-flash-lite
   if (mode === "pro-priority") {
-    if (task === "extract") {
+    if (task === "exam") {
       return {
-        candidates: [...FLASH_FAST_CHAIN],
-        thinkingStrategy: "none",
+        candidates: buildOrderedCandidates(
+          [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+          ],
+          [...proGroup, ...flashGroup, ...liteGroup],
+          catalog
+        ),
+        thinkingStrategy: "high",
+        modeLabel,
       };
     }
     return {
-      candidates: Array.from(
-        new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FAST_CHAIN])
+      candidates: buildOrderedCandidates(
+        ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+        [...flashGroup, ...liteGroup],
+        catalog
       ),
-      thinkingStrategy: task === "exam" ? "medium" : "low",
-    };
-  }
-
-  if (mode === "flash-economy") {
-    return {
-      candidates:
-        task === "exam" ? [...FLASH_FAST_CHAIN] : [...FLASH_ECONOMY_CHAIN],
-      thinkingStrategy: task === "exam" ? "low" : "none",
-    };
-  }
-
-  // smart-auto (default): Flash-first with adaptive thinking to ensure speed and avoid 504 timeouts
-  if (task === "exam") {
-    return {
-      candidates: [...FLASH_FAST_CHAIN],
-      thinkingStrategy: "medium",
-    };
-  }
-  if (task === "matrix" || task === "specs") {
-    return {
-      candidates: [...FLASH_FAST_CHAIN],
       thinkingStrategy: "low",
+      modeLabel,
     };
   }
+
+  // Mode 1 (Default): Tự động thông minh (Khuyên dùng)
+  // - extract / matrix / specs: gemini-4-hydrogen (thinkingLevel: LOW) -> gemini-3.8-flash -> gemini-3.5-flash-lite
+  // - exam: gemini-4-hydrogen (thinkingLevel: HIGH) -> gemini-3.8-flash -> gemini-3.5-flash-lite
   return {
-    candidates: [...FLASH_FAST_CHAIN],
-    thinkingStrategy: "none",
+    candidates: buildOrderedCandidates(
+      ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+      [...flashGroup, ...liteGroup],
+      catalog
+    ),
+    thinkingStrategy: task === "exam" ? "high" : "low",
+    modeLabel,
   };
 }
 
 function isApiKeyInvalidError(err: any): boolean {
   const msg = String(err?.message || "");
+  return msg.includes("API_KEY_INVALID") || err?.status === 401;
+}
+
+function isPermissionDeniedError(err: any): boolean {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || "");
   return (
-    msg.includes("API_KEY_INVALID") ||
+    status === 403 ||
     msg.includes("PERMISSION_DENIED") ||
-    err?.status === 401
+    msg.toLowerCase().includes("billing") ||
+    msg.toLowerCase().includes("paid")
   );
+}
+
+function isPaidOnlyModel(model: string): boolean {
+  return /neon|carbon|argon|pro/i.test(model);
 }
 
 function isTimeoutError(err: any): boolean {
@@ -151,19 +431,20 @@ function isTimeoutError(err: any): boolean {
   );
 }
 
-function isFallbackableError(err: any): boolean {
-  if (isApiKeyInvalidError(err)) return false;
-  if (isTimeoutError(err)) return true;
+function isModelNotFoundError(err: any): boolean {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || "");
+  return status === 404 || msg.includes("NOT_FOUND");
+}
+
+function isQuotaOrServerError(err: any): boolean {
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || "");
   return (
     status === 429 ||
-    status === 404 ||
     status === 503 ||
     status === 500 ||
-    status === 400 ||
     msg.includes("RESOURCE_EXHAUSTED") ||
-    msg.includes("NOT_FOUND") ||
     msg.includes("UNAVAILABLE") ||
     msg.includes("overloaded") ||
     msg.includes("quota") ||
@@ -171,9 +452,18 @@ function isFallbackableError(err: any): boolean {
   );
 }
 
-function isZeroQuotaLimitError(err: any): boolean {
-  const msg = String(err?.message || "");
-  return msg.includes("limit: 0") || msg.includes("free_tier");
+function isFallbackableError(err: any, model: string): boolean {
+  if (isApiKeyInvalidError(err)) return false;
+  if (isPermissionDeniedError(err)) {
+    // Allow paid-only models (e.g. gemini-4-neon on Free Tier) to fall back smoothly to gemini-4-hydrogen
+    return isPaidOnlyModel(model);
+  }
+  return (
+    isTimeoutError(err) ||
+    isModelNotFoundError(err) ||
+    isQuotaOrServerError(err) ||
+    err?.status === 400
+  );
 }
 
 function isThinkingConfigError(err: any): boolean {
@@ -187,15 +477,68 @@ function isThinkingConfigError(err: any): boolean {
   );
 }
 
+function resolveThinkingLevelForModel(
+  model: string,
+  thinkingStrategy: ThinkingStrategy
+): {
+  level: ThinkingLevelValue;
+  sdkEnum?: ThinkingLevel;
+  budget?: number;
+} {
+  // Gemini 4 series (gemini-4-hydrogen, gemini-4-neon, etc.):
+  // NEVER pass thinkingBudget or ThinkingLevel.MINIMAL (400 Bad Request).
+  if (model.startsWith("gemini-4-")) {
+    return thinkingStrategy === "high"
+      ? { level: "high", sdkEnum: ThinkingLevel.HIGH }
+      : { level: "low", sdkEnum: ThinkingLevel.LOW };
+  }
+
+  // Gemini 3.1 Flash Lite supports MINIMAL..HIGH
+  if (model.includes("3.1-flash-lite")) {
+    return thinkingStrategy === "high"
+      ? { level: "medium", sdkEnum: ThinkingLevel.MEDIUM }
+      : { level: "minimal", sdkEnum: ThinkingLevel.MINIMAL };
+  }
+
+  // Gemini 3.5 Flash Lite (fast economy fallback)
+  if (model.includes("3.5-flash-lite")) {
+    return thinkingStrategy === "high"
+      ? { level: "medium", sdkEnum: ThinkingLevel.MEDIUM }
+      : { level: "low", sdkEnum: ThinkingLevel.LOW };
+  }
+
+  // Gemini 3.8 Flash & other Gemini 3.* series
+  if (model.startsWith("gemini-3")) {
+    return thinkingStrategy === "high"
+      ? { level: "high", sdkEnum: ThinkingLevel.HIGH }
+      : { level: "low", sdkEnum: ThinkingLevel.LOW };
+  }
+
+  // Legacy 2.5 fallback series (uses thinkingBudget, not thinkingLevel)
+  if (model.includes("2.5-pro")) {
+    return {
+      level: thinkingStrategy === "high" ? "high" : "low",
+      budget: thinkingStrategy === "high" ? 2048 : 512,
+    };
+  }
+
+  return {
+    level: thinkingStrategy === "high" ? "high" : "low",
+    budget: thinkingStrategy === "high" ? 2048 : 0,
+  };
+}
+
 function buildConfigForModel(
   model: string,
   baseConfig?: Record<string, any>,
   thinkingStrategy: ThinkingStrategy = "low",
   stripThinking = false,
   abortSignal?: AbortSignal
-): Record<string, any> | undefined {
+): { config?: Record<string, any>; thinkingLevel: ThinkingLevelValue } {
   const cfg: Record<string, any> = baseConfig ? { ...baseConfig } : {};
+  const resolved = resolveThinkingLevelForModel(model, thinkingStrategy);
 
+  // Gemini 4 models reject legacy sampling params (temperature, topP, topK, candidateCount) and thinkingBudget
   if (model.startsWith("gemini-4-")) {
     delete cfg.temperature;
     delete cfg.topP;
@@ -205,85 +548,24 @@ function buildConfigForModel(
 
   if (stripThinking) {
     delete cfg.thinkingConfig;
-  } else if (model === "gemini-3.1-flash-lite") {
-    const levelMap: Record<ThinkingStrategy, ThinkingLevel> = {
-      none: ThinkingLevel.MINIMAL,
-      low: ThinkingLevel.LOW,
-      medium: ThinkingLevel.MEDIUM,
-      high: ThinkingLevel.HIGH,
+  } else if (resolved.sdkEnum !== undefined) {
+    cfg.thinkingConfig = {
+      thinkingLevel: resolved.sdkEnum,
     };
-    cfg.thinkingConfig = { thinkingLevel: levelMap[thinkingStrategy] };
-  } else if (model.startsWith("gemini-4-") || model.startsWith("gemini-3.")) {
-    // Gemini 4 models do not support ThinkingLevel.MINIMAL (400 error); use LOW as fastest floor.
-    const levelMap: Record<ThinkingStrategy, ThinkingLevel> = {
-      none: ThinkingLevel.LOW,
-      low: ThinkingLevel.LOW,
-      medium: ThinkingLevel.MEDIUM,
-      high: ThinkingLevel.HIGH,
+  } else if (resolved.budget !== undefined) {
+    cfg.thinkingConfig = {
+      thinkingBudget: resolved.budget,
     };
-    cfg.thinkingConfig = { thinkingLevel: levelMap[thinkingStrategy] };
-  } else if (model === "gemini-2.5-pro") {
-    // gemini-2.5-pro cannot disable thinking (minimum budget is 128); keep bounded to avoid 60s timeouts.
-    const budgetMap: Record<ThinkingStrategy, number> = {
-      none: 512,
-      low: 512,
-      medium: 2048,
-      high: 4096,
-    };
-    cfg.thinkingConfig = { thinkingBudget: budgetMap[thinkingStrategy] };
-  } else if (model.startsWith("gemini-2.5-")) {
-    // Explicitly bound thinkingBudget so 2.5-flash does not spend 30-50s on dynamic thinking.
-    const budgetMap: Record<ThinkingStrategy, number> = {
-      none: 0,
-      low: 512,
-      medium: 1536,
-      high: 4096,
-    };
-    cfg.thinkingConfig = { thinkingBudget: budgetMap[thinkingStrategy] };
   }
 
   if (abortSignal) {
     cfg.abortSignal = abortSignal;
   }
 
-  return Object.keys(cfg).length > 0 ? cfg : undefined;
-}
-
-async function withRetry<T>(
-  fn: () => Promise<T>,
-  deadline: number,
-  maxRetries = 1
-): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err: any) {
-      lastError = err;
-      const status = err?.status || err?.statusCode;
-      if (
-        isZeroQuotaLimitError(err) ||
-        isApiKeyInvalidError(err) ||
-        isTimeoutError(err) ||
-        status === 400 ||
-        status === 403 ||
-        status === 404
-      ) {
-        throw err;
-      }
-      const isRetryable = status === 429 || status === 503 || status === 500;
-      const delayMs = 700 * Math.pow(2, attempt);
-      if (
-        !isRetryable ||
-        attempt === maxRetries ||
-        deadline - Date.now() <= delayMs + 8000
-      ) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-  throw lastError;
+  return {
+    config: Object.keys(cfg).length > 0 ? cfg : undefined,
+    thinkingLevel: resolved.level,
+  };
 }
 
 async function generateContentWithFallback(
@@ -291,17 +573,24 @@ async function generateContentWithFallback(
   task: AITaskType,
   contents: any,
   config?: Record<string, any>
-) {
-  const { candidates, thinkingStrategy } = getCandidateModelsForTask(
+): Promise<{ response: any } & GeminiExecutionMeta> {
+  const catalog = await getValidModels();
+  const { candidates, thinkingStrategy, modeLabel } = getCandidateModelsForTask(
     requestedMode,
-    task
+    task,
+    catalog
   );
 
   const isVercel = Boolean(process.env.VERCEL);
-  const totalBudgetMs = isVercel ? 52_000 : 95_000;
+  const totalBudgetMs = isVercel ? 54_000 : 110_000;
   const deadline = Date.now() + totalBudgetMs;
 
+  // Allow up to 2 fallback switches on 429/503/timeout (e.g., gemini-4-hydrogen -> gemini-3.8-flash -> gemini-3.5-flash-lite).
+  // 404 (not enabled) or 403 on paid-only model consumes 0 quota retries so Free Tier falls back seamlessly.
+  let quotaRetryCount = 0;
+  const MAX_QUOTA_RETRIES = 2;
   let lastError: unknown;
+
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
     const hasNext = i < candidates.length - 1;
@@ -310,18 +599,18 @@ async function generateContentWithFallback(
       break;
     }
 
-    const isProModel = /pro|neon/i.test(model);
+    const isPaidDeepModel = isPaidOnlyModel(model);
     let attemptTimeoutMs = remainingMs;
     if (hasNext) {
-      if (isProModel) {
+      if (isPaidDeepModel) {
         attemptTimeoutMs = Math.min(
-          isVercel ? 20_000 : 35_000,
+          isVercel ? 24_000 : 32_000,
           Math.max(8_000, remainingMs - 18_000)
         );
       } else {
         attemptTimeoutMs = Math.min(
-          isVercel ? 26_000 : 45_000,
-          Math.max(10_000, remainingMs - 12_000)
+          isVercel ? 28_000 : 35_000,
+          Math.max(10_000, remainingMs - 14_000)
         );
       }
     }
@@ -337,21 +626,19 @@ async function generateContentWithFallback(
         attemptTimeoutMs
       );
       try {
-        const sanitizedConfig = buildConfigForModel(
+        const { config: sanitizedConfig, thinkingLevel } = buildConfigForModel(
           model,
           config,
           thinkingStrategy,
           stripThinking,
           controller.signal
         );
-        const callFn = () =>
-          getAI().models.generateContent({
-            model,
-            contents,
-            ...(sanitizedConfig ? { config: sanitizedConfig } : {}),
-          });
-        // When fallback models are still available, switch immediately on error without stalling
-        return hasNext ? await callFn() : await withRetry(callFn, deadline, 1);
+        const response = await getAI().models.generateContent({
+          model,
+          contents,
+          ...(sanitizedConfig ? { config: sanitizedConfig } : {}),
+        });
+        return { response, thinkingLevel };
       } catch (err: any) {
         if (controller.signal.aborted && !isTimeoutError(err)) {
           throw timeoutError;
@@ -362,32 +649,57 @@ async function generateContentWithFallback(
       }
     };
 
+    const buildMeta = (thinkingLevel: ThinkingLevelValue): GeminiExecutionMeta => ({
+      modelUsed: model,
+      modelDisplayName: formatModelDisplayName(model),
+      thinkingLevel,
+      thinkingLabel: getThinkingLabel(thinkingLevel),
+      modeLabel,
+    });
+
     try {
-      return await runAttempt(false);
+      const { response, thinkingLevel } = await runAttempt(false);
+      return { response, ...buildMeta(thinkingLevel) };
     } catch (err: any) {
       if (isThinkingConfigError(err)) {
         try {
-          return await runAttempt(true);
+          const { response, thinkingLevel } = await runAttempt(true);
+          return { response, ...buildMeta(thinkingLevel) };
         } catch (retryErr: any) {
           lastError = retryErr;
-          if (hasNext && isFallbackableError(retryErr)) {
-            console.warn(
-              `[Gemini:${task}] Model "${model}" unavailable (${retryErr?.status || retryErr?.statusCode || "error"}), switching to "${candidates[i + 1]}".`
-            );
-            continue;
+          if (!hasNext || !isFallbackableError(retryErr, model)) {
+            throw retryErr;
           }
-          throw retryErr;
+          const isZeroQuotaHop =
+            isModelNotFoundError(retryErr) ||
+            (isPermissionDeniedError(retryErr) && isPaidOnlyModel(model));
+          if (!isZeroQuotaHop) {
+            if (quotaRetryCount >= MAX_QUOTA_RETRIES) throw retryErr;
+            quotaRetryCount++;
+          }
+          console.warn(
+            `[Gemini:${task}] Model "${model}" failed (${retryErr?.status || retryErr?.statusCode || "error"}), switching to "${candidates[i + 1]}".`
+          );
+          continue;
         }
       }
 
       lastError = err;
-      if (hasNext && isFallbackableError(err)) {
-        console.warn(
-          `[Gemini:${task}] Model "${model}" unavailable (${err?.status || err?.statusCode || (isTimeoutError(err) ? "timeout" : "error")}), switching to "${candidates[i + 1]}".`
-        );
-        continue;
+      if (!hasNext || !isFallbackableError(err, model)) {
+        throw err;
       }
-      throw err;
+      const isZeroQuotaHop =
+        isModelNotFoundError(err) ||
+        (isPermissionDeniedError(err) && isPaidOnlyModel(model));
+      if (!isZeroQuotaHop) {
+        if (quotaRetryCount >= MAX_QUOTA_RETRIES) {
+          throw err;
+        }
+        quotaRetryCount++;
+      }
+      console.warn(
+        `[Gemini:${task}] Model "${model}" unavailable (${err?.status || err?.statusCode || (isTimeoutError(err) ? "timeout" : "error")}), switching to "${candidates[i + 1]}".`
+      );
     }
   }
   throw lastError;
@@ -416,7 +728,7 @@ function normalizeMimeType(name: string, type: string): string {
 
 export async function serverConvertMatrixFileToHtml(
   file: UploadedFilePayload
-): Promise<string> {
+): Promise<{ html: string } & GeminiExecutionMeta> {
   const isDocx =
     file.name.toLowerCase().endsWith(".docx") ||
     file.name.toLowerCase().endsWith(".doc");
@@ -454,7 +766,7 @@ export async function serverConvertMatrixFileToHtml(
   }
   parts.push({ text: prompt });
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts }
@@ -464,12 +776,21 @@ export async function serverConvertMatrixFileToHtml(
   if (!text || text.length < 50) {
     throw new Error("Nội dung phản hồi quá ngắn hoặc không đọc được file.");
   }
-  return text.replace(/```html/g, "").replace(/```/g, "");
+  return {
+    html: text.replace(/```html/g, "").replace(/```/g, ""),
+    ...meta,
+  };
 }
 
 export async function serverExtractInfoFromDocuments(
   files: UploadedFilePayload[]
-): Promise<{ subject: string; grade: string; chapters: any[] }> {
+): Promise<
+  {
+    subject: string;
+    grade: string;
+    chapters: any[];
+  } & GeminiExecutionMeta
+> {
   const parts: any[] = [];
   const wordContents: string[] = [];
 
@@ -509,7 +830,7 @@ export async function serverExtractInfoFromDocuments(
 
   parts.push({ text: prompt });
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts },
@@ -598,25 +919,14 @@ export async function serverExtractInfoFromDocuments(
     }
   );
 
-  const text = response.text || "{}";
-  let parsed: any = {};
-
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const cleaned = text.replace(/```json/g, "").replace(/```/g, "");
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      throw new Error(
-        "AI không trả về đúng định dạng JSON. Vui lòng thử file rõ ràng hơn."
-      );
-    }
-  }
+  const parsed = sanitizeAndParseJson<Record<string, any>>(
+    response?.text || "",
+    {}
+  );
 
   if (
-    !parsed.chapters ||
-    !Array.isArray(parsed.chapters) ||
+    !parsed ||
+    !Array.isArray(parsed?.chapters) ||
     parsed.chapters.length === 0
   ) {
     throw new Error(
@@ -625,15 +935,64 @@ export async function serverExtractInfoFromDocuments(
   }
 
   return {
-    subject: parsed.subject || "",
-    grade: parsed.grade || "",
+    subject: typeof parsed?.subject === "string" ? parsed.subject : "",
+    grade: typeof parsed?.grade === "string" ? parsed.grade : "",
     chapters: parsed.chapters,
+    ...meta,
   };
+}
+
+function sanitizeAndParseJson<T>(rawText: string, fallback: T): T {
+  if (typeof rawText !== "string" || !rawText.trim()) return fallback;
+  const trimmed = rawText.trim();
+  const stripped = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .replace(/```(?:json)?/gi, "")
+    .replace(/```/g, "")
+    .trim();
+
+  for (const candidate of [trimmed, stripped]) {
+    if (!candidate) continue;
+    try {
+      const val = JSON.parse(candidate);
+      if (val !== null && val !== undefined) return val as T;
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  // Attempt extracting the outermost JSON object or array if wrapped in prose
+  const firstObj = stripped.indexOf("{");
+  const lastObj = stripped.lastIndexOf("}");
+  const firstArr = stripped.indexOf("[");
+  const lastArr = stripped.lastIndexOf("]");
+  const slices: string[] = [];
+  if (firstArr !== -1 && lastArr > firstArr) {
+    slices.push(stripped.slice(firstArr, lastArr + 1));
+  }
+  if (firstObj !== -1 && lastObj > firstObj) {
+    slices.push(stripped.slice(firstObj, lastObj + 1));
+  }
+  for (const slice of slices) {
+    try {
+      const val = JSON.parse(slice);
+      if (val !== null && val !== undefined) return val as T;
+    } catch {
+      // Continue trying fallback
+    }
+  }
+
+  return fallback;
 }
 
 export async function serverBatchExtractQuestions(
   files: UploadedFilePayload[]
-): Promise<Partial<QuestionBankItem>[]> {
+): Promise<
+  {
+    questions: Partial<QuestionBankItem>[];
+  } & GeminiExecutionMeta
+> {
   const parts: any[] = [];
   const wordContents: string[] = [];
 
@@ -677,7 +1036,7 @@ export async function serverBatchExtractQuestions(
 
   parts.push({ text: prompt });
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts },
@@ -728,20 +1087,21 @@ export async function serverBatchExtractQuestions(
     }
   );
 
-  const text = response.text || "[]";
-  try {
-    return JSON.parse(text);
-  } catch {
-    const cleaned = text.replace(/```json/g, "").replace(/```/g, "");
-    return JSON.parse(cleaned);
-  }
+  const questions = sanitizeAndParseJson<Partial<QuestionBankItem>[]>(
+    response?.text || "",
+    []
+  );
+  return {
+    questions: Array.isArray(questions) ? questions : [],
+    ...meta,
+  };
 }
 
 export async function serverGenerateStep1Matrix(
   data: InputData,
   selectedLessonIdsList: string[],
   aiMode?: string
-): Promise<string> {
+): Promise<{ html: string } & GeminiExecutionMeta> {
   const selectedLessonIds = new Set(selectedLessonIdsList);
   const selectedChapters: any[] = [];
   let totalSelectedPeriods = 0;
@@ -913,8 +1273,8 @@ ${targetCountsLines}
   
   ${scoringInstructions}
 
-  **DỮ LIỆU ĐẦU VÀO:**
-  ${JSON.stringify(selectedChapters, null, 2)}
+  **DỮ LIỆU ĐẦU VÀO (JSON GỌN):**
+  ${JSON.stringify(selectedChapters)}
 
   **YÊU CẦU OUTPUT:**
   1. Xuất ra một Full HTML Document (<!DOCTYPE html>...). Font Times New Roman 10pt.
@@ -934,7 +1294,7 @@ ${targetCountsLines}
   5. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     aiMode,
     "matrix",
     prompt,
@@ -947,7 +1307,10 @@ ${targetCountsLines}
     .replace(/```html/g, "")
     .replace(/```/g, "")
     .trim();
-  return reconcileMatrixHtml(text, data, selectedLessonIdsList);
+  return {
+    html: reconcileMatrixHtml(text, data, selectedLessonIdsList),
+    ...meta,
+  };
 }
 
 export async function serverGenerateStep2Specs(
@@ -955,7 +1318,7 @@ export async function serverGenerateStep2Specs(
   data: InputData,
   selectedLessonIdsList: string[],
   aiMode?: string
-): Promise<string> {
+): Promise<{ html: string } & GeminiExecutionMeta> {
   const selectedLessonIds = new Set(selectedLessonIdsList);
   const objectivesMap: string[] = [];
   (data.chapters || []).forEach((c) =>
@@ -1021,6 +1384,10 @@ export async function serverGenerateStep2Specs(
 
   const subjectStr = data.subject || "";
 
+  const compactMatrix = buildCompactMatrixForSpecsPrompt(matrixContent, data);
+  const matrixInputText =
+    compactMatrix.length > 0 ? JSON.stringify(compactMatrix) : matrixContent;
+
   const prompt = `
   Hãy tạo **BẢNG ĐẶC TẢ CHI TIẾT** (Full HTML Document).
   
@@ -1041,8 +1408,8 @@ export async function serverGenerateStep2Specs(
 
   **DỮ LIỆU ĐẦU VÀO:**
   1. THÔNG TIN CHUNG: Môn ${subjectStr}, Khối ${data.grade}.
-  2. MA TRẬN ĐỀ THI:
-  ${matrixContent}
+  2. MA TRẬN ĐỀ THI (JSON GỌN):
+  ${matrixInputText}
   
   3. YÊU CẦU CẦN ĐẠT (Objectives):
   ${objectivesMap.join("\n")}
@@ -1078,7 +1445,7 @@ export async function serverGenerateStep2Specs(
   6. KHÔNG trả về markdown fences. Bắt buộc dùng thẻ <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     aiMode,
     "specs",
     prompt,
@@ -1091,14 +1458,17 @@ export async function serverGenerateStep2Specs(
     .replace(/```html/g, "")
     .replace(/```/g, "")
     .trim();
-  return reconcileSpecsHtml(text, matrixContent, data);
+  return {
+    html: reconcileSpecsHtml(text, matrixContent, data),
+    ...meta,
+  };
 }
 
 export async function serverGenerateStep3Exam(
   specsContent: string,
   data: InputData,
   aiModeOrModel?: string
-): Promise<string> {
+): Promise<{ html: string } & GeminiExecutionMeta> {
   const questionConfig = data.questionConfig;
 
   const subjectStr = data.subject || "";
@@ -1160,23 +1530,47 @@ export async function serverGenerateStep3Exam(
       ? `Chi tiết điểm từng câu tự luận: ${allEssayScores.map((s) => s + "đ").join(", ")}.`
       : "";
 
-  let structureInstructions =
-    "**CẤU TRÚC ĐỀ THI (CHỈ BAO GỒM CÁC PHẦN CÓ CÂU HỎI — ĐÁNH SỐ LA MÃ LIÊN TỤC, KHÔNG TẠO TIÊU ĐỀ TRỐNG):**\n";
+  const sectionRanges = new Map<
+    QuestionTypeKey,
+    { startQ: number; endQ: number }
+  >();
+  let runningQCursor = 1;
   activeTypes.forEach((t) => {
+    const startQ = runningQCursor;
+    const endQ = runningQCursor + t.total - 1;
+    sectionRanges.set(t.key, { startQ, endQ });
+    runningQCursor = endQ + 1;
+  });
+  const totalGlobalQuestions = runningQCursor - 1;
+
+  let structureInstructions =
+    `**CẤU TRÚC ĐỀ THI & QUY TẮC ĐÁNH SỐ CÂU LIÊN TỤC 1 → ${totalGlobalQuestions} (CHỈ BAO GỒM CÁC PHẦN CÓ CÂU HỎI — TUYỆT ĐỐI KHÔNG RESET HOẶC LẶP LẠI SỐ CÂU):**\n`;
+  activeTypes.forEach((t) => {
+    const range = sectionRanges.get(t.key)!;
     const scoreDesc =
       t.key === "essay"
         ? `Tổng 3.0 điểm${essayScoreText ? ` (${essayScoreText})` : ""}`
         : `${t.pointsPerQuestion}đ/câu`;
-    structureInstructions += `- ${t.phanLabel} (${t.fullName}): ${t.total} câu (${scoreDesc}).\n`;
+    const rangeLabel =
+      range.startQ === range.endQ
+        ? `Câu ${range.startQ}`
+        : `từ Câu ${range.startQ} đến Câu ${range.endQ}`;
+    structureInstructions += `- ${t.phanLabel} (${t.fullName}): ${t.total} câu (${scoreDesc}) — đánh số liên tục **${rangeLabel}**.\n`;
   });
+  structureInstructions += `- **CẤM TUYỆT ĐỐI** lặp lại số thứ tự câu hỏi giữa hai phần liền kề hoặc thêm dấu \`*\` vào tiêu đề câu hỏi trong Đề bài (viết đúng chuẩn \`<b>Câu ${totalGlobalQuestions}.</b>\`, KHÔNG viết \`Câu 13*.\`).\n`;
 
   const countCheckLines = activeTypes
     .map((t) => {
+      const range = sectionRanges.get(t.key)!;
+      const rangeStr =
+        range.startQ === range.endQ
+          ? `Câu ${range.startQ}`
+          : `Câu ${range.startQ} → Câu ${range.endQ}`;
       if (t.key === "essay") {
-        return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu. Tổng điểm: 3.0 điểm. ${essayScoreText}`;
+        return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu (${rangeStr}). Tổng điểm: 3.0 điểm. ${essayScoreText}`;
       }
       const totalPts = Math.round(t.total * (t.pointsPerQuestion || 0) * 100) / 100;
-      return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu. Tổng điểm: ${totalPts} điểm.`;
+      return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu (${rangeStr}). Tổng điểm: ${totalPts} điểm.`;
     })
     .join("\n");
 
@@ -1197,7 +1591,7 @@ export async function serverGenerateStep3Exam(
 
   **KIỂM TRA SỐ LƯỢNG VÀ ĐIỂM SỐ (BẮT BUỘC):**
   - Bạn PHẢI đếm chính xác số lượng câu hỏi được tạo ra cho từng phần và đối chiếu với Bảng đặc tả.
-  - TUYỆT ĐỐI KHÔNG tạo tiêu đề hay nội dung cho các dạng thức có 0 câu. Đánh số thứ tự PHẦN I..${activeTypes[activeTypes.length - 1]?.roman || "I"} liên tục theo đúng cấu trúc dưới đây:
+  - TUYỆT ĐỐI KHÔNG tạo tiêu đề hay nội dung cho các dạng thức có 0 câu. Đánh số thứ tự PHẦN I..${activeTypes[activeTypes.length - 1]?.roman || "I"} liên tục, và đánh số câu hỏi liên tục 1..${totalGlobalQuestions} từ đầu đến cuối đề theo đúng cấu trúc dưới đây:
 ${countCheckLines}
   - TỔNG ĐIỂM TOÀN BÀI PHẢI CHÍNH XÁC LÀ 10.0 ĐIỂM.
   `;
@@ -1210,21 +1604,14 @@ ${countCheckLines}
     });
   }
 
-  const manifest = extractSpecsManifest(specsContent, data);
-  const typeDisplayNames: Record<string, string> = {};
-  activeTypes.forEach((t) => {
-    typeDisplayNames[t.key] = `${t.phanLabel} - ${t.fullName}`;
-  });
-  const manifestLines =
-    manifest.length > 0
-      ? `\n**BẢNG ÁNH XẠ CÂU HỎI BẮT BUỘC (KHỚP 100% MA TRẬN & ĐẶC TẢ — ĐỐI CHIẾU TỪNG CÂU TRƯỚC KHI SOẠN):**\n` +
-        manifest
-          .map(
-            (m) =>
-              `- Câu ${m.num} (${typeDisplayNames[m.type] || m.type}, ${m.score}đ): Mức độ [${m.levelCode} - ${m.levelLabel}] — Bài học [${m.lessonName}]${m.specRequirement ? ` | Yêu cầu đối chiếu từ cột "Mức độ kiểm tra, đánh giá": "${m.specRequirement}"` : ""}`
-          )
-          .join("\n") +
-        `\nTổng số câu bắt buộc: ${manifest.length} câu.\n`
+  const compactSpecs = buildCompactSpecsForExamPrompt(specsContent, data);
+  const totalRequiredQuestions = compactSpecs.reduce(
+    (sum, item) => sum + item.danhSachCauHoiCanTao.length,
+    0
+  );
+  const compactSpecsSection =
+    compactSpecs.length > 0
+      ? `\n**BẢNG ĐẶC TẢ ĐÃ NÉN (JSON GỌN — KHỚP 100% MA TRẬN & ĐẶC TẢ, TỔNG ${totalRequiredQuestions} CÂU):**\n${JSON.stringify(compactSpecs)}\n`
       : "";
 
   const examTitleLabel = data.examType
@@ -1286,14 +1673,28 @@ ${countCheckLines}
   const type4Info = activeByKey.get("type4");
   const essayInfo = activeByKey.get("essay");
 
+  const r1 = sectionRanges.get("type1");
+  const r2 = sectionRanges.get("type2");
+  const r3 = sectionRanges.get("type3");
+  const r4 = sectionRanges.get("type4");
+  const rEssay = sectionRanges.get("essay");
+
+  const formatRangeHint = (r?: { startQ: number; endQ: number }) =>
+    !r
+      ? ""
+      : r.startQ === r.endQ
+      ? `Câu ${r.startQ}`
+      : `từ câu ${r.startQ} đến câu ${r.endQ}`;
+
   const part1GridPrompt = type1Info
     ? isOmrSheet
       ? `- **TUYỆT ĐỐI KHÔNG** tạo bảng "Câu 1, 2... | Đáp án" ở đầu ${type1Info.phanLabel} (vì học sinh tô trực tiếp trên Phiếu TLTN).`
-      : `- **BẮT BUỘC:** Ngay dưới tiêu đề ${type1Info.phanLabel}, tạo **KHUNG TRẢ LỜI CHO HỌC SINH** (Bảng 2 dòng: dòng 1 ghi Câu 1..${type1Info.total}, dòng 2 "Đáp án" để trống; nếu nhiều hơn 10 câu thì chia tối đa 10 câu/hàng để không bị tràn cột và giữ chữ "Đáp án" trên 1 dòng).`
+      : `- **BẮT BUỘC:** Ngay dưới tiêu đề ${type1Info.phanLabel}, tạo **KHUNG TRẢ LỜI CHO HỌC SINH** (Bảng 2 dòng: dòng 1 ghi Câu ${r1?.startQ || 1}..${r1?.endQ || type1Info.total}, dòng 2 "Đáp án" để trống; nếu nhiều hơn 10 câu thì chia tối đa 10 câu/hàng để không bị tràn cột và giữ chữ "Đáp án" trên 1 dòng).`
     : "";
 
   const part1SectionPrompt = type1Info
-    ? `**${type1Info.phanLabel}. TRẮC NGHIỆM NHIỀU LỰA CHỌN (${type1Info.total} câu):**
+    ? `**${type1Info.phanLabel}. TRẮC NGHIỆM NHIỀU LỰA CHỌN (${type1Info.total} câu — đánh số ${formatRangeHint(r1)}):**
+  - Dòng hướng dẫn đầu phần: \`<i>Thí sinh trả lời ${formatRangeHint(r1)}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.</i>\`
   ${part1GridPrompt}
   - **ĐỊNH DẠNG CÂU HỎI (QUAN TRỌNG):**
     Mỗi câu hỏi BẮT BUỘC dùng thẻ \`<p>\` riêng cho lời dẫn và 4 thẻ \`<p>\` riêng cho 4 đáp án A, B, C, D:
@@ -1308,44 +1709,50 @@ ${countCheckLines}
     + Xáo trộn thứ tự ngẫu nhiên, KHÔNG lặp lại cùng một chữ cái quá 2 câu liên tiếp, KHÔNG dồn vào đáp án B.`
     : "";
 
+  const trueFalseRatioRule = `
+  - **RÀNG BUỘC TỶ LỆ ĐÚNG / SAI BẮT BUỘC (TUYỆT ĐỐI KHÔNG VI PHẠM):**
+    + Trong mỗi câu hỏi Đúng/Sai gồm 4 mệnh đề \`a)\`, \`b)\`, \`c)\`, \`d)\`, **BẮT BUỘC phải có ít nhất 1 mệnh đề ĐÚNG và ít nhất 1 mệnh đề SAI**.
+    + Chỉ chấp nhận các tỷ lệ: **2 Đúng - 2 Sai**, **3 Đúng - 1 Sai**, hoặc **1 Đúng - 3 Sai** (khuyến khích tỷ lệ 2Đ - 2S hoặc 3Đ - 1S / 1Đ - 3S đa dạng giữa các câu).
+    + **TUYỆT ĐỐI CẤM** tạo câu hỏi có cả 4 ý đều Đúng (\`4 Đúng - 0 Sai\`) hoặc cả 4 ý đều Sai (\`0 Đúng - 4 Sai\`).`;
+
   const part2Prompt = type2Info
     ? isOmrSheet
-      ? `**${type2Info.phanLabel}. ĐÚNG/SAI (DẠNG PHIẾU TÔ — KHÔNG KẺ BẢNG Đ/S):**
-  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI (Thí sinh tô Đúng hoặc Sai cho mỗi ý a, b, c, d trên Phiếu trả lời trắc nghiệm)...
-  - Với mỗi câu hỏi:
+      ? `**${type2Info.phanLabel}. ĐÚNG/SAI (DẠNG PHIẾU TÔ — đánh số ${formatRangeHint(r2)}, KHÔNG KẺ BẢNG Đ/S):**
+  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI (Thí sinh trả lời ${formatRangeHint(r2)}; tô Đúng hoặc Sai cho mỗi ý a, b, c, d trên Phiếu trả lời trắc nghiệm)...
+  - Với mỗi câu hỏi (từ Câu ${r2?.startQ} đến Câu ${r2?.endQ}, KHÔNG viết dấu \`*\`):
     + Viết lời dẫn (kèm đúng thẻ \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
     + **KHÔNG** kẻ bảng có cột Đ | S. Liệt kê các mệnh đề bên dưới bằng các đoạn văn riêng:
       \`<p class="omr-tf-item"><b>a)</b> [Nội dung mệnh đề a]</p>\`
       \`<p class="omr-tf-item"><b>b)</b> [Nội dung mệnh đề b]</p>\`
       \`<p class="omr-tf-item"><b>c)</b> [Nội dung mệnh đề c]</p>\`
-      \`<p class="omr-tf-item"><b>d)</b> [Nội dung mệnh đề d]</p>\``
-      : `**${type2Info.phanLabel}. ĐÚNG/SAI:**
-  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI...
-  - Với mỗi câu hỏi:
+      \`<p class="omr-tf-item"><b>d)</b> [Nội dung mệnh đề d]</p>\`${trueFalseRatioRule}`
+      : `**${type2Info.phanLabel}. ĐÚNG/SAI (đánh số ${formatRangeHint(r2)}):**
+  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI (Thí sinh trả lời ${formatRangeHint(r2)})...
+  - Với mỗi câu hỏi (từ Câu ${r2?.startQ} đến Câu ${r2?.endQ}, KHÔNG viết dấu \`*\`):
     + Viết lời dẫn (kèm đúng thẻ \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
     + Kẻ **BẢNG 3 CỘT** (bắt buộc): | Lệnh hỏi | Đ | S |
-    + Các dòng: a), b), c), d) [Nội dung mệnh đề] | | |`
+    + Các dòng: a), b), c), d) [Nội dung mệnh đề] | | |${trueFalseRatioRule}`
     : "";
 
   const part3Prompt = type3Info
     ? isOmrSheet
-      ? `**${type3Info.phanLabel}. GHÉP NỐI (CHỈ 2 CỘT — KHÔNG CÓ CỘT "GHÉP NỐI"/"TRẢ LỜI"):**
-  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
+      ? `**${type3Info.phanLabel}. GHÉP NỐI (CHỈ 2 CỘT — đánh số ${formatRangeHint(r3)}, KHÔNG lặp lại số của ${type2Info?.phanLabel || "phần trước"}):**
+  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI (Thí sinh trả lời ${formatRangeHint(r3)})... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`, KHÔNG viết dấu \`*\`).
   - **BẮT BUỘC** chỉ kẻ **BẢNG 2 CỘT** (\`<table class="omr-matching-table" border="1" style="width:100%; table-layout:fixed; border-collapse:collapse;">\`): **Cột A** (50%, đánh số 1., 2., 3., 4....) | **Cột B** (50%, đánh chữ A., B., C., D....). Tuyệt đối KHÔNG tạo cột thứ 3 "Ghép nối" hoặc "Trả lời".`
-      : `**${type3Info.phanLabel}. GHÉP NỐI:**
-  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
+      : `**${type3Info.phanLabel}. GHÉP NỐI (đánh số ${formatRangeHint(r3)}, KHÔNG lặp lại số của ${type2Info?.phanLabel || "phần trước"}):**
+  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI (Thí sinh trả lời ${formatRangeHint(r3)})... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`, KHÔNG viết dấu \`*\`).
   - Kẻ **BẢNG 3 CỘT**: | Cột A | Cột B | Ghép nối |`
     : "";
 
   const part4Prompt = type4Info
-    ? `**${type4Info.phanLabel}. ĐIỀN KHUYẾT (${type4Info.total} câu):**
-  - Tiêu đề: ${type4Info.phanLabel}. ĐIỀN KHUYẾT...
-  - Mỗi câu ghi rõ \`<b>Câu X.</b> (Mức độ - Bài Y)\` và chỗ trống \`.............\` rõ ràng.`
+    ? `**${type4Info.phanLabel}. ĐIỀN KHUYẾT (${type4Info.total} câu — đánh số ${formatRangeHint(r4)}):**
+  - Tiêu đề: ${type4Info.phanLabel}. ĐIỀN KHUYẾT (Thí sinh trả lời ${formatRangeHint(r4)})...
+  - Mỗi câu ghi rõ \`<b>Câu X.</b> (Mức độ - Bài Y)\` (KHÔNG viết dấu \`*\`) và chỗ trống \`.............\` rõ ràng.`
     : "";
 
   const essayPrompt = essayInfo
-    ? `**${essayInfo.phanLabel}. TỰ LUẬN (${essayInfo.total} câu — Tổng 3.0 điểm):**
-  - Tiêu đề: ${essayInfo.phanLabel}. TỰ LUẬN...
+    ? `**${essayInfo.phanLabel}. TỰ LUẬN (${essayInfo.total} câu — đánh số ${formatRangeHint(rEssay)}, Tổng 3.0 điểm):**
+  - Tiêu đề: ${essayInfo.phanLabel}. TỰ LUẬN (Thí sinh trả lời ${formatRangeHint(rEssay)})...
   - Mỗi câu ghi rõ \`<b>Câu X.</b> (Mức độ - Bài Y) (x.x điểm)\` đúng theo phân phối điểm.`
     : "";
 
@@ -1354,7 +1761,7 @@ ${countCheckLines}
       if (t.key === "type1")
         return `  - ${t.phanLabel} (Trắc nghiệm): Bảng đáp án ngang (Dòng 1: \`Câu | 1 | 2 ... | ${t.total}\`, Dòng 2: \`Đáp án | ...\`), khớp 100% với đề bài.`;
       if (t.key === "type2")
-        return `  - ${t.phanLabel} (Đúng/Sai): Với mỗi câu hỏi, kẻ bảng 3 cột (Phương án | Đúng | Sai) và đánh dấu X vào ô tương ứng.`;
+        return `  - ${t.phanLabel} (Đúng/Sai): Với mỗi câu hỏi, kẻ bảng 3 cột (Phương án | Đúng | Sai) và đánh dấu X vào ô tương ứng. Đảm bảo mỗi câu có ít nhất 1 ý Đúng và ít nhất 1 ý Sai (tỷ lệ 2Đ-2S, 3Đ-1S, hoặc 1Đ-3S; TUYỆT ĐỐI CẤM 4 Đúng hoặc 4 Sai).`;
       if (t.key === "type3")
         return `  - ${t.phanLabel} (Ghép nối): Đáp án dạng liệt kê (VD: 1-B, 2-A...) hoặc bảng.`;
       if (t.key === "type4")
@@ -1374,9 +1781,8 @@ ${countCheckLines}
     .join("\n\n  ");
 
   const prompt = `
-  Dựa trên **Bảng đặc tả** sau (HTML):
-  ${specsContent}
-  ${manifestLines}
+  Dựa trên **Dữ liệu đặc tả nén (JSON)** gồm { tenBai, yeuCauCanDat, danhSachCauHoiCanTao } sau:
+  ${compactSpecsSection}
   ${wordRefText ? `\n**NỘI DUNG TÀI LIỆU THAM KHẢO WORD:**\n${wordRefText}\n` : ""}
   ${data.referenceFiles && data.referenceFiles.length > 0 ? `**NỘI DUNG THAM KHẢO TỪ TÀI LIỆU ĐÍNH KÈM (ƯU TIÊN SỬ DỤNG ĐỂ TẠO CÂU HỎI).**` : ""}
   ${data.additionalNotes ? `**GHI CHÚ BỔ SUNG TỪ NGƯỜI DÙNG (BẮT BUỘC TUÂN THỦ):**\n${data.additionalNotes}` : ""}
@@ -1474,7 +1880,7 @@ ${answerKeyLines}
       ? Math.min(1, Math.max(0, data.temperature))
       : 0.6;
 
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     aiModeOrModel,
     "exam",
     contents,
@@ -1496,6 +1902,70 @@ ${answerKeyLines}
     throw new Error(cleanedText);
   }
 
-  const processed = postProcessExamHtml(cleanedText, specsContent, data);
-  return processed.html;
+  let processed = postProcessExamHtml(cleanedText, specsContent, data);
+  let finalMeta = meta;
+
+  if (!processed.tfValidation.valid && processed.tfValidation.invalidQuestions.length > 0) {
+    const issueSummary = processed.tfValidation.invalidQuestions
+      .map(
+        (q) =>
+          `Câu ${q.qNum} đang có ${q.dungCount} ý Đúng - ${q.saiCount} ý Sai`
+      )
+      .join("; ");
+    const repairPrompt = `${prompt}
+
+  **YÊU CẦU SỬA LỖI HẬU KIỂM PHẦN II (ĐÚNG/SAI — BẮT BUỘC TUÂN THỦ):**
+  Bản đề thi vừa tạo vi phạm quy tắc tỷ lệ Đúng/Sai tại: ${issueSummary}.
+  Hãy xuất lại toàn bộ Full HTML Document hoàn chỉnh, giữ nguyên cấu trúc đề và **CHỈNH SỬA LẠI NỘI DUNG MỆNH ĐỀ + ĐÁP ÁN** ở các câu bị vi phạm để MỖI câu Đúng/Sai (a, b, c, d) đều có **ít nhất 1 ý Đúng và ít nhất 1 ý Sai** (chỉ chấp nhận 2 Đúng - 2 Sai, 3 Đúng - 1 Sai, hoặc 1 Đúng - 3 Sai; TUYỆT ĐỐI CẤM 4 Đúng - 0 Sai hoặc 0 Đúng - 4 Sai). Nội dung mệnh đề phải khớp chính xác với đáp án X trong bảng HƯỚNG DẪN CHẤM.`;
+
+    try {
+      const retryContents =
+        typeof contents === "string"
+          ? repairPrompt
+          : {
+              ...contents,
+              parts: [
+                ...(contents.parts || []).slice(0, -1),
+                { text: repairPrompt },
+              ],
+            };
+      const retryResult = await generateContentWithFallback(
+        aiModeOrModel,
+        "exam",
+        retryContents,
+        {
+          systemInstruction: finalSystemInstruction,
+          temperature: temp,
+        }
+      );
+      const retryClean = (retryResult.response.text || "")
+        .replace(/```html/g, "")
+        .replace(/```/g, "")
+        .trim();
+      if (retryClean && !retryClean.startsWith("Lỗi:")) {
+        const reprocessed = postProcessExamHtml(retryClean, specsContent, data);
+        if (
+          reprocessed.tfValidation.valid ||
+          reprocessed.tfValidation.invalidQuestions.length <
+            processed.tfValidation.invalidQuestions.length
+        ) {
+          processed = reprocessed;
+          finalMeta = {
+            modelUsed: retryResult.modelUsed,
+            modelDisplayName: retryResult.modelDisplayName,
+            thinkingLevel: retryResult.thinkingLevel,
+            thinkingLabel: retryResult.thinkingLabel,
+            modeLabel: retryResult.modeLabel,
+          };
+        }
+      }
+    } catch {
+      // Fall back to first result if retry fails transiently
+    }
+  }
+
+  return {
+    html: processed.html,
+    ...finalMeta,
+  };
 }

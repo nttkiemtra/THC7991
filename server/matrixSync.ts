@@ -896,9 +896,9 @@ export function reconcileMatrixHtml(
       const leadingCellsHtml =
         itemIdx === 0
           ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td>` +
-            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-weight:bold; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
-            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`
-          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`;
+            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-weight:bold; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`
+          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`;
 
       const slotCellsHtmlParts: string[] = [];
 
@@ -1163,11 +1163,11 @@ export function reconcileSpecsHtml(
       const leadingCellsHtml =
         itemIdx === 0
           ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td>` +
-            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; font-weight:bold; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
-            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
-            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>`
-          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
-            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>`;
+            `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-weight:bold; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.0; font-size:9.5pt;">${row.specHtml}</td>`
+          : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` +
+            `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.0; font-size:9.5pt;">${row.specHtml}</td>`;
 
       const slotCellsHtmlParts: string[] = [];
 
@@ -1352,6 +1352,136 @@ export function extractSpecsManifest(
   }
 
   return entries;
+}
+
+export interface CompactExamQuestionSpec {
+  cau: number;
+  dang: string;
+  mucDo: "NB" | "TH" | "VD";
+  diem: number;
+}
+
+export interface CompactExamLessonSpec {
+  tenBai: string;
+  yeuCauCanDat: string;
+  danhSachCauHoiCanTao: CompactExamQuestionSpec[];
+}
+
+export function buildCompactSpecsForExamPrompt(
+  specsHtml: string,
+  data: InputData
+): CompactExamLessonSpec[] {
+  const $ = cheerio.load(specsHtml || "");
+  const table = $("table").first();
+  if (table.length === 0) return [];
+
+  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
+  const specRows = parseSpecsStructuredRows($, table, activeTypes);
+  const manifest = extractSpecsManifest(specsHtml, data);
+
+  const typeShortMap: Record<string, string> = {};
+  activeTypes.forEach((t) => {
+    typeShortMap[t.key] = `${t.phanLabel} (${t.shortName})`;
+  });
+
+  // Group plain-text requirements by lesson from parsed specs rows
+  const reqByLesson = new Map<string, string>();
+  specRows.forEach((sRow) => {
+    const plainReq = cheerio
+      .load(`<div>${sRow.specHtml}</div>`)("div")
+      .text()
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const key = normalizeMatchKey(sRow.lessonName);
+    if (plainReq && !reqByLesson.has(key)) {
+      reqByLesson.set(key, plainReq);
+    }
+  });
+
+  // Fallback to data.chapters objectives if spec cell had placeholder text
+  const fallbackReqByLesson = new Map<string, string>();
+  (data.chapters || []).forEach((ch) => {
+    (ch.lessons || []).forEach((l) => {
+      const obj = l.objectives;
+      if (obj) {
+        const parts: string[] = [];
+        if (obj.biet?.trim()) parts.push(`Biết: ${obj.biet.trim()}`);
+        if (obj.hieu?.trim()) parts.push(`Hiểu: ${obj.hieu.trim()}`);
+        if (obj.van_dung?.trim()) parts.push(`Vận dụng: ${obj.van_dung.trim()}`);
+        if (parts.length > 0) {
+          fallbackReqByLesson.set(normalizeMatchKey(l.name), parts.join(" | "));
+        }
+      }
+    });
+  });
+
+  const grouped = new Map<string, CompactExamLessonSpec>();
+
+  for (const m of manifest) {
+    const key = normalizeMatchKey(m.lessonName);
+    let item = grouped.get(key);
+    if (!item) {
+      const reqText =
+        reqByLesson.get(key) ||
+        fallbackReqByLesson.get(key) ||
+        m.specRequirement ||
+        "";
+      item = {
+        tenBai: m.lessonName,
+        yeuCauCanDat: reqText,
+        danhSachCauHoiCanTao: [],
+      };
+      grouped.set(key, item);
+    }
+    item.danhSachCauHoiCanTao.push({
+      cau: m.num,
+      dang: typeShortMap[m.type] || m.type,
+      mucDo: m.levelCode,
+      diem: m.score,
+    });
+  }
+
+  return Array.from(grouped.values());
+}
+
+export interface CompactMatrixLessonRow {
+  chuDe: string;
+  tenBai: string;
+  phanBoCauHoi: Record<string, Record<string, string[]>>;
+}
+
+export function buildCompactMatrixForSpecsPrompt(
+  matrixHtml: string,
+  data: InputData
+): CompactMatrixLessonRow[] {
+  const $ = cheerio.load(matrixHtml || "");
+  const table = $("table").first();
+  if (table.length === 0) return [];
+
+  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
+  const mRows = parseMatrixStructuredRows($, table, activeTypes);
+
+  return mRows.map((row) => {
+    const phanBoCauHoi: Record<string, Record<string, string[]>> = {};
+    for (const activeT of activeTypes) {
+      const levelMap: Record<string, string[]> = {};
+      for (const lvl of LEVEL_ORDER) {
+        const codes = row.slotCodes[activeT.key][lvl.level];
+        if (codes && codes.length > 0) {
+          levelMap[lvl.levelCode] = codes;
+        }
+      }
+      if (Object.keys(levelMap).length > 0) {
+        phanBoCauHoi[activeT.shortName] = levelMap;
+      }
+    }
+    return {
+      chuDe: row.topicName,
+      tenBai: row.lessonName,
+      phanBoCauHoi,
+    };
+  });
 }
 
 function generateBalancedLetters(n: number): ("A" | "B" | "C" | "D")[] {
@@ -1726,7 +1856,7 @@ function syncExamLevelTagsAndStudentGrid(
       break;
     }
 
-    const qMatch = text.match(/^(?:Câu|C)\s*(\d+)(?:\s*[\.\:\(]|\s*$)/i);
+    const qMatch = text.match(/^(?:Câu|C)\s*(\d+)\s*\*?(?:\s*[\.\:\(]|\s*$)/i);
     if (!qMatch) continue;
     const qNum = parseInt(qMatch[1], 10);
     foundQuestionNums.add(qNum);
@@ -1831,11 +1961,562 @@ function normalizeExamSectionRomanNumerals(
   }
 }
 
+function updateQuestionRangePhraseInHtml(
+  html: string,
+  startQ: number,
+  endQ: number
+): string {
+  if (!html || endQ < startQ) return html;
+  return html.replace(
+    /(từ\s+câu\s+)\d+(\s*(?:đến(?:\s+câu)?|\-|–)\s*(?:câu\s*)?)\d+/gi,
+    (_m, p1, p2) => `${p1}${startQ}${p2}${endQ}`
+  );
+}
+
+function replaceLeadingQuestionNumberInEl(
+  el: Element,
+  newNumber: number
+): void {
+  const textNodes: Array<{ data: string; type: string }> = [];
+  const collectTextNodes = (node: Element) => {
+    for (const child of node.children || []) {
+      if (child.type === "text") {
+        textNodes.push(child as unknown as { data: string; type: string });
+      } else if (child.type === "tag") {
+        collectTextNodes(child as Element);
+      }
+    }
+  };
+  collectTextNodes(el);
+
+  for (const tNode of textNodes) {
+    const val = tNode.data || "";
+    if (/Câu\s*\d+\s*\*?/i.test(val)) {
+      tNode.data = val.replace(/Câu\s*\d+\s*\*?/i, `Câu ${newNumber}`);
+      return;
+    }
+  }
+
+  for (let i = 0; i < textNodes.length; i++) {
+    const a = textNodes[i].data || "";
+    if (!/Câu\s*$/i.test(a)) continue;
+    let j = i + 1;
+    let hadInterveningSpace = /\s$/.test(a);
+    while (j < textNodes.length && /^\s*$/.test(textNodes[j].data || "")) {
+      if ((textNodes[j].data || "").length > 0) hadInterveningSpace = true;
+      j++;
+    }
+    if (j < textNodes.length) {
+      const b = textNodes[j].data || "";
+      if (/^\s*\d+\s*\*?/.test(b)) {
+        textNodes[j].data = b.replace(
+          /^\s*\d+\s*\*?/,
+          hadInterveningSpace ? `${newNumber}` : ` ${newNumber}`
+        );
+        return;
+      }
+    }
+  }
+}
+
+/**
+ * Enforces one single continuous globalQuestionIndex (1 -> N) across all sections of the
+ * Exam body (PHẦN I -> PHẦN II -> PHẦN III -> PHẦN IV -> PHẦN V), synchronizes every section's
+ * range instruction ("từ câu X đến câu Y"), and syncs shifted numbers inside HƯỚNG DẪN CHẤM.
+ */
+function normalizeGlobalQuestionNumbering($: cheerio.CheerioAPI): void {
+  const bodyRoot = $("body").length > 0 ? $("body").first() : $.root();
+  const leafNodes: Element[] = [];
+  let reachedKey = false;
+  let keyStartEl: Element | null = null;
+
+  const collectExamLeafBlocks = (parent: Element) => {
+    for (const child of $(parent).children().toArray()) {
+      const tag = child.tagName?.toLowerCase();
+      if (!tag) continue;
+      if (tag === "style" || tag === "script" || tag === "table") continue;
+      const $child = $(child);
+      const txt = $child.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+
+      if (!reachedKey && /^HƯỚNG DẪN CHẤM/i.test(txt) && txt.length < 180) {
+        reachedKey = true;
+        keyStartEl = child;
+        return;
+      }
+      if (reachedKey) return;
+
+      if (
+        tag === "div" &&
+        !$child.hasClass("exam-header-block") &&
+        !$child.hasClass("omr-header-block") &&
+        !$child.hasClass("omr-tf-list") &&
+        $child.children("h1, h2, h3, h4, p, div, table").length > 0
+      ) {
+        collectExamLeafBlocks(child);
+        continue;
+      }
+      leafNodes.push(child);
+    }
+  };
+
+  if (bodyRoot.length > 0) {
+    collectExamLeafBlocks(bodyRoot[0] as Element);
+  }
+
+  let globalQuestionIndex = 1;
+  let activeSection: {
+    kind: QuestionTypeKey | "other";
+    headingEl: Element | null;
+    introEls: Element[];
+    startQ: number | null;
+    endQ: number | null;
+    origToNew: Array<{ orig: number; next: number }>;
+  } | null = null;
+
+  const sectionMaps: Array<{
+    kind: QuestionTypeKey | "other";
+    origToNew: Array<{ orig: number; next: number }>;
+  }> = [];
+
+  const flushSection = () => {
+    if (!activeSection) return;
+    if (activeSection.startQ !== null && activeSection.endQ !== null) {
+      if (activeSection.headingEl) {
+        const h = $(activeSection.headingEl).html() || "";
+        const updated = updateQuestionRangePhraseInHtml(
+          h,
+          activeSection.startQ,
+          activeSection.endQ
+        );
+        if (updated !== h) $(activeSection.headingEl).html(updated);
+      }
+      for (const introEl of activeSection.introEls) {
+        const h = $(introEl).html() || "";
+        const updated = updateQuestionRangePhraseInHtml(
+          h,
+          activeSection.startQ,
+          activeSection.endQ
+        );
+        if (updated !== h) $(introEl).html(updated);
+      }
+    }
+    sectionMaps.push({
+      kind: activeSection.kind,
+      origToNew: activeSection.origToNew,
+    });
+  };
+
+  for (const el of leafNodes) {
+    const $el = $(el);
+    const txt = $el.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt) continue;
+
+    if (/^(?:PHẦN|Phần)\s+[IVX]+\b/i.test(txt) && txt.length < 220) {
+      flushSection();
+      const inferred = inferQuestionTypeFromLabel(txt) || "other";
+      activeSection = {
+        kind: inferred,
+        headingEl: el,
+        introEls: [],
+        startQ: null,
+        endQ: null,
+        origToNew: [],
+      };
+      continue;
+    }
+
+    const qMatch = txt.match(/^Câu\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s+\S|\s*$)/i);
+    if (qMatch) {
+      const origNum = parseInt(qMatch[1], 10);
+      const assignedNum = globalQuestionIndex++;
+      if (!activeSection) {
+        activeSection = {
+          kind: "other",
+          headingEl: null,
+          introEls: [],
+          startQ: assignedNum,
+          endQ: assignedNum,
+          origToNew: [],
+        };
+      }
+      if (activeSection.startQ === null) activeSection.startQ = assignedNum;
+      activeSection.endQ = assignedNum;
+      activeSection.origToNew.push({ orig: origNum, next: assignedNum });
+
+      replaceLeadingQuestionNumberInEl(el, assignedNum);
+      continue;
+    }
+
+    if (activeSection && activeSection.startQ === null) {
+      activeSection.introEls.push(el);
+    }
+  }
+  flushSection();
+
+  // Sync shifted numbers inside HƯỚNG DẪN CHẤM if any section's numbering shifted
+  const hasAnyShift = sectionMaps.some((s) =>
+    s.origToNew.some((pair) => pair.orig !== pair.next)
+  );
+  if (hasAnyShift && keyStartEl) {
+    let keySectionKind: QuestionTypeKey | "other" | null = null;
+    let keySeqCursor = 0;
+
+    let cursor = $(keyStartEl).next();
+    while (cursor.length > 0) {
+      const cTxt = cursor.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+      if (/^(?:PHẦN|Phần)\s+[IVX]+\b/i.test(cTxt) && cTxt.length < 220) {
+        keySectionKind = inferQuestionTypeFromLabel(cTxt) || "other";
+        keySeqCursor = 0;
+        cursor = cursor.next();
+        continue;
+      }
+
+      const secMap = sectionMaps.find((s) => s.kind === keySectionKind);
+      if (secMap && secMap.origToNew.length > 0) {
+        if (cursor.is("table") && keySectionKind === "type1") {
+          const rows = cursor.find("tr").toArray();
+          for (let r = 0; r + 1 < rows.length; r += 2) {
+            const topCells = $(rows[r]).children("td, th").toArray();
+            if (/^câu$/i.test($(topCells[0]).text().trim())) {
+              for (let c = 1; c < topCells.length; c++) {
+                const pair = secMap.origToNew[c - 1];
+                if (pair) $(topCells[c]).text(String(pair.next));
+              }
+            }
+          }
+        } else if (cursor.is("table")) {
+          // Handle summary / rubric tables whose first column cells start with "Câu X"
+          const rows = cursor.find("tr").toArray();
+          for (const tr of rows) {
+            const firstCell = $(tr).children("td, th").first();
+            const cellTxt = firstCell.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+            if (/^Câu\s*\d+/i.test(cellTxt)) {
+              const pair = secMap.origToNew[keySeqCursor];
+              if (pair && firstCell[0]) {
+                replaceLeadingQuestionNumberInEl(firstCell[0], pair.next);
+                keySeqCursor++;
+              }
+            }
+          }
+        } else if (/^Câu\s*\d+/i.test(cTxt) && cursor[0]) {
+          const pair = secMap.origToNew[keySeqCursor];
+          if (pair) {
+            replaceLeadingQuestionNumberInEl(cursor[0], pair.next);
+            keySeqCursor++;
+          }
+        }
+      }
+      cursor = cursor.next();
+    }
+  }
+}
+
+export interface TrueFalseRatioIssue {
+  qNum: number;
+  dungCount: number;
+  saiCount: number;
+  answeredCount: number;
+}
+
+export interface TrueFalseValidationResult {
+  valid: boolean;
+  checkedCount: number;
+  invalidQuestions: TrueFalseRatioIssue[];
+}
+
+export function validateTrueFalseDistribution(
+  $: cheerio.CheerioAPI
+): TrueFalseValidationResult {
+  const bodyRoot = $("body").length > 0 ? $("body").first() : $.root();
+  const examNodes: Element[] = [];
+  const keyNodes: Element[] = [];
+  let reachedKey = false;
+
+  const collectNodes = (parent: Element) => {
+    for (const child of $(parent).children().toArray()) {
+      const tag = child.tagName?.toLowerCase();
+      if (!tag || tag === "style" || tag === "script") continue;
+      const $child = $(child);
+      const txt = $child.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+      if (!reachedKey && /^HƯỚNG DẪN CHẤM/i.test(txt) && txt.length < 180) {
+        reachedKey = true;
+        keyNodes.push(child);
+        continue;
+      }
+      if (
+        tag === "div" &&
+        !$child.hasClass("exam-header-block") &&
+        !$child.hasClass("omr-header-block") &&
+        !$child.hasClass("omr-tf-list") &&
+        $child.children("h1, h2, h3, h4, p, div, table").length > 0
+      ) {
+        collectNodes(child);
+        continue;
+      }
+      if (reachedKey) keyNodes.push(child);
+      else examNodes.push(child);
+    }
+  };
+
+  if (bodyRoot.length > 0) {
+    collectNodes(bodyRoot[0] as Element);
+  }
+
+  const tfOrderedQNums: number[] = [];
+  let examKind: QuestionTypeKey | "other" | null = null;
+  for (const el of examNodes) {
+    const tag = el.tagName?.toLowerCase();
+    if (tag === "table") continue;
+    const txt = $(el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (/^(?:PHẦN|Phần)\s+[IVX0-9]+/i.test(txt)) {
+      examKind = inferQuestionTypeFromLabel(txt) || "other";
+      continue;
+    }
+    if (examKind === "type2") {
+      const qm = txt.match(/^(?:Câu|C)\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s+\S|\s*$)/i);
+      if (qm) tfOrderedQNums.push(parseInt(qm[1], 10));
+    }
+  }
+
+  const tfMap = new Map<number, Partial<Record<"a" | "b" | "c" | "d", "Đ" | "S">>>();
+  const tfKeys = ["a", "b", "c", "d"] as const;
+  let keyKind: QuestionTypeKey | "other" | null = null;
+  let lastSeenQNum: number | null = null;
+  let tfSeqIdx = 0;
+
+  const parseTfToken = (raw: string): "Đ" | "S" | null => {
+    const t = raw.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toUpperCase();
+    if (!t) return null;
+    if (t === "Đ" || t === "D" || t.startsWith("ĐÚNG") || t === "TRUE") return "Đ";
+    if (t === "S" || t.startsWith("SAI") || t === "FALSE") return "S";
+    return null;
+  };
+
+  const TF_PAIR_REGEX =
+    /(?<![a-zA-ZÀ-ỹ0-9_])([a-d])\s*[\)\.\:\-–]\s*(Đúng|Sai|True|False|Đ|S)(?![a-zA-ZÀ-ỹ0-9_])/gi;
+
+  for (const el of keyNodes) {
+    const tag = el.tagName?.toLowerCase();
+    const txt = $(el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+
+    if (/^(?:PHẦN|Phần)\s+[IVX0-9]+/i.test(txt)) {
+      keyKind = inferQuestionTypeFromLabel(txt) || "other";
+      lastSeenQNum = null;
+      continue;
+    }
+    if (keyKind !== "type2") continue;
+
+    if (tag !== "table") {
+      const qm = txt.match(/Câu\s*(\d+)/i);
+      if (qm) lastSeenQNum = parseInt(qm[1], 10);
+      const pairs = Array.from(txt.matchAll(TF_PAIR_REGEX));
+      if (pairs.length >= 1) {
+        const targetQ = lastSeenQNum ?? tfOrderedQNums[tfSeqIdx] ?? null;
+        if (targetQ !== null) {
+          const existing = tfMap.get(targetQ);
+          const isNew = !existing;
+          const entry = existing || {};
+          for (const pm of pairs) {
+            const val = parseTfToken(pm[2]);
+            if (val) entry[pm[1].toLowerCase() as "a" | "b" | "c" | "d"] = val;
+          }
+          tfMap.set(targetQ, entry);
+          if (isNew) tfSeqIdx++;
+          if (Object.keys(entry).length >= 4 || entry.d !== undefined) {
+            lastSeenQNum = null;
+          }
+        }
+      }
+      continue;
+    }
+
+    const rows = $(el).find("tr").toArray().filter((tr) => $(tr).closest("table")[0] === el);
+    if (rows.length < 2) continue;
+
+    let headerRowIdx = 0;
+    for (let ri = 0; ri < Math.min(2, rows.length); ri++) {
+      const rCells = $(rows[ri])
+        .children("td, th")
+        .toArray()
+        .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase());
+      if (
+        rCells.length >= 2 &&
+        (/phương\s*án|lệnh\s*hỏi|^ý\b|^câu\b|nội\s*dung/i.test(rCells[0] || "") ||
+          rCells.some((h) => h === "đ" || h.includes("đúng") || h === "s" || h.includes("sai")))
+      ) {
+        headerRowIdx = ri;
+        break;
+      }
+    }
+
+    const firstHeaderTxt = $(rows[0]).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    const hdrQMatch = firstHeaderTxt.match(/Câu\s*(\d+)/i);
+    if (hdrQMatch && headerRowIdx > 0) {
+      lastSeenQNum = parseInt(hdrQMatch[1], 10);
+    }
+
+    const headerCells = $(rows[headerRowIdx])
+      .children("td, th")
+      .toArray()
+      .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim().toLowerCase());
+
+    if (
+      headerCells.length >= 5 &&
+      /câu/i.test(headerCells[0] || "") &&
+      /^(?:ý\s*)?a\b/i.test(headerCells[1] || "")
+    ) {
+      for (const tr of rows.slice(headerRowIdx + 1)) {
+        const cells = $(tr)
+          .children("td, th")
+          .toArray()
+          .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim());
+        const qNum = parseInt((cells[0] || "").replace(/\D+/g, ""), 10);
+        if (Number.isNaN(qNum)) continue;
+        const entry: Partial<Record<"a" | "b" | "c" | "d", "Đ" | "S">> = {};
+        tfKeys.forEach((k, ki) => {
+          const v = parseTfToken(cells[ki + 1] || "");
+          if (v) entry[k] = v;
+        });
+        if (Object.keys(entry).length > 0) {
+          tfMap.set(qNum, entry);
+          tfSeqIdx++;
+        }
+      }
+      lastSeenQNum = null;
+      continue;
+    }
+
+    let parsedCombined = false;
+    for (const tr of rows.slice(headerRowIdx + 1)) {
+      const cells = $(tr)
+        .children("td, th")
+        .toArray()
+        .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim());
+      const rowQMatch = (cells[0] || "").match(/^Câu\s*(\d+)\b/i);
+      const inlinePairs = Array.from(cells.slice(1).join(" ").matchAll(TF_PAIR_REGEX));
+      if (rowQMatch && inlinePairs.length >= 2) {
+        const qNum = parseInt(rowQMatch[1], 10);
+        const entry = tfMap.get(qNum) || {};
+        for (const pm of inlinePairs) {
+          const val = parseTfToken(pm[2]);
+          if (val) entry[pm[1].toLowerCase() as "a" | "b" | "c" | "d"] = val;
+        }
+        if (Object.keys(entry).length > 0) {
+          tfMap.set(qNum, entry);
+          tfSeqIdx++;
+          parsedCombined = true;
+        }
+      }
+    }
+    if (parsedCombined) {
+      lastSeenQNum = null;
+      continue;
+    }
+
+    const dungColIdx = headerCells.findIndex((h) => h === "đ" || h.includes("đúng"));
+    const saiColIdx = headerCells.findIndex((h) => h === "s" || h.includes("sai"));
+    const hasExplicitDsCols = dungColIdx !== -1 && saiColIdx !== -1 && headerCells.length >= 3;
+    let activeQNum = lastSeenQNum ?? tfOrderedQNums[tfSeqIdx] ?? null;
+    let curEntry: Partial<Record<"a" | "b" | "c" | "d", "Đ" | "S">> = {};
+
+    const commit = () => {
+      if (activeQNum !== null && Object.keys(curEntry).length > 0) {
+        tfMap.set(activeQNum, { ...curEntry });
+        tfSeqIdx++;
+      }
+      curEntry = {};
+    };
+
+    const isBlankMark = (s: string) => !s || /^(?:[-–—_\s☐○]+|\[\s*\])$/.test(s);
+    const isExplicitDungMark = (s: string) =>
+      /^(?:x|✓|✔|✔️|☑|☒|✅|●|•|đ|đúng|true|1)$/i.test(s);
+    const isExplicitSaiText = (s: string) => /^(?:sai|false|s|0)$/i.test(s);
+    const isExplicitDungText = (s: string) => /^(?:đ|đúng|true)$/i.test(s);
+
+    rows.slice(headerRowIdx + 1).forEach((tr, ri) => {
+      const cells = $(tr)
+        .children("td, th")
+        .toArray()
+        .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim());
+      const rowTxt = cells.join(" ");
+      const subQMatch = (cells[0] || "").match(/^Câu\s*(\d+)\b/i);
+      if (subQMatch && cells.length <= 2) {
+        commit();
+        activeQNum = parseInt(subQMatch[1], 10);
+        return;
+      }
+      if (/tổng|lưu ý|quy đổi/i.test(rowTxt) && !/^[a-d]\b/i.test(cells[0] || "")) {
+        return;
+      }
+      const mKey = (cells[0] || "").match(/^(?:ý\s*)?([a-d])\b/i);
+      const subKey = (
+        mKey ? mKey[1].toLowerCase() : tfKeys[Object.keys(curEntry).length] ?? tfKeys[ri]
+      ) as "a" | "b" | "c" | "d" | undefined;
+      if (!subKey || !tfKeys.includes(subKey)) return;
+
+      if (hasExplicitDsCols) {
+        const dMark = cells[dungColIdx] || "";
+        const sMark = cells[saiColIdx] || "";
+        const dEmpty = isBlankMark(dMark);
+        const sEmpty = isBlankMark(sMark);
+        if (isExplicitSaiText(dMark) && sEmpty) curEntry[subKey] = "S";
+        else if (isExplicitDungText(sMark) && dEmpty) curEntry[subKey] = "Đ";
+        else if (!dEmpty && sEmpty) curEntry[subKey] = "Đ";
+        else if (!sEmpty && dEmpty) curEntry[subKey] = "S";
+        else if (isExplicitDungMark(dMark) && !isExplicitDungMark(sMark)) curEntry[subKey] = "Đ";
+        else if (isExplicitDungMark(sMark) && !isExplicitDungMark(dMark)) curEntry[subKey] = "S";
+      } else if (cells.length >= 2) {
+        for (let ci = 1; ci < cells.length; ci++) {
+          const v = parseTfToken(cells[ci] || "");
+          if (v) {
+            curEntry[subKey] = v;
+            break;
+          }
+        }
+      }
+    });
+    commit();
+    lastSeenQNum = null;
+  }
+
+  const invalidQuestions: TrueFalseRatioIssue[] = [];
+  for (const [qNum, entry] of tfMap.entries()) {
+    const vals = tfKeys.map((k) => entry[k]).filter((v): v is "Đ" | "S" => v === "Đ" || v === "S");
+    const dungCount = vals.filter((v) => v === "Đ").length;
+    const saiCount = vals.filter((v) => v === "S").length;
+    if (vals.length >= 2 && (dungCount === 0 || saiCount === 0)) {
+      invalidQuestions.push({
+        qNum,
+        dungCount,
+        saiCount,
+        answeredCount: vals.length,
+      });
+    }
+  }
+
+  return {
+    valid: invalidQuestions.length === 0,
+    checkedCount: tfMap.size,
+    invalidQuestions,
+  };
+}
+
+export function validateTrueFalseDistributionInHtml(
+  examHtml: string
+): TrueFalseValidationResult {
+  const $ = cheerio.load(examHtml || "");
+  return validateTrueFalseDistribution($);
+}
+
 export function postProcessExamHtml(
   examHtml: string,
   specsHtml: string,
   data: InputData
-): { html: string; warnings: string[] } {
+): {
+  html: string;
+  warnings: string[];
+  tfValidation: TrueFalseValidationResult;
+} {
   const $ = cheerio.load(examHtml || "");
   const type1Count =
     (data.questionConfig?.type1?.biet || 0) +
@@ -1847,18 +2528,32 @@ export function postProcessExamHtml(
     normalizeExamHeaderHtml($, data.examType);
   }
 
-  // 2. Balance A/B/C/D correct answers across Part I MCQs & sync answer key table
-  rebalancePart1McqHtml($, type1Count);
-
-  // 3. Normalize dynamic PHẦN I..N headings for active question types (Exam & Answer Key)
+  // 2. Normalize dynamic PHẦN I..N headings for active question types (Exam & Answer Key)
   normalizeExamSectionRomanNumerals($, data.questionConfig);
 
-  // 4. Verify & synchronize (Level - Bài Y) tags and student grid against Specs/Matrix manifest
+  // 3. Enforce single continuous globalQuestionIndex (1..N) across all sections & range labels
+  normalizeGlobalQuestionNumbering($);
+
+  // 4. Balance A/B/C/D correct answers across Part I MCQs & sync answer key table
+  rebalancePart1McqHtml($, type1Count);
+
+  // 5. Verify & synchronize (Level - Bài Y) tags and student grid against Specs/Matrix manifest
   const manifest = extractSpecsManifest(specsHtml, data);
   const warnings = syncExamLevelTagsAndStudentGrid($, manifest, data);
+
+  // 6. Post-validate True/False proposition distribution (must have >=1 Đúng and >=1 Sai; forbid 4-0 or 0-4)
+  const tfValidation = validateTrueFalseDistribution($);
+  if (!tfValidation.valid) {
+    tfValidation.invalidQuestions.forEach((issue) => {
+      warnings.push(
+        `Câu Đúng/Sai số ${issue.qNum} vi phạm quy tắc tỷ lệ (${issue.dungCount} Đúng - ${issue.saiCount} Sai; bắt buộc phải có ít nhất 1 Đúng và 1 Sai).`
+      );
+    });
+  }
 
   return {
     html: $.html(),
     warnings,
+    tfValidation,
   };
 }

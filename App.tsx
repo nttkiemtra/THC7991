@@ -15,7 +15,6 @@ import {
 import StepIndicator from "./components/StepIndicator";
 import Button from "./components/Button";
 import MarkdownView, {
-  preprocessScratchMarkdown,
   normalizeLandscapeTableHtml,
   buildLandscapeColgroupHtml,
 } from "./components/MarkdownView";
@@ -28,7 +27,10 @@ import {
   buildExcelColumnWidths,
   getDefaultVisualConfig,
 } from "./utils/documentFormatConfig";
-import { applyExamAnswerFormat } from "./utils/examFormatTransformer";
+import {
+  applyExamAnswerFormat,
+  toggleAnswerReviewHighlightingOnHtml,
+} from "./utils/examFormatTransformer";
 import {
   buildMultiCodeAnswerKeyExcelBlob,
   buildMultiCodeAnswerKeyHtml,
@@ -41,11 +43,6 @@ import {
   getActiveQuestionTypes,
   QUESTION_TYPE_META,
 } from "./utils/questionTypeUtils";
-import {
-  LEGACY_SCRATCH_FENCE_REGEX,
-  SCRATCH_TAG_REGEX,
-  scratchCodeToPngBuffer,
-} from "./utils/scratchblocksHelper";
 import HelpModal from "./components/HelpModal";
 import SettingsModal from "./components/SettingsModal";
 import QuestionBankModal from "./components/QuestionBankModal";
@@ -57,12 +54,20 @@ import GeneralInfoSection, {
 import {
   AI_MODE_OPTIONS,
   DEFAULT_AI_MODE,
+  formatModelDisplayName,
   normalizeAIMode,
+  getModeShortLabel,
+  getValidModels,
+  getActiveModelStatus,
+  resolveModelRoutingPlan,
+  subscribeActiveModelStatus,
   generateStep1Matrix,
   generateStep2Specs,
   generateStep3Exam,
   extractInfoFromDocuments,
   convertMatrixFileToHtml,
+  type ActiveModelStatus,
+  type ValidModelCatalog,
 } from "./services/geminiService";
 import {
   ArrowRight,
@@ -658,7 +663,10 @@ const SAMPLE_SPECS_HTML = `<table border="1" style="border-collapse:collapse; wi
   </tbody>
 </table>`;
 
-const LoadingOverlay: React.FC<{ message: string }> = ({ message }) => (
+const LoadingOverlay: React.FC<{
+  message: string;
+  modelStatusText?: string;
+}> = ({ message, modelStatusText }) => (
   <motion.div
     initial={{ opacity: 0 }}
     animate={{ opacity: 1 }}
@@ -728,12 +736,14 @@ const LoadingOverlay: React.FC<{ message: string }> = ({ message }) => (
           </span>
         </div>
 
-        <div className="mt-6 pt-6 border-t border-slate-100 flex items-center justify-between">
-          <div className="flex items-center gap-1.5 text-slate-400">
-            <Zap className="w-3.5 h-3.5" />
-            <span className="text-[10px] font-bold uppercase">Pháp sư AI</span>
+        <div className="mt-6 pt-6 border-t border-slate-100 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-slate-400 truncate">
+            <Zap className="w-3.5 h-3.5 flex-shrink-0" />
+            <span className="text-[11px] font-medium truncate">
+              {modelStatusText || "Pháp sư AI"}
+            </span>
           </div>
-          <div className="text-[10px] font-bold text-slate-400 uppercase">
+          <div className="text-[10px] font-bold text-slate-400 uppercase flex-shrink-0">
             Đang xử lý
           </div>
         </div>
@@ -756,6 +766,39 @@ const App: React.FC = () => {
   // -- AI Model Settings State --
   const [aiModel, setAiModel] = useState<string>(DEFAULT_AI_MODE);
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
+  const [validModelCatalog, setValidModelCatalog] =
+    useState<ValidModelCatalog | null>(null);
+  const [activeModelStatus, setActiveModelStatus] = useState<ActiveModelStatus>(
+    () => getActiveModelStatus()
+  );
+
+  useEffect(() => {
+    const unsubscribe = subscribeActiveModelStatus(setActiveModelStatus);
+    getValidModels()
+      .then(setValidModelCatalog)
+      .catch(() => {});
+    return unsubscribe;
+  }, []);
+
+  const displayedModelStatus = React.useMemo<ActiveModelStatus>(() => {
+    if (activeModelStatus.isRunning) return activeModelStatus;
+    const taskForStep =
+      currentStep === AppStep.SPECS || currentStep === AppStep.EXAM
+        ? "exam"
+        : currentStep === AppStep.MATRIX
+          ? "specs"
+          : "matrix";
+    const plan = resolveModelRoutingPlan(aiModel, taskForStep, validModelCatalog);
+    const predictedModel = plan.primaryModels[0] || activeModelStatus.model;
+    return {
+      model: predictedModel,
+      modelDisplayName: formatModelDisplayName(predictedModel),
+      thinkingLevel: plan.thinkingLevel,
+      thinkingLabel: plan.thinkingLabel,
+      modeLabel: getModeShortLabel(aiModel),
+      isRunning: false,
+    };
+  }, [activeModelStatus, aiModel, currentStep, validModelCatalog]);
 
   // -- Saved Exams State --
   const [savedExams, setSavedExams] = useState<SavedExam[]>([]);
@@ -876,6 +919,7 @@ const App: React.FC = () => {
   const [previewExamViewMode, setPreviewExamViewMode] = useState<"exam" | "multi-key">("exam");
   const [shuffleSeed, setShuffleSeed] = useState<number>(0);
   const [step4CodesDraft, setStep4CodesDraft] = useState<string>("101");
+  const [reviewHighlightEnabled, setReviewHighlightEnabled] = useState<boolean>(true);
 
   // -- Exam & AI Configuration States --
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
@@ -1298,6 +1342,7 @@ const App: React.FC = () => {
       grade: inputData.grade,
       examType: inputData.examType,
       duration: inputData.duration,
+      questionConfig: inputData.questionConfig,
     });
   }, [
     shuffledExamBundle,
@@ -1305,6 +1350,7 @@ const App: React.FC = () => {
     inputData.grade,
     inputData.examType,
     inputData.duration,
+    inputData.questionConfig,
   ]);
 
   const displayedExamHtml = useMemo(() => {
@@ -1328,6 +1374,7 @@ const App: React.FC = () => {
         duration: inputData.duration,
         examCode: codeForHeader,
         hideLevelTags: inputData.hideLevelTagsOnExam !== false,
+        highlightAnswersForReview: reviewHighlightEnabled,
       },
     );
   }, [
@@ -1343,6 +1390,7 @@ const App: React.FC = () => {
     inputData.duration,
     inputData.examCode,
     inputData.hideLevelTagsOnExam,
+    reviewHighlightEnabled,
   ]);
 
   // --- Handlers ---
@@ -2123,12 +2171,33 @@ const App: React.FC = () => {
     if (currentStep > 0) setCurrentStep(currentStep - 1);
   };
 
+  const handleToggleReviewHighlight = (nextEnabled?: boolean) => {
+    const target =
+      typeof nextEnabled === "boolean" ? nextEnabled : !reviewHighlightEnabled;
+    setReviewHighlightEnabled(target);
+    if (isEditing && currentStep === AppStep.EXAM) {
+      const currentHtml = editorRef.current
+        ? editorRef.current.innerHTML
+        : editValue;
+      const updated = toggleAnswerReviewHighlightingOnHtml(currentHtml, target);
+      if (editorRef.current) {
+        editorRef.current.innerHTML = updated;
+      }
+      setEditValue(updated);
+    }
+  };
+
   const handleEdit = (content: string) => {
     let prepared = content;
     if (currentStep === AppStep.MATRIX && content) {
       prepared = enforceLandscapeWordTableLayout(content, "matrix");
     } else if (currentStep === AppStep.SPECS && content) {
       prepared = enforceLandscapeWordTableLayout(content, "specs");
+    } else if (currentStep === AppStep.EXAM && content) {
+      prepared = toggleAnswerReviewHighlightingOnHtml(
+        content,
+        reviewHighlightEnabled,
+      );
     }
     setEditValue(prepared);
     setIsEditing(true);
@@ -2196,7 +2265,11 @@ const App: React.FC = () => {
       }));
       setCompletedSteps(2);
     } else if (currentStep === AppStep.EXAM) {
-      setGenState((prev) => ({ ...prev, exam: contentToSave }));
+      const canonicalExamHtml = toggleAnswerReviewHighlightingOnHtml(
+        contentToSave,
+        false,
+      );
+      setGenState((prev) => ({ ...prev, exam: canonicalExamHtml }));
     }
     setIsEditing(false);
   };
@@ -2283,7 +2356,10 @@ const App: React.FC = () => {
   const handleDownloadExcel = (htmlContent: string, fileName: string) => {
     const blob = getExcelBlob(htmlContent);
     if (!blob) {
-      alert("Không tìm thấy bảng dữ liệu để xuất Excel.");
+      setGenState((prev) => ({
+        ...prev,
+        error: "Không tìm thấy bảng dữ liệu để xuất Excel.",
+      }));
       return;
     }
     const url = URL.createObjectURL(blob);
@@ -2296,226 +2372,7 @@ const App: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
-  const replaceScratchWithPngImgTags = async (html: string): Promise<string> => {
-    if (!html) return html;
-    const entries: Array<{ token: string; code: string }> = [];
-    const register = (code: string) => {
-      const token = `__SCRATCH_IMG_TOKEN_${entries.length}__`;
-      entries.push({ token, code });
-      return token;
-    };
 
-    let tokenized = html.replace(SCRATCH_TAG_REGEX, (_m, code) => register(code));
-    tokenized = tokenized.replace(LEGACY_SCRATCH_FENCE_REGEX, (_m, code) => register(code));
-
-    if (entries.length === 0) return html;
-
-    const rendered = await Promise.all(
-      entries.map(async (entry) => {
-        try {
-          const png = await scratchCodeToPngBuffer(entry.code, 2.5, 0.85);
-          return {
-            token: entry.token,
-            html: `<img src="data:image/png;base64,${png.base64}" width="${png.width}" height="${png.height}" alt="Scratch blocks" style="display:inline-block; vertical-align:middle; margin:4pt 2pt; max-width:100%; height:auto;" />`,
-          };
-        } catch {
-          return {
-            token: entry.token,
-            html: `<pre style="background:#f8fafc;border:1px solid #cbd5e1;padding:6pt;font-size:10pt;">${entry.code}</pre>`,
-          };
-        }
-      })
-    );
-
-    let result = tokenized;
-    for (const item of rendered) {
-      result = result.replace(item.token, () => item.html);
-    }
-    return result;
-  };
-
-  const getWordBlob = async (
-    content: string,
-    fileName: string,
-    splitMode: "full" | "exam" | "key" = "full",
-    orientation: "portrait" | "landscape" = "portrait",
-  ) => {
-    let contentToExport =
-      orientation === "portrait"
-        ? applyExamAnswerFormat(content, inputData.examFormat || "direct", {
-            examType: inputData.examType,
-            subject: inputData.subject,
-            duration: inputData.duration,
-            examCode: inputData.examCode,
-          })
-        : content;
-
-    const splitMarker = "HƯỚNG DẪN CHẤM";
-    const splitIndex = contentToExport.indexOf(splitMarker);
-
-    if (splitIndex !== -1) {
-      if (splitMode === "exam") {
-        contentToExport = contentToExport.substring(0, splitIndex);
-      } else if (splitMode === "key") {
-        contentToExport =
-          `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
-          contentToExport.substring(splitIndex + splitMarker.length);
-      }
-    }
-
-    const withScratchImages = await replaceScratchWithPngImgTags(contentToExport);
-
-    // Unwrap full <html> documents so Word doesn't see nested <html> inside WordSection1
-    let processedBody = preprocessScratchMarkdown(withScratchImages);
-    if (/<body[^>]*>/i.test(processedBody)) {
-      const styleBlocks = (processedBody.match(/<style[^>]*>[\s\S]*?<\/style>/gi) || []).join("\n");
-      const bodyMatch = processedBody.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-      if (bodyMatch) {
-        processedBody = `${styleBlocks}${bodyMatch[1]}`;
-      }
-    }
-
-    if (orientation === "landscape") {
-      const kind =
-        fileName.toLowerCase().includes("dac_ta") || fileName.toLowerCase().includes("specs")
-          ? "specs"
-          : "matrix";
-      processedBody = enforceLandscapeWordTableLayout(processedBody, kind);
-    }
-
-    const isLandscape = orientation === "landscape";
-
-    const header = `
-          <html xmlns:o='urn:schemas-microsoft-com:office:office' 
-                xmlns:w='urn:schemas-microsoft-com:office:word' 
-                xmlns='http://www.w3.org/TR/REC-html40'>
-          <head>
-              <meta charset='utf-8'>
-              <title>${fileName}</title>
-              <!--[if gte mso 9]>
-              <xml>
-                <w:WordDocument>
-                  <w:View>Print</w:View>
-                  <w:Zoom>100</w:Zoom>
-                  <w:DoNotOptimizeForBrowser/>
-                </w:WordDocument>
-              </xml>
-              <![endif]-->
-              <style>
-                  @page WordSection1 {
-                      size: ${isLandscape ? `${DOCUMENT_FORMAT_SSOT.landscape.widthMm}mm ${DOCUMENT_FORMAT_SSOT.landscape.heightMm}mm` : `${DOCUMENT_FORMAT_SSOT.portrait.widthMm}mm ${DOCUMENT_FORMAT_SSOT.portrait.heightMm}mm`};
-                      margin: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.paddingCss : `${visualConfig.margins.top}cm ${visualConfig.margins.right}cm ${visualConfig.margins.bottom}cm ${visualConfig.margins.left}cm`};
-                      mso-page-orientation: ${orientation};
-                  }
-                  div.WordSection1 { page: WordSection1; }
-                  body { 
-                      font-family: ${isLandscape ? DOCUMENT_FORMAT_SSOT.typography.fontFamilyCss : visualConfig.fontFamily}; 
-                      font-size: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss : visualConfig.fontSize}; 
-                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight}; 
-                      color: ${DOCUMENT_FORMAT_SSOT.typography.textColorHex};
-                      text-align: justify;
-                      letter-spacing: 0pt;
-                      mso-font-kerning: 0pt;
-                  }
-                  p {
-                      margin-top: 0pt;
-                      margin-bottom: 0pt;
-                      text-align: justify;
-                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight};
-                  }
-                  table { 
-                      border-collapse: collapse; 
-                      border-spacing: 0;
-                      width: 100%; 
-                      ${isLandscape ? `table-layout: fixed; mso-table-layout-alt: fixed; font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss};` : ""}
-                      margin-bottom: 6pt; 
-                      border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss}; 
-                      mso-border-alt: solid windowtext .5pt;
-                      mso-table-lspace: 0pt;
-                      mso-table-rspace: 0pt;
-                      margin-left: auto;
-                      margin-right: auto;
-                  }
-                  td, th { 
-                      border: ${DOCUMENT_FORMAT_SSOT.landscape.borderCss}; 
-                      padding: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.cellPaddingCss : "3pt 5pt"}; 
-                      vertical-align: top; 
-                      mso-border-alt: solid windowtext .5pt;
-                      text-align: justify;
-                      line-height: ${isLandscape ? DOCUMENT_FORMAT_SSOT.landscape.lineHeightCss : visualConfig.lineHeight};
-                      ${isLandscape ? `word-wrap: break-word; overflow-wrap: break-word; white-space: normal; font-size: ${DOCUMENT_FORMAT_SSOT.landscape.fontSizeCss};` : ""}
-                  }
-                  thead tr, tr:first-child {
-                      text-align: center !important;
-                  }
-                  thead th, thead td, tr:first-child th, tr:first-child td {
-                      text-align: center !important;
-                      vertical-align: middle !important;
-                  }
-                  .exam-header-block,
-                  .exam-header-block p,
-                  .exam-header-block td,
-                  .exam-header-block th {
-                      text-align: center !important;
-                  }
-                  table.header-table, table.header-table td:not(.omr-exam-code-cell), table.header-table th, table.header-table p,
-                  table.header-fill-table, table.header-fill-table td,
-                  table.omr-header-table, table.omr-header-table td,
-                  table.omr-candidate-table, table.omr-candidate-table td:not(.omr-exam-code-cell) { 
-                      border: none !important; 
-                      mso-border-alt: none !important; 
-                      text-align: left !important;
-                  }
-                  table.omr-header-table td {
-                      text-align: center !important;
-                  }
-                  td.omr-exam-code-cell {
-                      border: 1.5pt solid #000 !important;
-                      mso-border-alt: solid #000 1.5pt !important;
-                      text-align: center !important;
-                      vertical-align: middle !important;
-                      padding: 4pt 8pt !important;
-                      font-weight: bold !important;
-                  }
-                  table.student-answer-grid {
-                      table-layout: fixed !important;
-                      mso-table-layout-alt: fixed !important;
-                      width: 100% !important;
-                  }
-                  table.student-answer-grid th, table.student-answer-grid td {
-                      text-align: center !important;
-                      vertical-align: middle !important;
-                      padding: 4pt 2pt !important;
-                      white-space: nowrap !important;
-                  }
-                  table.student-answer-grid th:first-child, table.student-answer-grid td:first-child {
-                      width: 14% !important;
-                      font-weight: bold !important;
-                  }
-                  table.header-fill-table td.header-dotted-cell {
-                      border: none !important;
-                      mso-border-alt: none !important;
-                      border-bottom: 1pt dotted #000 !important;
-                      mso-border-bottom-alt: dotted #000 .75pt !important;
-                      padding: 2pt 0 !important;
-                  }
-                  h1, h2, h3, h4, h5, h6, .exam-title { 
-                      text-align: center !important; 
-                      margin: 8pt 0; 
-                      font-weight: bold !important; 
-                      text-transform: uppercase; 
-                  }
-                  img { max-width: 100%; height: auto; }
-              </style>
-          </head>
-          <body>
-              <div class="WordSection1">
-      `;
-    const footer = "</div></body></html>";
-    const sourceHTML = header + processedBody + footer;
-
-    return new Blob(["\ufeff", sourceHTML], { type: "application/msword;charset=utf-8" });
-  };
 
   const handleExportWord = async (
     content: string,
@@ -2525,6 +2382,7 @@ const App: React.FC = () => {
       examCode?: string;
       skipFormatTransform?: boolean;
       hideLevelTags?: boolean;
+      highlightAnswersForReview?: boolean;
     },
   ) => {
     const orientation =
@@ -2538,6 +2396,12 @@ const App: React.FC = () => {
         resolvedExamCodes[0] ||
         inputData.examCode ||
         "101";
+      const effectiveHighlight =
+        splitMode === "exam"
+          ? false
+          : overrideOptions?.highlightAnswersForReview !== undefined
+            ? overrideOptions.highlightAnswersForReview
+            : reviewHighlightEnabled;
       const formatOptions = {
         examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
         examType: inputData.examType,
@@ -2548,6 +2412,7 @@ const App: React.FC = () => {
           overrideOptions?.hideLevelTags !== undefined
             ? overrideOptions.hideLevelTags
             : inputData.hideLevelTagsOnExam !== false,
+        highlightAnswersForReview: effectiveHighlight,
         skipFormatTransform: Boolean(overrideOptions?.skipFormatTransform),
         visualConfig,
       };
@@ -2569,7 +2434,10 @@ const App: React.FC = () => {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      alert("Lỗi khi xuất file Word: " + (e?.message || String(e)));
+      setGenState((prev) => ({
+        ...prev,
+        error: "Lỗi khi xuất file Word: " + (e?.message || String(e)),
+      }));
     }
   };
 
@@ -2580,6 +2448,7 @@ const App: React.FC = () => {
       grade: inputData.grade,
       examType: inputData.examType,
       duration: inputData.duration,
+      questionConfig: inputData.questionConfig,
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -2625,7 +2494,8 @@ const App: React.FC = () => {
       folder.file("02_Bang_dac_ta.docx", specsWord);
 
       // 3. Real .docx Exam & Answer Key files (supports 1 to 8 shuffled exam codes!)
-      const examContent = getLiveStepContent(AppStep.EXAM) || editValue;
+      const rawExamContent = getLiveStepContent(AppStep.EXAM) || editValue;
+      const examContent = toggleAnswerReviewHighlightingOnHtml(rawExamContent, false);
       const exportBundle = generateShuffledExamVariants(examContent, {
         examCodes: resolvedExamCodes,
         shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
@@ -2642,7 +2512,7 @@ const App: React.FC = () => {
       };
 
       if (exportBundle.variants.length > 1) {
-        // Export a separate .docx file for EACH shuffled exam code (student exam only)
+        // Export a separate .docx file for EACH shuffled exam code (student exam only -> ALWAYS black #000000)
         for (const variant of exportBundle.variants) {
           const safeCode = variant.code.replace(/[^A-Za-z0-9_-]/g, "");
           const examDocx = await exportExamHtmlToDocxBlob(
@@ -2652,6 +2522,7 @@ const App: React.FC = () => {
             {
               ...baseFormatOptions,
               examCode: variant.code,
+              highlightAnswersForReview: false,
             },
           );
           folder.file(`03_De_thi_Ma_${safeCode}.docx`, examDocx);
@@ -2663,6 +2534,7 @@ const App: React.FC = () => {
           grade: inputData.grade,
           examType: inputData.examType,
           duration: inputData.duration,
+          questionConfig: inputData.questionConfig,
         });
         const combinedKeyDocx = await exportExamHtmlToDocxBlob(
           combinedKeyHtml,
@@ -2680,18 +2552,22 @@ const App: React.FC = () => {
           grade: inputData.grade,
           examType: inputData.examType,
           duration: inputData.duration,
+          questionConfig: inputData.questionConfig,
         });
         folder.file("04_Bang_Dap_An_Cac_Ma_De.xlsx", combinedKeyExcel);
       } else {
         const singleCode = resolvedExamCodes[0] || inputData.examCode || "101";
         const safeCode = singleCode.replace(/[^A-Za-z0-9_-]/g, "");
-        const singleOpts = { ...baseFormatOptions, examCode: singleCode };
 
         const wordExam = await exportExamHtmlToDocxBlob(
           examContent,
           `03_De_thi_Ma_${safeCode}`,
           "exam",
-          singleOpts,
+          {
+            ...baseFormatOptions,
+            examCode: singleCode,
+            highlightAnswersForReview: false,
+          },
         );
         folder.file(`03_De_thi_Ma_${safeCode}.docx`, wordExam);
 
@@ -2699,7 +2575,11 @@ const App: React.FC = () => {
           examContent,
           "04_Huong_dan_cham",
           "key",
-          singleOpts,
+          {
+            ...baseFormatOptions,
+            examCode: singleCode,
+            highlightAnswersForReview: false,
+          },
         );
         folder.file("04_Huong_dan_cham.docx", wordKey);
 
@@ -2707,7 +2587,11 @@ const App: React.FC = () => {
           examContent,
           `05_De_thi_va_Dap_an_Ma_${safeCode}`,
           "full",
-          singleOpts,
+          {
+            ...baseFormatOptions,
+            examCode: singleCode,
+            highlightAnswersForReview: reviewHighlightEnabled,
+          },
         );
         folder.file(`05_De_thi_va_Dap_an_Ma_${safeCode}.docx`, wordFull);
       }
@@ -2722,7 +2606,10 @@ const App: React.FC = () => {
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
     } catch (e: any) {
-      alert("Lỗi khi tạo file Zip: " + e.message);
+      setGenState((prev) => ({
+        ...prev,
+        error: "Lỗi khi tạo file Zip: " + (e?.message || String(e)),
+      }));
     } finally {
       setGenState((prev) => ({ ...prev, isLoading: false }));
     }
@@ -2826,7 +2713,11 @@ const App: React.FC = () => {
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900">
       <AnimatePresence mode="wait">
         {isAnalyzingFile && (
-          <LoadingOverlay key="analyzing" message="Đang xử lý tài liệu..." />
+          <LoadingOverlay
+            key="analyzing"
+            message="Đang xử lý tài liệu..."
+            modelStatusText={`Đang chạy: ${displayedModelStatus.modelDisplayName} (${displayedModelStatus.thinkingLabel})`}
+          />
         )}
         {genState.isLoading && (
           <LoadingOverlay
@@ -2842,6 +2733,7 @@ const App: React.FC = () => {
                       ? "Đang soạn lại Đề thi..."
                       : "Đang xử lý..."
             }
+            modelStatusText={`Đang chạy: ${displayedModelStatus.modelDisplayName} (${displayedModelStatus.thinkingLabel})`}
           />
         )}
       </AnimatePresence>
@@ -3191,6 +3083,17 @@ const App: React.FC = () => {
       <main
         className={`flex-1 ${currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS ? "max-w-[98%]" : "max-w-7xl"} mx-auto w-full px-4 pb-12`}
       >
+        {/* Compact AI Model Status Line */}
+        <div className="pt-3 mb-2 flex items-center justify-end text-xs text-slate-500">
+          <span>
+            {displayedModelStatus.isRunning ? "Đang chạy: " : "Model AI: "}
+            <strong className="text-slate-700 font-semibold">
+              {displayedModelStatus.modelDisplayName}
+            </strong>{" "}
+            <span>({displayedModelStatus.thinkingLabel})</span>
+          </span>
+        </div>
+
         {/* Progress Bar */}
         <div className="mb-6 h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
           <div
@@ -4389,7 +4292,7 @@ const App: React.FC = () => {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     {previewExamViewMode === "exam" &&
                       activeExamVariant &&
                       activeExamVariant.stats.mcqCount > 0 && (
@@ -4404,6 +4307,31 @@ const App: React.FC = () => {
                           <span>D:{activeExamVariant.stats.mcqDistribution.D}</span>
                         </span>
                       )}
+                    {previewExamViewMode === "exam" && (
+                      <button
+                        type="button"
+                        onClick={() => handleToggleReviewHighlight()}
+                        aria-pressed={reviewHighlightEnabled}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer border ${
+                          reviewHighlightEnabled
+                            ? "bg-red-50 text-red-700 border-red-300 shadow-xs hover:bg-red-100"
+                            : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                        }`}
+                        title="Bật/tắt tô màu đáp án đúng trực tiếp trên đề (TN/Đúng: Đỏ; Ghép nối: 4 màu theo cặp). File Chỉ Đề thi luôn in đen."
+                      >
+                        <Palette className="w-3.5 h-3.5 shrink-0" />
+                        <span>Tô màu đáp án (Rà soát)</span>
+                        <span
+                          className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold uppercase ${
+                            reviewHighlightEnabled
+                              ? "bg-red-600 text-white"
+                              : "bg-slate-200 text-slate-600"
+                          }`}
+                        >
+                          {reviewHighlightEnabled ? "BẬT" : "TẮT"}
+                        </span>
+                      </button>
+                    )}
                     {resolvedExamCodes.length > 1 && (
                       <button
                         type="button"
@@ -4453,8 +4381,26 @@ const App: React.FC = () => {
                           {isPreviewMobile ? "Điện thoại" : "Máy tính"} (Layout)
                         </span>
                       </div>
-                      <div className="italic text-slate-400">
-                        Nhấp trực tiếp vào văn bản để chỉnh sửa
+                      <div className="flex items-center gap-3">
+                        {currentStep === AppStep.EXAM && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleReviewHighlight()}
+                            aria-pressed={reviewHighlightEnabled}
+                            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer border ${
+                              reviewHighlightEnabled
+                                ? "bg-red-50 text-red-700 border-red-300"
+                                : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                            }`}
+                            title="Bật/tắt tô màu đáp án đúng khi rà soát chỉnh sửa"
+                          >
+                            <Palette className="w-3 h-3" />
+                            <span>Tô màu đáp án (Rà soát): {reviewHighlightEnabled ? "BẬT" : "TẮT"}</span>
+                          </button>
+                        )}
+                        <div className="italic text-slate-400">
+                          Nhấp trực tiếp vào văn bản để chỉnh sửa
+                        </div>
                       </div>
                     </div>
 
@@ -5343,6 +5289,26 @@ const App: React.FC = () => {
                             />
                             <EyeOff className="w-3 h-3 text-slate-500 shrink-0" />
                             <span>Ẩn nhãn (NB/TH/VD) trên đề in</span>
+                          </label>
+                          <label
+                            className="flex items-start gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none"
+                            title="Tô màu đỏ đáp án đúng (TN, Đúng/Sai) và 4 màu theo cặp (Ghép nối: Đỏ, Xanh dương, Xanh lá, Vàng đậm) trên giao diện rà soát và file Word Đề & Đáp án. File Chỉ Đề thi luôn in đen."
+                          >
+                            <input
+                              type="checkbox"
+                              checked={reviewHighlightEnabled}
+                              onChange={(e) =>
+                                handleToggleReviewHighlight(e.target.checked)
+                              }
+                              className="mt-0.5 rounded border-slate-300 text-red-600 focus:ring-red-500"
+                            />
+                            <Palette className="w-3 h-3 mt-0.5 text-red-600 shrink-0" />
+                            <span>
+                              Tô màu đáp án (Rà soát)
+                              <span className="block text-[10px] font-normal text-slate-500">
+                                TN/Đúng: Đỏ • Ghép nối: Đỏ/Xanh/Lá/Vàng
+                              </span>
+                            </span>
                           </label>
                           {resolvedExamCodes.length > 1 && (
                             <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none">

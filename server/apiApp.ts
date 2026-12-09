@@ -1,5 +1,6 @@
 import express, { type Express } from "express";
 import {
+  getValidModels,
   serverBatchExtractQuestions,
   serverConvertMatrixFileToHtml,
   serverExtractInfoFromDocuments,
@@ -86,6 +87,24 @@ export async function handleHealth(_req: any, res: any) {
   });
 }
 
+export async function handleGetModels(req: any, res: any) {
+  if (req.method && req.method !== "GET") {
+    return res.status(405).json({ error: "Method Not Allowed" });
+  }
+  try {
+    const force = req.query?.refresh === "1";
+    const catalog = await getValidModels(force);
+    return res.status(200).json(catalog);
+  } catch (err: any) {
+    console.error("Error in /api/gemini/models:", err);
+    const { status, message } = formatApiError(
+      err,
+      "Không thể lấy danh sách model AI khả dụng."
+    );
+    return res.status(status).json({ error: message });
+  }
+}
+
 export async function handleConvertMatrix(req: any, res: any) {
   if (req.method && req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
@@ -97,8 +116,8 @@ export async function handleConvertMatrix(req: any, res: any) {
         .status(400)
         .json({ error: "Thiếu dữ liệu file ma trận hợp lệ." });
     }
-    const html = await serverConvertMatrixFileToHtml(file);
-    return res.status(200).json({ html });
+    const result = await serverConvertMatrixFileToHtml(file);
+    return res.status(200).json(result);
   } catch (err: any) {
     console.error("Error in /api/gemini/convert-matrix:", err);
     const { status, message } = formatApiError(
@@ -153,8 +172,8 @@ export async function handleBatchExtractQuestions(req: any, res: any) {
         .status(400)
         .json({ error: "Danh sách file câu hỏi không hợp lệ." });
     }
-    const questions = await serverBatchExtractQuestions(files);
-    return res.status(200).json({ questions });
+    const result = await serverBatchExtractQuestions(files);
+    return res.status(200).json(result);
   } catch (err: any) {
     console.error("Error in /api/gemini/batch-extract-questions:", err);
     const { status, message } = formatApiError(
@@ -181,12 +200,12 @@ export async function handleGenerateMatrix(req: any, res: any) {
         .status(400)
         .json({ error: "Dữ liệu đầu vào để tạo ma trận không hợp lệ." });
     }
-    const html = await serverGenerateStep1Matrix(
+    const result = await serverGenerateStep1Matrix(
       data,
       selectedLessonIds,
       aiMode
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err: any) {
     console.error("Error in /api/gemini/matrix:", err);
     const { status, message } = formatApiError(err, "Lỗi API Gemini.");
@@ -210,13 +229,13 @@ export async function handleGenerateSpecs(req: any, res: any) {
         .status(400)
         .json({ error: "Dữ liệu đầu vào để tạo bảng đặc tả không hợp lệ." });
     }
-    const html = await serverGenerateStep2Specs(
+    const result = await serverGenerateStep2Specs(
       matrixContent,
       data,
       selectedLessonIds,
       aiMode
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err: any) {
     console.error("Error in /api/gemini/specs:", err);
     const { status, message } = formatApiError(err, "Lỗi API Gemini.");
@@ -240,12 +259,12 @@ export async function handleGenerateExam(req: any, res: any) {
         .status(400)
         .json({ error: "Dữ liệu đầu vào để sinh đề thi không hợp lệ." });
     }
-    const html = await serverGenerateStep3Exam(
+    const result = await serverGenerateStep3Exam(
       specsContent,
       data,
       aiMode || modelName
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err: any) {
     console.error("Error in /api/gemini/exam:", err);
     const { status, message } = formatApiError(err, "Lỗi API Gemini.");
@@ -272,6 +291,7 @@ export function registerApiRoutes(app: Express): void {
   app.use(express.json({ limit: "50mb" }));
 
   app.get("/api/health", handleHealth);
+  app.get("/api/gemini/models", handleGetModels);
   app.post("/api/gemini/convert-matrix", handleConvertMatrix);
   app.post("/api/gemini/extract-info", handleExtractInfo);
   app.post("/api/gemini/batch-extract-questions", handleBatchExtractQuestions);

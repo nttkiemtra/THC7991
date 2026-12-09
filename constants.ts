@@ -70,6 +70,10 @@ Example in Exam:
 Câu 13. (NB - Bài 3) (1.0 điểm) ...
 
 3. Do NOT invent extra questions beyond the exact counts specified in the Matrix and Specification table.
+4. TRUE/FALSE DISTRIBUTION RULE (MANDATORY — ZERO EXCEPTIONS):
+   - Every True/False question (4 propositions: a, b, c, d) MUST contain AT LEAST 1 "Đúng" (True) AND AT LEAST 1 "Sai" (False) proposition.
+   - ONLY these ratios are permitted: (2 Đúng - 2 Sai), (3 Đúng - 1 Sai), or (1 Đúng - 3 Sai).
+   - STRICTLY FORBIDDEN: generating a question with all 4 "Đúng" (4 Đúng - 0 Sai) or all 4 "Sai" (0 Đúng - 4 Sai).
 
 ────────────────────────────────
 SCRATCH / INFORMATICS RULES

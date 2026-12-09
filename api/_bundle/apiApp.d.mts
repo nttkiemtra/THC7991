@@ -9,6 +9,7 @@ export declare function formatApiError(
 };
 
 export declare function handleHealth(_req: any, res: any): Promise<any>;
+export declare function handleGetModels(req: any, res: any): Promise<any>;
 export declare function handleConvertMatrix(req: any, res: any): Promise<any>;
 export declare function handleExtractInfo(req: any, res: any): Promise<any>;
 export declare function handleBatchExtractQuestions(req: any, res: any): Promise<any>;

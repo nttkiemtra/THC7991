@@ -14,19 +14,19 @@ export const DOCUMENT_FORMAT_SSOT = {
     textColorWord: "000000",
   },
 
-  /** Khổ A4 Ngang — Ma trận & Bảng đặc tả (297mm × 210mm) */
+  /** Khổ A4 Ngang — Ma trận & Bảng đặc tả (297mm × 210mm, lề 2/2/2/1.5cm) */
   landscape: {
     widthMm: 297,
     heightMm: 210,
     widthPx: 1122, // 297mm @ 96dpi
     minHeightPx: 794, // 210mm @ 96dpi
     marginsMm: {
-      top: 15,
+      top: 20,
       right: 15,
-      bottom: 15,
+      bottom: 20,
       left: 20,
     },
-    paddingCss: "15mm 15mm 15mm 20mm",
+    paddingCss: "20mm 15mm 20mm 20mm",
     printableWidthMm: 262, // 297 - 20 - 15
     fontSizePt: 9.5,
     fontSizeCss: "9.5pt",
@@ -48,7 +48,7 @@ export const DOCUMENT_FORMAT_SSOT = {
     },
   },
 
-  /** Khổ A4 Dọc — Đề thi & Hướng dẫn chấm (210mm × 297mm) */
+  /** Khổ A4 Dọc — Đề thi & Hướng dẫn chấm (210mm × 297mm, lề 2/2/2/1.5cm) */
   portrait: {
     widthMm: 210,
     heightMm: 297,
@@ -86,7 +86,7 @@ export const DOCUMENT_FORMAT_SSOT = {
   examFormats: {
     directAnswerGrid: {
       maxQuestionsPerTable: 10,
-      labelColWidthPct: 14,
+      labelColWidthPct: 15,
       labelColWidthWordPct: 15,
       labelColMinWidthPx: 68,
       fontSizeWordHalfPoints: 22, // 11pt so 10 columns fit cleanly without wrapping

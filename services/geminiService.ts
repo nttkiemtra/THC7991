@@ -1,8 +1,13 @@
 import mammoth from "mammoth";
 import { InputData, QuestionBankItem } from "../types";
+import {
+  extractExamAnswerKeyFromElements,
+  flattenSectionContainerNodes,
+} from "../utils/examShuffler";
 
 export type AIModeId = "smart-auto" | "pro-priority" | "flash-economy";
 export type AITaskType = "matrix" | "specs" | "exam" | "extract";
+export type ThinkingLevelValue = "low" | "medium" | "high" | "xhigh" | "minimal";
 
 export interface AIModeOption {
   id: AIModeId;
@@ -13,41 +18,170 @@ export interface AIModeOption {
   isDefault?: boolean;
 }
 
+export interface ValidModelCatalog {
+  flash: string[];
+  flashLite: string[];
+  pro: string[];
+  all: string[];
+  source: "api-v1beta" | "fallback";
+  discoveredAt: number;
+}
+
 export interface ModelRoutingPlan {
   mode: AIModeId;
   task: AITaskType;
   primaryModels: string[];
   fallbackModels: string[];
-  highThinkingOnFallback: boolean;
+  thinkingLevel: ThinkingLevelValue;
+  thinkingLabel: string;
+}
+
+export interface ActiveModelStatus {
+  model: string;
+  modelDisplayName: string;
+  thinkingLevel: ThinkingLevelValue;
+  thinkingLabel: string;
+  modeLabel: string;
+  isRunning: boolean;
+}
+
+interface GeminiResponseMeta {
+  modelUsed?: string;
+  modelDisplayName?: string;
+  thinkingLevel?: ThinkingLevelValue;
+  thinkingLabel?: string;
+  modeLabel?: string;
 }
 
 export const DEFAULT_AI_MODE: AIModeId = "smart-auto";
 
+const VALID_MODELS_CACHE_KEY = "examcraft_valid_models_v2";
+const VALID_MODELS_TTL_MS = 15 * 60 * 1000;
+
+const DEFAULT_FALLBACK_CATALOG: ValidModelCatalog = {
+  flash: [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+  ],
+  flashLite: [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+  ],
+  pro: ["gemini-4-neon", "gemini-2.5-pro", "gemini-3.1-pro-preview"],
+  all: [
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-neon",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+  ],
+  source: "fallback",
+  discoveredAt: 0,
+};
+
+export function formatModelDisplayName(modelId: string): string {
+  const known: Record<string, string> = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
+    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
+    "gemini-3-flash-preview": "Gemini 3 Flash",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
+    "gemini-2.5-pro": "Gemini 2.5 Pro",
+    "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
+  };
+  if (known[modelId]) return known[modelId];
+  return modelId
+    .split("-")
+    .map((part) =>
+      part.length > 0 ? part[0].toUpperCase() + part.slice(1) : part
+    )
+    .join(" ");
+}
+
+export function getThinkingLabel(level: ThinkingLevelValue): string {
+  if (level === "xhigh") return "Suy luận tối đa";
+  if (level === "high") return "Suy luận cao";
+  if (level === "medium") return "Suy luận cân bằng";
+  if (level === "minimal") return "Tối giản · Siêu tốc";
+  return "Suy luận thấp · Siêu tốc";
+}
+
+let memoryCatalog: ValidModelCatalog | null = null;
+
+let currentModelStatus: ActiveModelStatus = {
+  model: "gemini-4-hydrogen",
+  modelDisplayName: "Gemini 4 Hydrogen",
+  thinkingLevel: "low",
+  thinkingLabel: getThinkingLabel("low"),
+  modeLabel: "Tự động thông minh",
+  isRunning: false,
+};
+
+const statusListeners = new Set<(status: ActiveModelStatus) => void>();
+
+function emitModelStatus(next: ActiveModelStatus) {
+  currentModelStatus = next;
+  statusListeners.forEach((listener) => {
+    try {
+      listener(next);
+    } catch {
+      // Ignore subscriber errors
+    }
+  });
+}
+
+export function getActiveModelStatus(): ActiveModelStatus {
+  return currentModelStatus;
+}
+
+export function subscribeActiveModelStatus(
+  listener: (status: ActiveModelStatus) => void
+): () => void {
+  statusListeners.add(listener);
+  listener(currentModelStatus);
+  return () => {
+    statusListeners.delete(listener);
+  };
+}
+
 export const AI_MODE_OPTIONS: AIModeOption[] = [
   {
     id: "smart-auto",
-    label: "[Mặc định] Tự động thông minh (Nhanh, ổn định & Chống quá giờ)",
+    label: "Tự động thông minh (Khuyên dùng)",
     shortLabel: "✨ Tự động thông minh (Mặc định)",
-    badge: "Khuyên dùng",
+    badge: "Free & Paid",
     description:
-      "Ưu tiên dòng Flash thế hệ mới với mức suy luận thích ứng theo từng bước (siêu nhanh cho Ma trận & Đặc tả, suy luận cân bằng khi soạn Đề thi) giúp hoàn thành nhanh, hạn chế tối đa lỗi quá giờ (504) và lỗi 429.",
+      "Đọc tài liệu, lập Ma trận & Đặc tả bằng Gemini 4 Hydrogen (suy luận thấp · siêu tốc); soạn Đề thi chi tiết bằng Gemini 4 Hydrogen (suy luận cao). Tự động dự phòng sang Gemini 3.8 Flash rồi Gemini 3.5 Flash Lite nếu chạm hạn mức.",
     isDefault: true,
   },
   {
     id: "pro-priority",
-    label: "Chuyên sâu (Ưu tiên Pro - Cần API Key trả phí/còn hạn mức)",
-    shortLabel: "🧠 Chuyên sâu (Ưu tiên Pro)",
-    badge: "Pro",
+    label: "Chuyên sâu (Cần API Key trả phí)",
+    shortLabel: "🧠 Chuyên sâu (Gemini 4 Neon · Paid)",
+    badge: "Paid Tier",
     description:
-      "Ưu tiên các mô hình Pro cho Ma trận, Đặc tả và Đề thi. Nếu Pro phản hồi chậm quá ngưỡng hoặc gặp lỗi 429, hệ thống tự động chuyển nhanh sang Flash để không bị lỗi 504.",
+      "Dùng Gemini 4 Neon (suy luận cao) cho bước soạn Đề thi chuyên sâu. Nếu gặp lỗi phân quyền (Free Key) hoặc 429, tự động lùi mượt mà về Gemini 4 Hydrogen (suy luận cao) mà không gián đoạn.",
   },
   {
     id: "flash-economy",
-    label: "Tiết kiệm & Nhanh (Ưu tiên Flash Lite / Flash)",
-    shortLabel: "⚡ Tiết kiệm & Nhanh (Ưu tiên Flash)",
-    badge: "Nhanh",
+    label: "Tiết kiệm & Nhanh",
+    shortLabel: "⚡ Tiết kiệm & Nhanh (3.5 Lite / 3.8 Flash)",
+    badge: "Siêu tốc",
     description:
-      "Tối ưu tốc độ phản hồi nhanh nhất và tiết kiệm hạn mức API tối đa bằng các mô hình Flash nhẹ cho toàn bộ quy trình.",
+      "Ưu tiên Gemini 3.5 Flash Lite & Gemini 3.8 Flash (suy luận thấp) cho toàn bộ quy trình để tối ưu tốc độ phản hồi và tiết kiệm hạn mức API tối đa.",
   },
 ];
 
@@ -68,56 +202,185 @@ export function normalizeAIMode(value?: string | null): AIModeId {
   return DEFAULT_AI_MODE;
 }
 
+export function getModeShortLabel(modeOrLegacy?: string | null): string {
+  const mode = normalizeAIMode(modeOrLegacy);
+  if (mode === "pro-priority") return "Chuyên sâu · Paid";
+  if (mode === "flash-economy") return "Tiết kiệm & Nhanh";
+  return "Tự động thông minh";
+}
+
+function buildOrderedModels(
+  preferredOrder: string[],
+  fallbackPool: string[],
+  catalog: ValidModelCatalog
+): string[] {
+  const availableSet = new Set(catalog.all);
+  const pickedPreferred =
+    catalog.source === "api-v1beta"
+      ? preferredOrder.filter((m) => availableSet.has(m))
+      : preferredOrder;
+  return Array.from(new Set([...pickedPreferred, ...fallbackPool]));
+}
+
+/**
+ * Fetches live v1beta discovered models from the server proxy (/api/gemini/models)
+ * and caches them in sessionStorage for 15 minutes to avoid redundant requests.
+ */
+export async function getValidModels(
+  forceRefresh = false
+): Promise<ValidModelCatalog> {
+  const now = Date.now();
+
+  if (
+    !forceRefresh &&
+    memoryCatalog &&
+    now - memoryCatalog.discoveredAt < VALID_MODELS_TTL_MS
+  ) {
+    return memoryCatalog;
+  }
+
+  if (!forceRefresh && typeof window !== "undefined" && window.sessionStorage) {
+    try {
+      const raw = window.sessionStorage.getItem(VALID_MODELS_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ValidModelCatalog;
+        if (
+          parsed &&
+          Array.isArray(parsed.flash) &&
+          parsed.flash.length > 0 &&
+          now - (parsed.discoveredAt || 0) < VALID_MODELS_TTL_MS
+        ) {
+          memoryCatalog = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+  }
+
+  try {
+    const resp = await fetch(
+      forceRefresh ? "/api/gemini/models?refresh=1" : "/api/gemini/models",
+      { method: "GET" }
+    );
+    if (resp.ok) {
+      const rawText = await resp.text();
+      const catalog = rawText.trim()
+        ? (JSON.parse(rawText) as ValidModelCatalog)
+        : null;
+      if (catalog && Array.isArray(catalog.flash) && catalog.flash.length > 0) {
+        memoryCatalog = catalog;
+        if (typeof window !== "undefined" && window.sessionStorage) {
+          try {
+            window.sessionStorage.setItem(
+              VALID_MODELS_CACHE_KEY,
+              JSON.stringify(catalog)
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
+        }
+        if (!currentModelStatus.isRunning) {
+          const topModel = catalog.flash[0];
+          emitModelStatus({
+            ...currentModelStatus,
+            model: topModel,
+            modelDisplayName: formatModelDisplayName(topModel),
+            isRunning: false,
+          });
+        }
+        return catalog;
+      }
+    }
+  } catch {
+    // Fallback quietly if network/discovery fails
+  }
+
+  return memoryCatalog || DEFAULT_FALLBACK_CATALOG;
+}
+
 export function resolveModelRoutingPlan(
   modeOrLegacy?: string | null,
-  task: AITaskType = "exam"
+  task: AITaskType = "exam",
+  catalog?: ValidModelCatalog | null
 ): ModelRoutingPlan {
   const mode = normalizeAIMode(modeOrLegacy);
+  const cat = catalog || memoryCatalog || DEFAULT_FALLBACK_CATALOG;
+  const flashGroup =
+    cat.flash.length > 0 ? cat.flash : DEFAULT_FALLBACK_CATALOG.flash;
+  const liteGroup =
+    cat.flashLite.length > 0
+      ? cat.flashLite
+      : DEFAULT_FALLBACK_CATALOG.flashLite;
+  const proGroup = cat.pro.length > 0 ? cat.pro : DEFAULT_FALLBACK_CATALOG.pro;
+
+  if (mode === "flash-economy") {
+    const ordered = buildOrderedModels(
+      ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+      [...liteGroup, ...flashGroup],
+      cat
+    );
+    return {
+      mode,
+      task,
+      primaryModels: ordered.slice(0, 1),
+      fallbackModels: ordered.slice(1),
+      thinkingLevel: "low",
+      thinkingLabel: getThinkingLabel("low"),
+    };
+  }
 
   if (mode === "pro-priority") {
-    if (task === "extract") {
+    if (task === "exam") {
+      const ordered = buildOrderedModels(
+        [
+          "gemini-4-neon",
+          "gemini-4-hydrogen",
+          "gemini-3.8-flash",
+          "gemini-3.5-flash-lite",
+        ],
+        [...proGroup, ...flashGroup, ...liteGroup],
+        cat
+      );
       return {
         mode,
         task,
-        primaryModels: ["gemini-2.5-flash", "gemini-4-hydrogen"],
-        fallbackModels: ["gemini-3.1-flash-lite", "gemini-flash-latest"],
-        highThinkingOnFallback: false,
+        primaryModels: ordered.slice(0, 1),
+        fallbackModels: ordered.slice(1),
+        thinkingLevel: "high",
+        thinkingLabel: getThinkingLabel("high"),
       };
     }
+    const ordered = buildOrderedModels(
+      ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+      [...flashGroup, ...liteGroup],
+      cat
+    );
     return {
       mode,
       task,
-      primaryModels: ["gemini-2.5-pro", "gemini-3.1-pro-preview", "gemini-4-neon"],
-      fallbackModels: [
-        "gemini-2.5-flash",
-        "gemini-4-hydrogen",
-        "gemini-3.1-flash-lite",
-        "gemini-flash-latest",
-      ],
-      highThinkingOnFallback: task === "exam",
+      primaryModels: ordered.slice(0, 1),
+      fallbackModels: ordered.slice(1),
+      thinkingLevel: "low",
+      thinkingLabel: getThinkingLabel("low"),
     };
   }
 
-  if (mode === "flash-economy") {
-    return {
-      mode,
-      task,
-      primaryModels:
-        task === "exam"
-          ? ["gemini-2.5-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite"]
-          : ["gemini-3.1-flash-lite", "gemini-2.5-flash", "gemini-4-hydrogen"],
-      fallbackModels: ["gemini-flash-latest"],
-      highThinkingOnFallback: false,
-    };
-  }
-
-  // Default: smart-auto (Flash-first with adaptive thinking to prevent 504 timeouts)
+  // Default: smart-auto
+  const ordered = buildOrderedModels(
+    ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+    [...flashGroup, ...liteGroup],
+    cat
+  );
+  const thinkingLevel: ThinkingLevelValue = task === "exam" ? "high" : "low";
   return {
     mode,
     task,
-    primaryModels: ["gemini-2.5-flash", "gemini-4-hydrogen"],
-    fallbackModels: ["gemini-3.1-flash-lite", "gemini-flash-latest"],
-    highThinkingOnFallback: task === "exam",
+    primaryModels: ordered.slice(0, 1),
+    fallbackModels: ordered.slice(1),
+    thinkingLevel,
+    thinkingLabel: getThinkingLabel(thinkingLevel),
   };
 }
 
@@ -200,33 +463,105 @@ const fileToBase64 = (file: File): Promise<string> => {
   });
 };
 
-async function postGeminiEndpoint<T>(url: string, body: unknown): Promise<T> {
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+async function postGeminiEndpoint<T extends GeminiResponseMeta>(
+  url: string,
+  body: unknown,
+  task: AITaskType = "extract",
+  aiMode?: string
+): Promise<T> {
+  const catalog = await getValidModels();
+  const plan = resolveModelRoutingPlan(aiMode, task, catalog);
+  const predictedModel =
+    plan.primaryModels[0] || plan.fallbackModels[0] || "gemini-4-hydrogen";
+  const predictedDisplayName = formatModelDisplayName(predictedModel);
+  const predictedModeLabel = getModeShortLabel(aiMode);
+
+  emitModelStatus({
+    model: predictedModel,
+    modelDisplayName: predictedDisplayName,
+    thinkingLevel: plan.thinkingLevel,
+    thinkingLabel: plan.thinkingLabel,
+    modeLabel: predictedModeLabel,
+    isRunning: true,
   });
 
-  const payload = await response.json().catch(() => null);
-  if (!response.ok) {
-    let fallbackMessage = `Lỗi kết nối máy chủ AI (HTTP ${response.status}).`;
-    if (response.status === 404) {
-      fallbackMessage =
-        "Không tìm thấy đường dẫn API máy chủ AI (HTTP 404). Nếu đang chạy trên Vercel, hãy đảm bảo đã deploy thư mục api/ cùng file vercel.json và cấu hình GEMINI_API_KEY.";
-    } else if (response.status === 413) {
-      fallbackMessage =
-        "Dung lượng tài liệu gửi lên vượt giới hạn máy chủ (HTTP 413). Vui lòng giảm dung lượng file dưới 3MB hoặc tải từng file.";
-    } else if (response.status === 504) {
-      fallbackMessage =
-        "Máy chủ AI xử lý quá thời gian (HTTP 504). Vui lòng thử lại hoặc chọn chế độ 'Tiết kiệm & Nhanh (Ưu tiên Flash)'.";
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+
+    const rawText = await response.text().catch(() => "");
+    let payload: any = null;
+    if (rawText.trim()) {
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        payload = null;
+      }
     }
-    const message =
-      payload && typeof payload.error === "string"
-        ? payload.error
-        : fallbackMessage;
-    throw new Error(message);
+
+    if (!response.ok) {
+      let fallbackMessage = `Lỗi kết nối máy chủ AI (HTTP ${response.status}).`;
+      if (response.status === 404) {
+        fallbackMessage =
+          "Không tìm thấy đường dẫn API máy chủ AI (HTTP 404). Nếu đang chạy trên Vercel, hãy đảm bảo đã deploy thư mục api/ cùng file vercel.json và cấu hình GEMINI_API_KEY.";
+      } else if (response.status === 413) {
+        fallbackMessage =
+          "Dung lượng tài liệu gửi lên vượt giới hạn máy chủ (HTTP 413). Vui lòng giảm dung lượng file dưới 3MB hoặc tải từng file.";
+      } else if (response.status === 502 || response.status === 503) {
+        fallbackMessage =
+          "Máy chủ AI tạm thời gián đoạn hoặc đang khởi động lại (HTTP " +
+          response.status +
+          "). Vui lòng nhấn thử lại sau vài giây.";
+      } else if (response.status === 504) {
+        fallbackMessage =
+          "Máy chủ AI xử lý quá thời gian (HTTP 504). Vui lòng thử lại hoặc chọn chế độ 'Tiết kiệm & Nhanh'.";
+      }
+      const message =
+        payload && typeof payload.error === "string"
+          ? payload.error
+          : fallbackMessage;
+      throw new Error(message);
+    }
+
+    if (!payload || typeof payload !== "object") {
+      const looksLikeHtml =
+        rawText.trimStart().startsWith("<!DOCTYPE") ||
+        rawText.trimStart().toLowerCase().startsWith("<html");
+      throw new Error(
+        looksLikeHtml
+          ? "Máy chủ API trả về trang HTML thay vì dữ liệu JSON (có thể do máy chủ đang khởi động lại hoặc route API chưa sẵn sàng). Vui lòng tải lại trang và thử lại."
+          : "Máy chủ AI trả về dữ liệu trống hoặc không hợp lệ (kết nối bị gián đoạn). Vui lòng thử lại."
+      );
+    }
+
+    const typed = payload as T;
+    const actualModel = typed.modelUsed || predictedModel;
+    const actualThinkingLevel = typed.thinkingLevel || plan.thinkingLevel;
+    emitModelStatus({
+      model: actualModel,
+      modelDisplayName:
+        typed.modelDisplayName || formatModelDisplayName(actualModel),
+      thinkingLevel: actualThinkingLevel,
+      thinkingLabel:
+        typed.thinkingLabel || getThinkingLabel(actualThinkingLevel),
+      modeLabel: typed.modeLabel || predictedModeLabel,
+      isRunning: false,
+    });
+    return typed;
+  } catch (err) {
+    emitModelStatus({
+      model: predictedModel,
+      modelDisplayName: predictedDisplayName,
+      thinkingLevel: plan.thinkingLevel,
+      thinkingLabel: plan.thinkingLabel,
+      modeLabel: predictedModeLabel,
+      isRunning: false,
+    });
+    throw err;
   }
-  return payload as T;
 }
 
 export const convertMatrixFileToHtml = async (file: File): Promise<string> => {
@@ -246,10 +581,17 @@ export const convertMatrixFileToHtml = async (file: File): Promise<string> => {
       filePayload.base64 = await fileToBase64(file);
     }
 
-    const result = await postGeminiEndpoint<{ html: string }>(
+    const result = await postGeminiEndpoint<
+      { html: string } & GeminiResponseMeta
+    >(
       "/api/gemini/convert-matrix",
-      { file: filePayload }
+      { file: filePayload },
+      "extract",
+      "smart-auto"
     );
+    if (typeof result?.html !== "string" || !result.html.trim()) {
+      throw new Error("Không nhận được nội dung HTML của ma trận từ máy chủ AI.");
+    }
     return result.html;
   } catch (error: any) {
     console.error("Error converting matrix:", error);
@@ -304,18 +646,25 @@ export const extractInfoFromDocuments = async (
   }
 
   try {
-    const parsed = await postGeminiEndpoint<{
-      subject: string;
-      grade: string;
-      chapters: any[];
-    }>("/api/gemini/extract-info", { files: uploadPayloads });
+    const parsed = await postGeminiEndpoint<
+      {
+        subject: string;
+        grade: string;
+        chapters: any[];
+      } & GeminiResponseMeta
+    >(
+      "/api/gemini/extract-info",
+      { files: uploadPayloads },
+      "extract",
+      "smart-auto"
+    );
 
     return {
-      subject: parsed.subject || "",
-      grade: parsed.grade || "",
+      subject: parsed?.subject || "",
+      grade: parsed?.grade || "",
       referenceContent: "",
       referenceFiles: savedFilesForState,
-      chapters: parsed.chapters,
+      chapters: Array.isArray(parsed?.chapters) ? parsed.chapters : [],
     };
   } catch (error: any) {
     console.error("Error extracting info:", error);
@@ -352,10 +701,15 @@ export const batchExtractQuestions = async (
   }
 
   try {
-    const result = await postGeminiEndpoint<{
-      questions: Partial<QuestionBankItem>[];
-    }>("/api/gemini/batch-extract-questions", { files: uploadPayloads });
-    return Array.isArray(result.questions) ? result.questions : [];
+    const result = await postGeminiEndpoint<
+      { questions: Partial<QuestionBankItem>[] } & GeminiResponseMeta
+    >(
+      "/api/gemini/batch-extract-questions",
+      { files: uploadPayloads },
+      "extract",
+      "smart-auto"
+    );
+    return Array.isArray(result?.questions) ? result.questions : [];
   } catch (error) {
     console.error("Error batch extracting questions:", error);
     return [];
@@ -370,14 +724,21 @@ export const generateStep1Matrix = async (
   try {
     const { referenceFiles: _omit, ...payloadData } = data;
     const normalizedMode = normalizeAIMode(aiMode);
-    const result = await postGeminiEndpoint<{ html: string }>(
+    const result = await postGeminiEndpoint<
+      { html: string } & GeminiResponseMeta
+    >(
       "/api/gemini/matrix",
       {
         data: payloadData,
         selectedLessonIds: Array.from(selectedLessonIds),
         aiMode: normalizedMode,
-      }
+      },
+      "matrix",
+      normalizedMode
     );
+    if (typeof result?.html !== "string" || !result.html.trim()) {
+      throw new Error("Không nhận được nội dung Ma trận từ máy chủ AI. Vui lòng thử lại.");
+    }
     return result.html;
   } catch (error: any) {
     throw new Error(error.message || "Lỗi API Gemini.");
@@ -393,20 +754,107 @@ export const generateStep2Specs = async (
   try {
     const { referenceFiles: _omit, ...payloadData } = data;
     const normalizedMode = normalizeAIMode(aiMode);
-    const result = await postGeminiEndpoint<{ html: string }>(
+    const result = await postGeminiEndpoint<
+      { html: string } & GeminiResponseMeta
+    >(
       "/api/gemini/specs",
       {
         matrixContent,
         data: payloadData,
         selectedLessonIds: Array.from(selectedLessonIds),
         aiMode: normalizedMode,
-      }
+      },
+      "specs",
+      normalizedMode
     );
+    if (typeof result?.html !== "string" || !result.html.trim()) {
+      throw new Error(
+        "Không nhận được nội dung Bảng đặc tả từ máy chủ AI. Vui lòng thử lại."
+      );
+    }
     return result.html;
   } catch (error: any) {
     throw new Error(error.message || "Lỗi API Gemini.");
   }
 };
+
+export const EXAM_TRUE_FALSE_SYSTEM_RULE = `
+RÀNG BUỘC TỶ LỆ ĐÚNG / SAI TRONG PHẦN II (BẮT BUỘC):
+- Trong mỗi câu hỏi Đúng/Sai gồm 4 mệnh đề a), b), c), d), BẮT BUỘC phải có ít nhất 1 mệnh đề ĐÚNG và ít nhất 1 mệnh đề SAI.
+- Chỉ chấp nhận các tỷ lệ: 2 Đúng - 2 Sai, 3 Đúng - 1 Sai, hoặc 1 Đúng - 3 Sai.
+- TUYỆT ĐỐI CẤM tạo câu hỏi có cả 4 ý đều Đúng (4 Đúng - 0 Sai) hoặc cả 4 ý đều Sai (0 Đúng - 4 Sai).
+`.trim();
+
+export interface TrueFalsePostValidationIssue {
+  questionNumber: number;
+  dungCount: number;
+  saiCount: number;
+  answeredCount: number;
+}
+
+export interface TrueFalsePostValidationResult {
+  valid: boolean;
+  checkedCount: number;
+  invalidQuestions: TrueFalsePostValidationIssue[];
+}
+
+/**
+ * Post-validation hàm hậu kiểm dữ liệu câu hỏi Đúng/Sai sau khi AI sinh đề:
+ * Bắt buộc mỗi câu Đúng/Sai (4 mệnh đề a, b, c, d) có ít nhất 1 Đúng và ít nhất 1 Sai
+ * (chỉ chấp nhận 2Đ-2S, 3Đ-1S, 1Đ-3S; tuyệt đối cấm 4Đ-0S hoặc 0Đ-4S).
+ */
+export function postValidateTrueFalseExamHtml(
+  examHtml: string
+): TrueFalsePostValidationResult {
+  if (!examHtml || typeof DOMParser === "undefined") {
+    return { valid: true, checkedCount: 0, invalidQuestions: [] };
+  }
+
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(examHtml, "text/html");
+    const allEls = flattenSectionContainerNodes(
+      Array.from(doc.body.children) as HTMLElement[]
+    );
+    const keyStartIdx = allEls.findIndex((el) => {
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      return /^HƯỚNG DẪN CHẤM/i.test(txt) && txt.length < 180;
+    });
+    if (keyStartIdx === -1) {
+      return { valid: true, checkedCount: 0, invalidQuestions: [] };
+    }
+
+    const examEls = allEls.slice(0, keyStartIdx);
+    const keyEls = allEls.slice(keyStartIdx);
+    const { tfMap } = extractExamAnswerKeyFromElements(keyEls, examEls);
+    const tfKeys = ["a", "b", "c", "d"] as const;
+    const invalidQuestions: TrueFalsePostValidationIssue[] = [];
+
+    for (const [questionNumber, entry] of tfMap.entries()) {
+      const vals = tfKeys
+        .map((k) => entry[k])
+        .filter((v): v is "Đ" | "S" => v === "Đ" || v === "S");
+      const dungCount = vals.filter((v) => v === "Đ").length;
+      const saiCount = vals.filter((v) => v === "S").length;
+      if (vals.length >= 2 && (dungCount === 0 || saiCount === 0)) {
+        invalidQuestions.push({
+          questionNumber,
+          dungCount,
+          saiCount,
+          answeredCount: vals.length,
+        });
+      }
+    }
+
+    return {
+      valid: invalidQuestions.length === 0,
+      checkedCount: tfMap.size,
+      invalidQuestions,
+    };
+  } catch {
+    return { valid: true, checkedCount: 0, invalidQuestions: [] };
+  }
+}
 
 export const generateStep3Exam = async (
   specsContent: string,
@@ -430,15 +878,37 @@ export const generateStep3Exam = async (
       payloadData = { ...data, referenceFiles: processedFiles };
     }
 
-    const result = await postGeminiEndpoint<{ html: string }>(
+    const result = await postGeminiEndpoint<
+      { html: string } & GeminiResponseMeta
+    >(
       "/api/gemini/exam",
       {
         specsContent,
         data: payloadData,
         aiMode: normalizedMode,
         modelName: normalizedMode,
-      }
+        trueFalseDistributionRule: EXAM_TRUE_FALSE_SYSTEM_RULE,
+      },
+      "exam",
+      normalizedMode
     );
+    if (typeof result?.html !== "string" || !result.html.trim()) {
+      throw new Error(
+        "Không nhận được nội dung Đề thi từ máy chủ AI. Vui lòng thử lại."
+      );
+    }
+    const tfValidation = postValidateTrueFalseExamHtml(result.html);
+    if (!tfValidation.valid) {
+      const detail = tfValidation.invalidQuestions
+        .map(
+          (q) =>
+            `Câu ${q.questionNumber} (${q.dungCount} Đúng - ${q.saiCount} Sai)`
+        )
+        .join(", ");
+      throw new Error(
+        `Lỗi: Hậu kiểm phần Đúng/Sai không hợp lệ tại ${detail}. Mỗi câu Đúng/Sai bắt buộc phải có ít nhất 1 ý Đúng và 1 ý Sai (không được 4 Đúng hoặc 4 Sai). Vui lòng bấm tạo lại đề.`
+      );
+    }
     return result.html;
   } catch (error: any) {
     if (

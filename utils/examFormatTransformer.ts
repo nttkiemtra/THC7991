@@ -1,5 +1,12 @@
 import type { ExamAnswerFormat } from "../types";
 import { DOCUMENT_FORMAT_SSOT } from "./documentFormatConfig";
+import {
+  classifySectionHeading,
+  extractExamAnswerKeyFromElements,
+  extractQuestionNumber,
+  flattenSectionContainerNodes,
+  type ExamSectionKind,
+} from "./examShuffler";
 
 export interface ExamFormatOptions {
   examType?: string;
@@ -7,6 +14,7 @@ export interface ExamFormatOptions {
   duration?: number;
   examCode?: string;
   hideLevelTags?: boolean;
+  highlightAnswersForReview?: boolean;
 }
 
 function escapeHtml(text: string): string {
@@ -703,7 +711,7 @@ function transformExamToDirect(
         inPart1 = false;
         continue;
       }
-      if (inPart1 && /^(?:Câu|C)\s*\d+\s*[\.\:\(]/i.test(txt)) {
+      if (inPart1 && /^(?:Câu|C)\s*\d+\s*\*?(?:\s*[\.\:\(]|\s+\S)/i.test(txt)) {
         part1Count++;
       }
     }
@@ -784,6 +792,505 @@ export function stripCognitiveLevelTagsFromExam(container: HTMLElement): void {
   }
 }
 
+const REVIEW_HIGHLIGHT_RED = "#DC2626";
+const MATCHING_PAIR_PALETTE = [
+  "#DC2626", // Cặp 1: Đỏ
+  "#2563EB", // Cặp 2: Xanh dương
+  "#059669", // Cặp 3: Xanh lá đậm
+  "#D97706", // Cặp 4: Vàng cam đậm / Vàng hổ phách (thay thế màu tím cũ)
+  "#0891B2", // Cặp 5 (nếu >4): Xanh ngọc
+  "#B91C1C", // Cặp 6 (nếu >5): Đỏ sẫm
+] as const;
+
+export function stripAnswerReviewHighlighting(container: HTMLElement): void {
+  // 1. Remove any hint badges ([→ B], etc.)
+  const hints = Array.from(container.querySelectorAll("[data-review-hint]"));
+  for (const h of hints) h.remove();
+
+  // 2. Unwrap highlight spans cleanly
+  const highlightSpans = Array.from(
+    container.querySelectorAll('span[data-review-highlight="1"]')
+  );
+  for (const span of highlightSpans) {
+    const parent = span.parentNode;
+    if (!parent) continue;
+    while (span.firstChild) {
+      parent.insertBefore(span.firstChild, span);
+    }
+    parent.removeChild(span);
+  }
+
+  // 3. Reset any inline color/fontWeight applied by review highlighter
+  const styledEls = Array.from(container.querySelectorAll("[data-review-styled]"));
+  for (const el of styledEls) {
+    const htmlEl = el as HTMLElement;
+    htmlEl.style.removeProperty("color");
+    htmlEl.style.removeProperty("font-weight");
+    htmlEl.removeAttribute("data-review-styled");
+  }
+}
+
+function isProtectedNonTextElement(node: Node): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  const tag = el.tagName.toLowerCase();
+  if (tag === "svg" || tag === "img" || tag === "script" || tag === "style") {
+    return true;
+  }
+  return (
+    el.classList.contains("scratch-block-mount") ||
+    el.classList.contains("scratch-block") ||
+    el.classList.contains("scratch-canvas")
+  );
+}
+
+function applyColorToInlineSpanNodes(
+  nodes: Node[],
+  color: string,
+  doc: Document
+): void {
+  if (nodes.length === 0) return;
+
+  const span = doc.createElement("span");
+  span.setAttribute("data-review-highlight", "1");
+  span.setAttribute("style", `color: ${color}; font-weight: 600;`);
+
+  const first = nodes[0];
+  const parent = first.parentNode;
+  if (!parent) return;
+  parent.insertBefore(span, first);
+
+  for (const n of nodes) {
+    if (isProtectedNonTextElement(n)) {
+      // Keep Scratch/SVG outside colored span or insert after
+      parent.insertBefore(n, span.nextSibling);
+      continue;
+    }
+    if (n.nodeType === Node.ELEMENT_NODE) {
+      const el = n as HTMLElement;
+      const styledDescendants = [el, ...Array.from(el.querySelectorAll("*"))];
+      for (const desc of styledDescendants) {
+        if (isProtectedNonTextElement(desc)) continue;
+        const dEl = desc as HTMLElement;
+        if (dEl.style && dEl.style.color) {
+          dEl.style.color = color;
+          dEl.setAttribute("data-review-styled", "1");
+        }
+      }
+    }
+    span.appendChild(n);
+  }
+
+  if (span.childNodes.length === 0) {
+    span.remove();
+  }
+}
+
+function highlightElementContent(
+  el: HTMLElement,
+  color: string,
+  doc: Document,
+  hintBadge?: string
+): void {
+  const children = Array.from(el.childNodes);
+  // Group contiguous non-protected inline nodes inside a highlight span
+  let segment: Node[] = [];
+  const flushSegment = () => {
+    if (segment.length > 0) {
+      applyColorToInlineSpanNodes(segment, color, doc);
+      segment = [];
+    }
+  };
+  for (const child of children) {
+    if (isProtectedNonTextElement(child)) {
+      flushSegment();
+    } else {
+      segment.push(child);
+    }
+  }
+  flushSegment();
+
+  el.setAttribute("data-review-styled", "1");
+  if (hintBadge) {
+    const badge = doc.createElement("span");
+    badge.setAttribute("data-review-hint", "1");
+    badge.setAttribute(
+      "style",
+      `color: ${color}; font-size: 0.85em; opacity: 0.8; font-weight: 600; margin-left: 4px;`
+    );
+    badge.textContent = hintBadge;
+    el.appendChild(badge);
+  }
+}
+
+function highlightMcqQuestionNodes(
+  qNodes: HTMLElement[],
+  correctLetter: string,
+  doc: Document
+): void {
+  const target = correctLetter.toUpperCase();
+
+  // Case 1: Separate option blocks starting with A./B./C./D.
+  const optionStartIndices: Array<{ letter: string; idx: number }> = [];
+  for (let i = 1; i < qNodes.length; i++) {
+    const txt = (qNodes[i].textContent || "").replace(/\s+/g, " ").trim();
+    const m = txt.match(/^([A-D])\s*[\.\:\)]/i);
+    if (m) {
+      const ltr = m[1].toUpperCase();
+      if (!optionStartIndices.some((o) => o.letter === ltr)) {
+        optionStartIndices.push({ letter: ltr, idx: i });
+      }
+    }
+  }
+  if (optionStartIndices.length >= 2) {
+    const targetIdxPos = optionStartIndices.findIndex((o) => o.letter === target);
+    if (targetIdxPos !== -1) {
+      const start = optionStartIndices[targetIdxPos].idx;
+      const end =
+        targetIdxPos + 1 < optionStartIndices.length
+          ? optionStartIndices[targetIdxPos + 1].idx
+          : qNodes.length;
+      for (let i = start; i < end; i++) {
+        if (!isProtectedNonTextElement(qNodes[i]) && qNodes[i].tagName.toLowerCase() !== "table") {
+          highlightElementContent(qNodes[i], REVIEW_HIGHLIGHT_RED, doc);
+        }
+      }
+      return;
+    }
+  }
+
+  // Case 2: 2x2 or 1x4 options inside a table
+  for (const node of qNodes) {
+    if (node.tagName.toLowerCase() === "table") {
+      const cells = Array.from(node.querySelectorAll("td, th")).filter(
+        (c) => c.closest("table") === node
+      ) as HTMLElement[];
+      if (cells.length === 4) {
+        const matchCell = cells.find((c) => {
+          const t = (c.textContent || "").replace(/\s+/g, " ").trim();
+          return new RegExp(`^${target}\\s*[\\.\\:\\)]`, "i").test(t);
+        });
+        if (matchCell) {
+          highlightElementContent(matchCell, REVIEW_HIGHLIGHT_RED, doc);
+          return;
+        }
+      }
+    }
+  }
+
+  // Case 3: <br>-separated options inside a single <p>
+  for (const node of qNodes) {
+    if (node.querySelector("br") === null) continue;
+    const segments: Node[][] = [[]];
+    for (const child of Array.from(node.childNodes)) {
+      if (
+        child.nodeType === Node.ELEMENT_NODE &&
+        (child as HTMLElement).tagName.toLowerCase() === "br"
+      ) {
+        segments.push([]);
+      } else {
+        segments[segments.length - 1].push(child);
+      }
+    }
+    let matched = false;
+    for (const seg of segments) {
+      const segText = seg
+        .map((n) => n.textContent || "")
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const m = segText.match(/^([A-D])\s*[\.\:\)]/i);
+      if (m && m[1].toUpperCase() === target) {
+        applyColorToInlineSpanNodes(seg, REVIEW_HIGHLIGHT_RED, doc);
+        matched = true;
+      }
+    }
+    if (matched) return;
+  }
+}
+
+function highlightTrueFalseQuestionNodes(
+  qNodes: HTMLElement[],
+  tfAns: Partial<Record<"a" | "b" | "c" | "d", "Đ" | "S">>,
+  doc: Document
+): void {
+  const tfKeys = ["a", "b", "c", "d"] as const;
+
+  // Case A: Mẫu 1 — 3-col Đ/S table (tuyệt đối chỉ tô đỏ #DC2626 mệnh đề có đáp án Đúng)
+  for (const node of qNodes) {
+    if (node.tagName.toLowerCase() === "table" && isTrueFalseTable(node as HTMLTableElement)) {
+      const rows = Array.from(node.querySelectorAll("tr")).filter(
+        (tr) => tr.closest("table") === node
+      );
+      let headerRowIdx = 0;
+      for (let ri = 0; ri < Math.min(2, rows.length); ri++) {
+        const hdrCells = Array.from(rows[ri].children).map((c) =>
+          (c.textContent || "").replace(/\s+/g, " ").trim().toLowerCase()
+        );
+        if (
+          hdrCells.some((h) => h === "đ" || h.includes("đúng")) &&
+          hdrCells.some((h) => h === "s" || h.includes("sai"))
+        ) {
+          headerRowIdx = ri;
+          break;
+        }
+      }
+      rows.slice(headerRowIdx + 1).forEach((tr, ri) => {
+        const firstCell = tr.children[0] as HTMLElement | undefined;
+        if (!firstCell) return;
+        const txt = (firstCell.textContent || "").replace(/\s+/g, " ").trim();
+        const m = txt.match(/^([a-d])\s*[\.\)\:]/i);
+        const subKey = (m ? m[1].toLowerCase() : tfKeys[ri]) as "a" | "b" | "c" | "d" | undefined;
+        if (subKey && tfAns[subKey] === "Đ") {
+          highlightElementContent(firstCell, REVIEW_HIGHLIGHT_RED, doc);
+        }
+      });
+      return;
+    }
+  }
+
+  // Case B: Mẫu 2 — .omr-tf-list / .omr-tf-item / standalone a) b) c) d) <p>
+  const tfItemEls: HTMLElement[] = [];
+  for (const node of qNodes) {
+    if (node.classList.contains("omr-tf-list")) {
+      tfItemEls.push(
+        ...(Array.from(node.querySelectorAll(".omr-tf-item, p")) as HTMLElement[])
+      );
+    } else {
+      const txt = (node.textContent || "").replace(/\s+/g, " ").trim();
+      if (/^[a-d]\s*[\.\)\:]/i.test(txt)) {
+        tfItemEls.push(node);
+      }
+    }
+  }
+
+  tfItemEls.forEach((itemEl, ri) => {
+    const txt = (itemEl.textContent || "").replace(/\s+/g, " ").trim();
+    const m = txt.match(/^([a-d])\s*[\.\)\:]/i);
+    const subKey = (m ? m[1].toLowerCase() : tfKeys[ri]) as "a" | "b" | "c" | "d" | undefined;
+    if (subKey && tfAns[subKey] === "Đ") {
+      highlightElementContent(itemEl, REVIEW_HIGHLIGHT_RED, doc);
+    }
+  });
+
+  if (tfItemEls.length <= 1) {
+    // Fallback: <br>-separated a) ... <br> b) ... <br> c) ... <br> d) ... inside one <p>
+    for (const node of qNodes) {
+      if (node.querySelector("br") === null) continue;
+      const segments: Node[][] = [[]];
+      for (const child of Array.from(node.childNodes)) {
+        if (
+          child.nodeType === Node.ELEMENT_NODE &&
+          (child as HTMLElement).tagName.toLowerCase() === "br"
+        ) {
+          segments.push([]);
+        } else {
+          segments[segments.length - 1].push(child);
+        }
+      }
+      let matchedAny = false;
+      for (const seg of segments) {
+        const segText = seg
+          .map((n) => n.textContent || "")
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const m = segText.match(/^([a-d])\s*[\.\)\:]/i);
+        const subKey = m ? (m[1].toLowerCase() as "a" | "b" | "c" | "d") : undefined;
+        if (subKey && tfAns[subKey] === "Đ") {
+          applyColorToInlineSpanNodes(seg, REVIEW_HIGHLIGHT_RED, doc);
+          matchedAny = true;
+        }
+      }
+      if (matchedAny) return;
+    }
+  }
+}
+
+function highlightMatchingQuestionNodes(
+  qNodes: HTMLElement[],
+  pairMap: Map<number, string>,
+  doc: Document
+): void {
+  if (pairMap.size === 0) return;
+
+  const sortedEntries = Array.from(pairMap.entries()).sort((a, b) => a[0] - b[0]);
+  const colorByLeft = new Map<number, string>();
+  const colorByRight = new Map<string, string>();
+  sortedEntries.forEach(([leftNum, rightLetter], idx) => {
+    const color = MATCHING_PAIR_PALETTE[idx % MATCHING_PAIR_PALETTE.length];
+    colorByLeft.set(leftNum, color);
+    colorByRight.set(rightLetter.toUpperCase(), color);
+  });
+
+  for (const node of qNodes) {
+    if (node.tagName.toLowerCase() !== "table") continue;
+    const tbl = node as HTMLTableElement;
+    if (!isMatchingTable(tbl) && !tbl.classList.contains("omr-matching-table")) continue;
+
+    const rows = Array.from(tbl.querySelectorAll("tr")).filter(
+      (tr) => tr.closest("table") === tbl
+    );
+    for (const tr of rows.slice(1)) {
+      const cells = Array.from(tr.children) as HTMLElement[];
+      const cellA = cells[0];
+      const cellB =
+        cells.slice(1).find((c) => {
+          const t = (c.textContent || "").replace(/\s+/g, " ").trim();
+          return /^[A-Za-z]\s*[\.\)\:\-]/.test(t);
+        }) || cells[cells.length - 1];
+
+      if (cellA) {
+        const txtA = (cellA.textContent || "").replace(/\s+/g, " ").trim();
+        const mA = txtA.match(/^(\d+)\s*[\.\)\:\-]/);
+        if (mA) {
+          const leftNum = parseInt(mA[1], 10);
+          const rightLetter = pairMap.get(leftNum);
+          const color = colorByLeft.get(leftNum);
+          if (color && rightLetter) {
+            highlightElementContent(cellA, color, doc, `[→ ${rightLetter}]`);
+          }
+        }
+      }
+
+      if (cellB && cellB !== cellA) {
+        const txtB = (cellB.textContent || "").replace(/\s+/g, " ").trim();
+        const mB = txtB.match(/^([A-Za-z])\s*[\.\)\:\-]/);
+        if (mB) {
+          const rightLetter = mB[1].toUpperCase();
+          const color = colorByRight.get(rightLetter);
+          if (color) {
+            highlightElementContent(cellB, color, doc);
+          }
+        }
+      }
+    }
+    return;
+  }
+}
+
+export function applyAnswerReviewHighlighting(
+  examContainer: HTMLElement,
+  keyContainer: HTMLElement,
+  doc: Document
+): void {
+  stripAnswerReviewHighlighting(examContainer);
+
+  const flatKeyEls = flattenSectionContainerNodes(
+    Array.from(keyContainer.children) as HTMLElement[]
+  );
+  if (flatKeyEls.length === 0) return;
+
+  const flatExamEls = flattenSectionContainerNodes(
+    Array.from(examContainer.children) as HTMLElement[]
+  );
+
+  const { mcqMap, tfMap, matchingMap } = extractExamAnswerKeyFromElements(
+    flatKeyEls,
+    flatExamEls
+  );
+  if (mcqMap.size === 0 && tfMap.size === 0 && matchingMap.size === 0) return;
+
+  let currentSectionKind: ExamSectionKind | null = null;
+  let currentQNum: number | null = null;
+  let currentQNodes: HTMLElement[] = [];
+
+  const flushQuestion = () => {
+    if (currentQNum === null || currentQNodes.length === 0) {
+      currentQNodes = [];
+      return;
+    }
+
+    if (currentSectionKind === "mcq") {
+      const correctLetter = mcqMap.get(currentQNum);
+      if (correctLetter) {
+        highlightMcqQuestionNodes(currentQNodes, correctLetter, doc);
+      }
+    } else if (currentSectionKind === "true_false") {
+      const tfAns = tfMap.get(currentQNum);
+      if (tfAns) {
+        highlightTrueFalseQuestionNodes(currentQNodes, tfAns, doc);
+      }
+    } else if (currentSectionKind === "matching") {
+      const pairMap = matchingMap.get(currentQNum);
+      if (pairMap && pairMap.size > 0) {
+        highlightMatchingQuestionNodes(currentQNodes, pairMap, doc);
+      }
+    }
+
+    currentQNodes = [];
+  };
+
+  for (const el of flatExamEls) {
+    if (
+      el.classList.contains("exam-header-block") ||
+      el.classList.contains("omr-header-block")
+    ) {
+      continue;
+    }
+    if (
+      el.tagName.toLowerCase() === "table" &&
+      isStudentOrKeyMcqGridTable(el as HTMLTableElement)
+    ) {
+      continue;
+    }
+
+    const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+    const detectedSection = classifySectionHeading(txt);
+    if (detectedSection !== null) {
+      flushQuestion();
+      currentSectionKind = detectedSection;
+      currentQNum = null;
+      continue;
+    }
+
+    const qNum =
+      el.tagName.toLowerCase() !== "table" ? extractQuestionNumber(txt) : null;
+    if (qNum !== null) {
+      flushQuestion();
+      currentQNum = qNum;
+      currentQNodes = [el];
+      continue;
+    }
+
+    if (currentQNum !== null) {
+      currentQNodes.push(el);
+    }
+  }
+  flushQuestion();
+}
+
+export function toggleAnswerReviewHighlightingOnHtml(
+  rawHtml: string,
+  enabled: boolean
+): string {
+  if (!rawHtml || typeof DOMParser === "undefined") return rawHtml;
+  const trimmed = rawHtml.trim();
+  if (!trimmed.includes("<")) return rawHtml;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(rawHtml, "text/html");
+    const { examNodes, keyNodes } = splitAtAnswerKey(doc.body);
+    const examContainer = doc.createElement("div");
+    examNodes.forEach((n) => examContainer.appendChild(n));
+    const keyContainer = doc.createElement("div");
+    keyNodes.forEach((n) => keyContainer.appendChild(n));
+
+    if (enabled) {
+      applyAnswerReviewHighlighting(examContainer, keyContainer, doc);
+    } else {
+      stripAnswerReviewHighlighting(examContainer);
+    }
+
+    const headStyles = Array.from(doc.head?.querySelectorAll("style") || [])
+      .map((s) => s.outerHTML)
+      .join("\n");
+    return `${headStyles}${examContainer.innerHTML}${keyContainer.innerHTML}`;
+  } catch {
+    return rawHtml;
+  }
+}
+
 /**
  * Applies the selected Exam Answer Format ('direct' vs 'omr-sheet') cleanly on exam HTML
  * while leaving HƯỚNG DẪN CHẤM intact (and fixing any wide MCQ grids).
@@ -823,6 +1330,11 @@ export function applyExamAnswerFormat(
       }
       if (options?.hideLevelTags) {
         stripCognitiveLevelTagsFromExam(examContainer);
+      }
+      if (options?.highlightAnswersForReview) {
+        applyAnswerReviewHighlighting(examContainer, keyContainer, doc);
+      } else {
+        stripAnswerReviewHighlighting(examContainer);
       }
     }
 

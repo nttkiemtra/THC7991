@@ -1,6 +1,12 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { X, Sparkles, Cpu, ShieldCheck, CheckCircle2 } from "lucide-react";
-import { AI_MODE_OPTIONS, normalizeAIMode } from "../services/geminiService";
+import {
+  AI_MODE_OPTIONS,
+  formatModelDisplayName,
+  getValidModels,
+  normalizeAIMode,
+  type ValidModelCatalog,
+} from "../services/geminiService";
 
 interface Props {
   isOpen: boolean;
@@ -15,6 +21,15 @@ const SettingsModal: React.FC<Props> = ({
   aiModel,
   setAiModel,
 }) => {
+  const [catalog, setCatalog] = useState<ValidModelCatalog | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    getValidModels()
+      .then(setCatalog)
+      .catch(() => {});
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const activeMode = normalizeAIMode(aiModel);
@@ -33,7 +48,7 @@ const SettingsModal: React.FC<Props> = ({
                 Chế độ AI tạo đề thông minh
               </h2>
               <p className="text-xs text-slate-500">
-                Tối ưu chất lượng câu hỏi chuẩn đặc tả & chống gián đoạn hạn mức
+                Gemini 4 Hydrogen &amp; Gemini 3.8 Flash · Tối ưu Free Tier &amp; Paid Tier
               </p>
             </div>
           </div>
@@ -106,20 +121,39 @@ const SettingsModal: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Smart routing + 429 protection info */}
+          {/* Smart routing + discovery info */}
           <div className="p-4 bg-emerald-50 border border-emerald-100 rounded-xl flex gap-3">
             <ShieldCheck className="w-5 h-5 text-emerald-600 mt-0.5 flex-shrink-0" />
-            <div className="text-xs text-emerald-900 leading-relaxed space-y-1">
+            <div className="text-xs text-emerald-900 leading-relaxed space-y-1.5">
               <p className="font-bold">
-                Cơ chế định tuyến, tối ưu tốc độ &amp; chống lỗi 504 / 429 tự động
+                Chuẩn suy luận Gemini 4 (<code>thinkingLevel</code>) &amp; nén JSON tiết kiệm token
               </p>
               <p>
-                Ở chế độ <strong>Tự động thông minh</strong>, hệ thống ưu tiên{" "}
-                <strong>Flash</strong> với mức suy luận thích ứng (nhanh gọn khi
-                lập Ma trận &amp; Đặc tả, cân bằng khi soạn Đề thi) để phản hồi
-                mượt dưới giới hạn thời gian máy chủ và tự động chuyển dự phòng
-                nếu gặp lỗi 429 hoặc chậm phản hồi.
+                Các bước đọc tài liệu, Ma trận &amp; Đặc tả chạy ở mức suy luận{" "}
+                <strong>thấp (low)</strong> để phản hồi siêu tốc; bước biên soạn
+                Đề thi tự động nâng lên mức suy luận <strong>cao (high)</strong>{" "}
+                kèm nén Bảng đặc tả sang JSON gọn. Nếu gặp giới hạn hạn mức hoặc
+                lỗi phân quyền Free Key, hệ thống tự động lùi mượt mà sang mô hình
+                dự phòng.
               </p>
+              {catalog && (
+                <p className="text-[11px] text-emerald-800 pt-1 border-t border-emerald-200/70">
+                  Khả dụng trên API Key:{" "}
+                  {catalog.flash[0]
+                    ? formatModelDisplayName(catalog.flash[0])
+                    : "—"}{" "}
+                  ·{" "}
+                  {catalog.flash[1]
+                    ? formatModelDisplayName(catalog.flash[1])
+                    : "—"}{" "}
+                  ·{" "}
+                  {catalog.flashLite[0]
+                    ? formatModelDisplayName(catalog.flashLite[0])
+                    : "—"}{" "}
+                  ·{" "}
+                  {catalog.pro[0] ? formatModelDisplayName(catalog.pro[0]) : "—"}
+                </p>
+              )}
             </div>
           </div>
 

@@ -1,4 +1,6 @@
 import * as XLSX from "xlsx";
+import type { QuestionConfig } from "../types";
+import { getActiveQuestionTypes } from "./questionTypeUtils";
 
 export type McqLetter = "A" | "B" | "C" | "D";
 export type TfSubKey = "a" | "b" | "c" | "d";
@@ -91,6 +93,7 @@ export interface MultiCodeKeyMeta {
   grade?: string;
   examType?: string;
   duration?: number;
+  questionConfig?: QuestionConfig;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,12 +348,17 @@ function detectCognitiveLevel(stemText: string): CognitiveLevel {
   return "UNKNOWN";
 }
 
-function classifySectionHeading(text: string): ExamSectionKind | null {
+export function classifySectionHeading(text: string): ExamSectionKind | null {
   const t = normalizeText(text);
-  if (!/^(?:PHẦN|Phần|DẠNG|Dạng)\s*(?:[IVX]+|\d+)\b/i.test(t)) {
+  const isPartHeading =
+    /^(?:PHẦN|Phần|DẠNG|Dạng)\s*(?:[IVX]+|\d+)\b/i.test(t) ||
+    /^[IVX]+\s*[\.\:\-–]\s*(?:TRẮC\s*NGHIỆM|CÂU\s*(?:HỎI|TRẮC\s*NGHIỆM)|ĐÚNG|GHÉP|NỐI|ĐIỀN|TỰ\s*LUẬN)/i.test(
+      t
+    );
+  if (!isPartHeading) {
     return null;
   }
-  if (/đúng\s*\/?\s*sai/i.test(t)) return "true_false";
+  if (/đúng\s*[\/\-–—]?\s*sai/i.test(t)) return "true_false";
   if (/ghép\s*nối|nối\s*cột/i.test(t)) return "matching";
   if (/điền\s*khuyết|điền\s*(?:từ|vào)/i.test(t)) return "fill_blank";
   if (/tự\s*luận/i.test(t)) return "essay";
@@ -358,31 +366,70 @@ function classifySectionHeading(text: string): ExamSectionKind | null {
   return "other";
 }
 
-function extractQuestionNumber(text: string): number | null {
-  const m = normalizeText(text).match(/^Câu\s*(\d+)\s*[\.\:\(\-–]/i);
+export function extractQuestionNumber(text: string): number | null {
+  const m = normalizeText(text).match(
+    /^Câu\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s+\S|\s*$)/i
+  );
   if (!m) return null;
   return parseInt(m[1], 10);
 }
 
 /**
- * Replaces the leading "Câu X" label inside a question's first element
+ * Replaces the leading "Câu X" (or "Câu X*") label inside a question's first element
  * while preserving all inline tags (<b>, <strong>, etc.), Scratch blocks, and styling.
  */
 function replaceLeadingQuestionNumber(el: HTMLElement, newNumber: number): void {
   const doc = el.ownerDocument;
   if (!doc) return;
 
-  // Walk text nodes in document order to find the first occurrence of "Câu <num>"
+  // Walk text nodes in document order to find the first occurrence of "Câu <num>" (with optional "*")
   const walker = doc.createTreeWalker(el, 4 /* NodeFilter.SHOW_TEXT */);
   let node = walker.nextNode();
+  const visited: Text[] = [];
   while (node) {
-    const val = node.nodeValue || "";
-    if (/Câu\s*\d+/i.test(val)) {
-      node.nodeValue = val.replace(/Câu\s*\d+/i, `Câu ${newNumber}`);
+    const tNode = node as Text;
+    const val = tNode.nodeValue || "";
+    if (/Câu\s*\d+\s*\*?/i.test(val)) {
+      tNode.nodeValue = val.replace(/Câu\s*\d+\s*\*?/i, `Câu ${newNumber}`);
       return;
     }
+    visited.push(tNode);
     node = walker.nextNode();
   }
+
+  // Fallback when "Câu" and "13*" are split across adjacent inline elements (e.g., <b>Câu</b> <b>13*.</b>)
+  for (let i = 0; i < visited.length; i++) {
+    const a = visited[i].nodeValue || "";
+    if (!/Câu\s*$/i.test(a)) continue;
+    let j = i + 1;
+    let hadInterveningSpace = /\s$/.test(a);
+    while (j < visited.length && /^\s*$/.test(visited[j].nodeValue || "")) {
+      if ((visited[j].nodeValue || "").length > 0) hadInterveningSpace = true;
+      j++;
+    }
+    if (j < visited.length) {
+      const b = visited[j].nodeValue || "";
+      if (/^\s*\d+\s*\*?/.test(b)) {
+        visited[j].nodeValue = b.replace(
+          /^\s*\d+\s*\*?/,
+          hadInterveningSpace ? `${newNumber}` : ` ${newNumber}`
+        );
+        return;
+      }
+    }
+  }
+}
+
+function updateSectionQuestionRangeText(
+  html: string,
+  startQ: number,
+  endQ: number
+): string {
+  if (!html || endQ < startQ) return html;
+  return html.replace(
+    /(từ\s+câu\s+)\d+(\s*(?:đến(?:\s+câu)?|\-|–)\s*(?:câu\s*)?)\d+/gi,
+    (_m, p1, p2) => `${p1}${startQ}${p2}${endQ}`
+  );
 }
 
 /**
@@ -529,20 +576,33 @@ interface ParsedBaseKey {
   rawKeyHtml: string;
 }
 
+export function flattenSectionContainerNodes(nodes: HTMLElement[]): HTMLElement[] {
+  const flat: HTMLElement[] = [];
+  for (const el of nodes) {
+    const tag = el.tagName?.toLowerCase();
+    if (
+      (tag === "div" || tag === "section" || tag === "article") &&
+      !el.classList.contains("exam-header-block") &&
+      !el.classList.contains("omr-header-block") &&
+      !el.classList.contains("omr-tf-list") &&
+      !el.classList.contains("scratch-block-mount") &&
+      el.querySelector("h1, h2, h3, h4, p, table, div") !== null
+    ) {
+      flat.push(...flattenSectionContainerNodes(Array.from(el.children) as HTMLElement[]));
+      continue;
+    }
+    flat.push(el);
+  }
+  return flat;
+}
+
 function splitBodyAtAnswerKey(body: HTMLElement): {
   examElements: HTMLElement[];
   keyElements: HTMLElement[];
 } {
-  // Flatten a single outer wrapper div if body only wraps everything in 1 container
-  let children = Array.from(body.children) as HTMLElement[];
-  while (
-    children.length === 1 &&
-    children[0].tagName.toLowerCase() === "div" &&
-    !children[0].classList.contains("exam-header-block") &&
-    !children[0].classList.contains("omr-header-block")
-  ) {
-    children = Array.from(children[0].children) as HTMLElement[];
-  }
+  const children = flattenSectionContainerNodes(
+    Array.from(body.children) as HTMLElement[]
+  );
 
   const keyStartIdx = children.findIndex((el) => {
     const txt = normalizeText(el.textContent || "");
@@ -1038,22 +1098,47 @@ function parseBaseAnswerKey(
 
     // ---- 2) True/False key parsing ----
     if (currentKind === "true_false") {
+      const TF_PAIR_REGEX =
+        /(?<![a-zA-ZÀ-ỹ0-9_])([a-d])\s*[\)\.\:\-–]\s*(Đúng|Sai|True|False|Đ|S)(?![a-zA-ZÀ-ỹ0-9_])/gi;
+
       if (tag === "table") {
         const tbl = el as HTMLTableElement;
         const rows = Array.from(tbl.querySelectorAll("tr")).filter(
           (tr) => tr.closest("table") === tbl
         );
-        const headerCells = Array.from(rows[0]?.children || []).map((c) =>
+
+        // Locate real header row (handles optional leading title row like <th colspan="3">Câu 13</th>)
+        let headerRowIdx = 0;
+        for (let ri = 0; ri < Math.min(2, rows.length); ri++) {
+          const rCells = Array.from(rows[ri].children).map((c) =>
+            normalizeText(c.textContent || "").toLowerCase()
+          );
+          if (
+            rCells.length >= 2 &&
+            (/phương\s*án|lệnh\s*hỏi|^ý\b|^câu\b|nội\s*dung/i.test(rCells[0] || "") ||
+              rCells.some((h) => h === "đ" || h.includes("đúng") || h === "s" || h.includes("sai")))
+          ) {
+            headerRowIdx = ri;
+            break;
+          }
+        }
+
+        const headerCells = Array.from(rows[headerRowIdx]?.children || []).map((c) =>
           normalizeText(c.textContent || "").toLowerCase()
         );
+        const firstHeaderRowText = normalizeText(rows[0]?.textContent || "");
+        const headerQMatch = firstHeaderRowText.match(/Câu\s*(\d+)/i);
+        if (headerQMatch && headerRowIdx > 0) {
+          lastSeenQuestionNum = parseInt(headerQMatch[1], 10);
+        }
 
-        // Format 2a: Wide summary table (Câu | a | b | c | d)
+        // Format 2a: Wide summary table (Câu | a | b | c | d  OR  Câu | Ý a) | Ý b) | Ý c) | Ý d))
         if (
           headerCells.length >= 5 &&
           /câu/i.test(headerCells[0] || "") &&
-          headerCells[1]?.startsWith("a")
+          /^(?:ý\s*)?a\b/i.test(headerCells[1] || "")
         ) {
-          for (const tr of rows.slice(1)) {
+          for (const tr of rows.slice(headerRowIdx + 1)) {
             const cells = Array.from(tr.children).map((c) =>
               normalizeText(c.textContent || "")
             );
@@ -1064,70 +1149,139 @@ function parseBaseAnswerKey(
               const v = parseTfValue(cells[ki + 1] || "");
               if (v) entry[k] = v;
             });
-            if (Object.keys(entry).length > 0) tfMap.set(qNum, entry);
+            if (Object.keys(entry).length > 0) {
+              tfMap.set(qNum, entry);
+              tfSeqIdx++;
+            }
           }
+          lastSeenQuestionNum = null;
         } else {
-          // Format 2b: Per-question 3-col table (Phương án | Đúng | Sai) OR 2-col (Phương án | Đáp án)
-          const targetQNum =
-            lastSeenQuestionNum ?? tfOrderedQNums[tfSeqIdx] ?? null;
-          if (targetQNum !== null) {
-            const entry: TfAnswerMap = {};
-            const has3Cols = headerCells.length >= 3;
+          // Format 2c: Combined rubric table (| Câu 13 | a) Đúng, b) Sai, c) Đúng, d) Sai | 1,0đ |)
+          let parsedCombinedRows = false;
+          for (const tr of rows.slice(headerRowIdx + 1)) {
+            const cells = Array.from(tr.children).map((c) =>
+              normalizeText(c.textContent || "")
+            );
+            const c0 = cells[0] || "";
+            const rowQMatch = c0.match(/^Câu\s*(\d+)\b/i);
+            const joinedRest = cells.slice(1).join(" ");
+            const inlinePairs = Array.from(joinedRest.matchAll(TF_PAIR_REGEX));
+            if (rowQMatch && inlinePairs.length >= 2) {
+              const qNum = parseInt(rowQMatch[1], 10);
+              const entry: TfAnswerMap = tfMap.get(qNum) || {};
+              for (const pm of inlinePairs) {
+                const k = pm[1].toLowerCase() as TfSubKey;
+                const v = parseTfValue(pm[2]);
+                if (v) entry[k] = v;
+              }
+              if (Object.keys(entry).length > 0) {
+                tfMap.set(qNum, entry);
+                tfSeqIdx++;
+                parsedCombinedRows = true;
+              }
+            }
+          }
+
+          if (!parsedCombinedRows) {
+            // Format 2b: Per-question 3-col (Phương án | Đúng | Sai) OR 2-col (Phương án | Đáp án) OR multi-question grouped table
             const dungColIdx = headerCells.findIndex(
               (h) => h === "đ" || h.includes("đúng")
             );
             const saiColIdx = headerCells.findIndex(
               (h) => h === "s" || h.includes("sai")
             );
+            const hasExplicitDsCols =
+              dungColIdx !== -1 && saiColIdx !== -1 && headerCells.length >= 3;
 
-            rows.slice(1).forEach((tr, ri) => {
+            let activeTableQNum =
+              lastSeenQuestionNum ?? tfOrderedQNums[tfSeqIdx] ?? null;
+            let currentEntry: TfAnswerMap = {};
+
+            const commitTableEntry = () => {
+              if (activeTableQNum !== null && Object.keys(currentEntry).length > 0) {
+                tfMap.set(activeTableQNum, { ...currentEntry });
+                tfSeqIdx++;
+              }
+              currentEntry = {};
+            };
+
+            const isBlankMark = (s: string) =>
+              !s || /^(?:[-–—_\s☐○]+|\[\s*\])$/.test(s);
+            const isExplicitDungMark = (s: string) =>
+              /^(?:x|✓|✔|✔️|☑|☒|✅|●|•|đ|đúng|true|1)$/i.test(s);
+            const isExplicitSaiText = (s: string) =>
+              /^(?:sai|false|s|0)$/i.test(s);
+            const isExplicitDungText = (s: string) =>
+              /^(?:đ|đúng|true)$/i.test(s);
+
+            rows.slice(headerRowIdx + 1).forEach((tr, ri) => {
               const cells = Array.from(tr.children).map((c) =>
                 normalizeText(c.textContent || "")
               );
-              const mKey = (cells[0] || "").match(/^([a-d])\b/i);
+              const rowTxt = cells.join(" ");
+              // Check if a sub-header row introduces a new Câu X inside a single table
+              const subQMatch = (cells[0] || "").match(/^Câu\s*(\d+)\b/i);
+              if (subQMatch && cells.length <= 2) {
+                commitTableEntry();
+                activeTableQNum = parseInt(subQMatch[1], 10);
+                return;
+              }
+              if (/tổng|lưu ý|quy đổi/i.test(rowTxt) && !/^[a-d]\b/i.test(cells[0] || "")) {
+                return;
+              }
+
+              const mKey = (cells[0] || "").match(/^(?:ý\s*)?([a-d])\b/i);
               const subKey = (
-                mKey ? mKey[1].toLowerCase() : TF_KEYS[ri]
+                mKey ? mKey[1].toLowerCase() : TF_KEYS[Object.keys(currentEntry).length] ?? TF_KEYS[ri]
               ) as TfSubKey | undefined;
               if (!subKey || !TF_KEYS.includes(subKey)) return;
 
-              if (has3Cols && dungColIdx !== -1 && saiColIdx !== -1) {
+              if (hasExplicitDsCols) {
                 const dungMark = normalizeText(cells[dungColIdx] || "");
                 const saiMark = normalizeText(cells[saiColIdx] || "");
-                if (dungMark && !saiMark) entry[subKey] = "Đ";
-                else if (saiMark && !dungMark) entry[subKey] = "S";
-                else if (/[x✓✔đ]/i.test(dungMark)) entry[subKey] = "Đ";
-                else if (/[x✓✔s]/i.test(saiMark)) entry[subKey] = "S";
+                const dungEmpty = isBlankMark(dungMark);
+                const saiEmpty = isBlankMark(saiMark);
+                if (isExplicitSaiText(dungMark) && saiEmpty) currentEntry[subKey] = "S";
+                else if (isExplicitDungText(saiMark) && dungEmpty) currentEntry[subKey] = "Đ";
+                else if (!dungEmpty && saiEmpty) currentEntry[subKey] = "Đ";
+                else if (!saiEmpty && dungEmpty) currentEntry[subKey] = "S";
+                else if (isExplicitDungMark(dungMark) && !isExplicitDungMark(saiMark)) currentEntry[subKey] = "Đ";
+                else if (isExplicitDungMark(saiMark) && !isExplicitDungMark(dungMark)) currentEntry[subKey] = "S";
               } else if (cells.length >= 2) {
-                const v = parseTfValue(cells[cells.length - 1] || "");
-                if (v) entry[subKey] = v;
+                for (let ci = 1; ci < cells.length; ci++) {
+                  const v = parseTfValue(cells[ci] || "");
+                  if (v) {
+                    currentEntry[subKey] = v;
+                    break;
+                  }
+                }
               }
             });
 
-            if (Object.keys(entry).length > 0) {
-              tfMap.set(targetQNum, entry);
-              tfSeqIdx++;
-              lastSeenQuestionNum = null;
-            }
+            commitTableEntry();
+            lastSeenQuestionNum = null;
           }
         }
       } else {
-        // Inline text: "Câu 13: a) Đúng, b) Sai, c) Đúng, d) Sai" or "a - Đ, b - S..."
-        const subMatches = Array.from(
-          txt.matchAll(/\b([a-d])\s*[\)\.\:\-–]\s*(Đúng|Sai|Đ|S)\b/gi)
-        );
-        if (subMatches.length >= 2) {
+        // Inline or multi-line text: "Câu 13: a) Đúng, b) Sai..." OR separate lines "a) Đúng" ... "d) Sai"
+        const subMatches = Array.from(txt.matchAll(TF_PAIR_REGEX));
+        if (subMatches.length >= 1) {
           const targetQNum =
             lastSeenQuestionNum ?? tfOrderedQNums[tfSeqIdx] ?? null;
           if (targetQNum !== null) {
-            const entry: TfAnswerMap = tfMap.get(targetQNum) || {};
+            const existing = tfMap.get(targetQNum);
+            const isNewEntry = !existing;
+            const entry: TfAnswerMap = existing || {};
             for (const m of subMatches) {
               const k = m[1].toLowerCase() as TfSubKey;
               const v = parseTfValue(m[2]);
               if (v) entry[k] = v;
             }
             tfMap.set(targetQNum, entry);
-            tfSeqIdx++;
-            lastSeenQuestionNum = null;
+            if (isNewEntry) tfSeqIdx++;
+            if (Object.keys(entry).length >= 4 || entry.d !== undefined) {
+              lastSeenQuestionNum = null;
+            }
           }
         }
       }
@@ -1135,52 +1289,97 @@ function parseBaseAnswerKey(
 
     // ---- 3) Matching key parsing ----
     if (currentKind === "matching") {
-      const targetQNum =
-        lastSeenQuestionNum ?? matchingOrderedQNums[matchingSeqIdx] ?? null;
-      if (tag === "table" && targetQNum !== null) {
+      if (tag === "table") {
         const tbl = el as HTMLTableElement;
         const rows = Array.from(tbl.querySelectorAll("tr")).filter(
           (tr) => tr.closest("table") === tbl
         );
-        const pairMap = matchingMap.get(targetQNum) || new Map<number, string>();
+
+        // First check if this table encodes multiple questions (row-per-question: | Câu 15 | 1-B, 2-A |)
+        let parsedMultiRowMatching = false;
         for (const tr of rows) {
           const cells = Array.from(tr.children).map((c) =>
             normalizeText(c.textContent || "")
           );
-          if (cells.length >= 2) {
-            // Check cell pair like "1 | B" or "1-B" inside cells
-            const leftNum = parseInt(cells[0].replace(/\D+/g, ""), 10);
-            const rightMatch = cells[cells.length - 1]
-              .toUpperCase()
-              .match(/^([A-Z])\b/);
-            if (!Number.isNaN(leftNum) && rightMatch) {
-              pairMap.set(leftNum, rightMatch[1]);
-              continue;
+          const rowQMatch = (cells[0] || "").match(/^Câu\s*(\d+)\b/i);
+          if (rowQMatch && cells.length >= 2) {
+            const rowQNum = parseInt(rowQMatch[1], 10);
+            const restTxt = cells.slice(1).join(" ");
+            const rowPairs = matchingMap.get(rowQNum) || new Map<number, string>();
+            for (const pm of restTxt.matchAll(
+              /\b(\d+)\s*(?:[-–—→:]|nối\s*với)\s*([A-Z])\b/gi
+            )) {
+              rowPairs.set(parseInt(pm[1], 10), pm[2].toUpperCase());
             }
-            const joined = cells.join(" ");
-            for (const pm of joined.matchAll(/(\d+)\s*[-–—→:]\s*([A-Z])\b/gi)) {
-              pairMap.set(parseInt(pm[1], 10), pm[2].toUpperCase());
+            if (rowPairs.size > 0) {
+              matchingMap.set(rowQNum, rowPairs);
+              matchingSeqIdx++;
+              parsedMultiRowMatching = true;
             }
           }
         }
-        if (pairMap.size > 0) {
-          matchingMap.set(targetQNum, pairMap);
-          matchingSeqIdx++;
+
+        if (!parsedMultiRowMatching) {
+          const targetQNum =
+            lastSeenQuestionNum ?? matchingOrderedQNums[matchingSeqIdx] ?? null;
+          if (targetQNum !== null) {
+            const pairMap = matchingMap.get(targetQNum) || new Map<number, string>();
+            for (const tr of rows) {
+              const cells = Array.from(tr.children).map((c) =>
+                normalizeText(c.textContent || "")
+              );
+              if (cells.length >= 2) {
+                // Check cell pair like "1 | B" or "1-B" inside cells
+                const leftNum = parseInt(cells[0].replace(/\D+/g, ""), 10);
+                const rightMatch = cells[cells.length - 1]
+                  .toUpperCase()
+                  .match(/^([A-Z])\b/);
+                if (!Number.isNaN(leftNum) && rightMatch) {
+                  pairMap.set(leftNum, rightMatch[1]);
+                  continue;
+                }
+                const joined = cells.join(" ");
+                for (const pm of joined.matchAll(/(\d+)\s*[-–—→:]\s*([A-Z])\b/gi)) {
+                  pairMap.set(parseInt(pm[1], 10), pm[2].toUpperCase());
+                }
+              }
+            }
+            if (pairMap.size > 0) {
+              matchingMap.set(targetQNum, pairMap);
+              matchingSeqIdx++;
+              lastSeenQuestionNum = null;
+            }
+          }
+        } else {
           lastSeenQuestionNum = null;
         }
-      } else if (targetQNum !== null) {
-        const pairMap = matchingMap.get(targetQNum) || new Map<number, string>();
-        // Strip leading "Câu X:" so question number isn't mistaken for pair 1
-        const bodyTxt = txt.replace(/^Câu\s*\d+\s*[\.\:\-–]?\s*/i, "");
-        for (const pm of bodyTxt.matchAll(
-          /\b(\d+)\s*(?:[-–—→:]|nối\s*với)\s*([A-Z])\b/gi
-        )) {
-          pairMap.set(parseInt(pm[1], 10), pm[2].toUpperCase());
-        }
-        if (pairMap.size > 0) {
-          matchingMap.set(targetQNum, pairMap);
-          matchingSeqIdx++;
-          lastSeenQuestionNum = null;
+      } else {
+        // Support single or multi-question inline paragraphs ("Câu 15: 1-B, 2-A ... Câu 16: 1-A, 2-B")
+        const segments = /Câu\s*\d+/i.test(txt)
+          ? txt.split(/(?=Câu\s*\d+\b)/i).filter((s) => s.trim())
+          : [txt];
+
+        for (const seg of segments) {
+          const segQMatch = seg.match(/^Câu\s*(\d+)/i);
+          const targetQNum =
+            (segQMatch ? parseInt(segQMatch[1], 10) : null) ??
+            lastSeenQuestionNum ??
+            matchingOrderedQNums[matchingSeqIdx] ??
+            null;
+          if (targetQNum === null) continue;
+          const pairMap = matchingMap.get(targetQNum) || new Map<number, string>();
+          // Strip leading "Câu X:" or "Câu X*:" so question number isn't mistaken for pair 1
+          const bodyTxt = seg.replace(/^Câu\s*\d+\s*\*?\s*[\.\:\-–]?\s*/i, "");
+          for (const pm of bodyTxt.matchAll(
+            /\b(\d+)\s*(?:[-–—→:]|nối\s*với)\s*([A-Z])\b/gi
+          )) {
+            pairMap.set(parseInt(pm[1], 10), pm[2].toUpperCase());
+          }
+          if (pairMap.size > 0) {
+            matchingMap.set(targetQNum, pairMap);
+            matchingSeqIdx++;
+            lastSeenQuestionNum = null;
+          }
         }
       }
     }
@@ -1213,7 +1412,7 @@ function parseBaseAnswerKey(
         if (qNum !== null) {
           const cleaned = replaceLeadingPrefixHtml(
             el.innerHTML,
-            /Câu\s*\d+\s*[\.\:\-–]?/,
+            /Câu\s*\d+\s*\*?\s*[\.\:\-–]?/,
             ""
           );
           if (cleaned) {
@@ -1232,6 +1431,89 @@ function parseBaseAnswerKey(
     fillBlankMap,
     essayKeyHtml: essayNodesHtml.join("\n"),
     rawKeyHtml: keyElements.map((el) => el.outerHTML).join("\n"),
+  };
+}
+
+export function extractExamAnswerKeyFromElements(
+  keyElements: HTMLElement[],
+  examElements?: HTMLElement[]
+): Pick<ParsedBaseKey, "mcqMap" | "tfMap" | "matchingMap" | "fillBlankMap"> {
+  const sections: ParsedSection[] = [];
+  if (examElements && examElements.length > 0) {
+    let currentKind: ExamSectionKind | null = null;
+    const tfNums: number[] = [];
+    const matchingNums: number[] = [];
+    const fillNums: number[] = [];
+    for (const el of examElements) {
+      const txt = normalizeText(el.textContent || "");
+      const sec = classifySectionHeading(txt);
+      if (sec !== null) {
+        currentKind = sec;
+        continue;
+      }
+      if (el.tagName?.toLowerCase() === "table") continue;
+      const qNum = extractQuestionNumber(txt);
+      if (qNum !== null) {
+        if (currentKind === "true_false") tfNums.push(qNum);
+        else if (currentKind === "matching") matchingNums.push(qNum);
+        else if (currentKind === "fill_blank") fillNums.push(qNum);
+      }
+    }
+    if (tfNums.length > 0) {
+      sections.push({
+        kind: "true_false",
+        headingHtml: "",
+        headingText: "",
+        introNodesHtml: [],
+        tfQuestions: tfNums.map((origNumber) => ({
+          origNumber,
+          stemNodesHtml: [],
+          subItems: [],
+          sourceFormat: "table",
+          rawNodesHtml: [],
+        })),
+      });
+    }
+    if (matchingNums.length > 0) {
+      sections.push({
+        kind: "matching",
+        headingHtml: "",
+        headingText: "",
+        introNodesHtml: [],
+        matchingQuestions: matchingNums.map((origNumber) => ({
+          origNumber,
+          stemNodesHtml: [],
+          colCount: 2,
+          colAHeaderHtml: "",
+          colBHeaderHtml: "",
+          colCHeaderHtml: "",
+          colAItems: [],
+          colBItems: [],
+          trailingNodesHtml: [],
+          rawNodesHtml: [],
+        })),
+      });
+    }
+    if (fillNums.length > 0) {
+      sections.push({
+        kind: "fill_blank",
+        headingHtml: "",
+        headingText: "",
+        introNodesHtml: [],
+        genericQuestions: fillNums.map((origNumber) => ({
+          origNumber,
+          nodesHtml: [],
+        })),
+      });
+    }
+  }
+
+  const parsed = parseBaseAnswerKey(keyElements, sections);
+  return {
+    mcqMap: parsed.mcqMap,
+    tfMap: parsed.tfMap,
+    matchingMap: parsed.matchingMap,
+    fillBlankMap: parsed.fillBlankMap,
   };
 }
 
@@ -1295,7 +1577,7 @@ function buildTfSubItemsHtml(
     const ps = orderedItems
       .map(
         ({ item, newKey }) =>
-          `<p class="omr-tf-item" style="margin:0 0 0 14px; text-align:justify;"><b>${newKey})</b> ${item.contentHtml}</p>`
+          `<p class="omr-tf-item" style="margin:0 0 0 16px; text-align:left;"><b>${newKey})</b> ${item.contentHtml}</p>`
       )
       .join("\n");
     return `<div class="omr-tf-list" style="margin:0;">\n${ps}\n</div>`;
@@ -1491,6 +1773,84 @@ function updateQuestionNumbersInHtml(
   return htmlList;
 }
 
+/**
+ * Final safeguard sweep across assembled exam body HTML:
+ * Guarantees a single continuous globalQuestionIndex (1 -> N) across ALL sections
+ * without ever resetting or duplicating numbers across sections, and updates section
+ * range instructions ("từ câu X đến câu Y") to match the exact new range.
+ */
+function enforceContinuousExamQuestionNumbering(
+  blocksHtml: string[],
+  parseDoc: (html: string) => Document
+): string[] {
+  const joined = blocksHtml.join("\n");
+  const doc = parseDoc(joined);
+  const children = Array.from(doc.body.children) as HTMLElement[];
+
+  let globalQuestionIndex = 1;
+  let curHeadingEl: HTMLElement | null = null;
+  let curIntroEls: HTMLElement[] = [];
+  let curStartQ: number | null = null;
+  let curEndQ: number | null = null;
+
+  const flushRange = () => {
+    if (curStartQ === null || curEndQ === null) return;
+    if (curHeadingEl) {
+      const updated = updateSectionQuestionRangeText(
+        curHeadingEl.innerHTML,
+        curStartQ,
+        curEndQ
+      );
+      if (updated !== curHeadingEl.innerHTML) curHeadingEl.innerHTML = updated;
+    }
+    for (const introEl of curIntroEls) {
+      const updated = updateSectionQuestionRangeText(
+        introEl.innerHTML,
+        curStartQ,
+        curEndQ
+      );
+      if (updated !== introEl.innerHTML) introEl.innerHTML = updated;
+    }
+  };
+
+  for (const el of children) {
+    const tag = el.tagName.toLowerCase();
+    if (tag === "table") continue;
+    if (
+      el.classList.contains("exam-header-block") ||
+      el.classList.contains("omr-header-block")
+    ) {
+      continue;
+    }
+    const txt = normalizeText(el.textContent || "");
+    if (!txt) continue;
+
+    if (classifySectionHeading(txt) !== null) {
+      flushRange();
+      curHeadingEl = el;
+      curIntroEls = [];
+      curStartQ = null;
+      curEndQ = null;
+      continue;
+    }
+
+    if (extractQuestionNumber(txt) !== null) {
+      const assigned = globalQuestionIndex++;
+      if (curStartQ === null) curStartQ = assigned;
+      curEndQ = assigned;
+      replaceLeadingQuestionNumber(el, assigned);
+      continue;
+    }
+
+    if (curStartQ === null) {
+      curIntroEls.push(el);
+    }
+  }
+  flushRange();
+
+  return Array.from(doc.body.children).map((c) => c.outerHTML);
+}
+
 function updateExamCodeInPreamble(
   preambleHtml: string[],
   examCode: string,
@@ -1664,11 +2024,14 @@ export function generateShuffledExamVariants(
     }> = [];
     const mcqDistribution: Record<McqLetter, number> = { A: 0, B: 0, C: 0, D: 0 };
 
-    let nextQNum = 1;
+    let globalQuestionIndex = 1;
     let essayCount = 0;
+    let hadAnyNumberShift = false;
     const essayRenumberMap = new Map<number, number>();
 
     for (const sec of parsedSections) {
+      const sectionStartIdx = bodyBlocks.length;
+      const sectionStartQ = globalQuestionIndex;
       bodyBlocks.push(sec.headingHtml);
       bodyBlocks.push(...sec.introNodesHtml);
 
@@ -1705,7 +2068,8 @@ export function generateShuffledExamVariants(
 
         for (let qi = 0; qi < orderedMcqs.length; qi++) {
           const q = orderedMcqs[qi];
-          const assignedQNum = nextQNum++;
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
           const origAns = baseKey.mcqMap.get(q.origNumber);
 
           if (isBase || q.options.length !== 4 || !origAns) {
@@ -1858,9 +2222,13 @@ export function generateShuffledExamVariants(
             ? [...sec.tfQuestions]
             : derangedShuffle(sec.tfQuestions, rng);
 
-        for (const q of orderedTf) {
-          const assignedQNum = nextQNum++;
-          const origKey = baseKey.tfMap.get(q.origNumber);
+        orderedTf.forEach((q) => {
+          const origTfPos = sec.tfQuestions!.indexOf(q);
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
+          const origKey =
+            baseKey.tfMap.get(q.origNumber) ||
+            (origTfPos >= 0 ? Array.from(baseKey.tfMap.values())[origTfPos] : undefined);
 
           if (isBase || q.subItems.length < 2) {
             bodyBlocks.push(
@@ -1870,13 +2238,11 @@ export function generateShuffledExamVariants(
                 parseDoc
               )
             );
-            if (origKey) {
-              tfAnswers.push({
-                questionNumber: assignedQNum,
-                items: { ...origKey },
-              });
-            }
-            continue;
+            tfAnswers.push({
+              questionNumber: assignedQNum,
+              items: origKey ? { ...origKey } : {},
+            });
+            return;
           }
 
           const shuffledSubs = derangedShuffle(q.subItems, rng);
@@ -1905,6 +2271,12 @@ export function generateShuffledExamVariants(
             questionNumber: assignedQNum,
             items: newKeyItems,
           });
+        });
+        const sectionEndQ = globalQuestionIndex - 1;
+        if (sectionEndQ >= sectionStartQ) {
+          for (let bi = sectionStartIdx; bi < sectionStartIdx + 1 + sec.introNodesHtml.length; bi++) {
+            bodyBlocks[bi] = updateSectionQuestionRangeText(bodyBlocks[bi], sectionStartQ, sectionEndQ);
+          }
         }
         continue;
       }
@@ -1916,9 +2288,13 @@ export function generateShuffledExamVariants(
             ? [...sec.matchingQuestions]
             : derangedShuffle(sec.matchingQuestions, rng);
 
-        for (const q of orderedMatching) {
-          const assignedQNum = nextQNum++;
-          const origPairs = baseKey.matchingMap.get(q.origNumber);
+        orderedMatching.forEach((q) => {
+          const origMPos = sec.matchingQuestions!.indexOf(q);
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
+          const origPairs =
+            (origMPos >= 0 ? Array.from(baseKey.matchingMap.values())[origMPos] : undefined) ||
+            baseKey.matchingMap.get(q.origNumber);
 
           if (
             isBase ||
@@ -1941,7 +2317,7 @@ export function generateShuffledExamVariants(
                 );
             }
             matchingAnswers.push({ questionNumber: assignedQNum, pairs });
-            continue;
+            return;
           }
 
           // Independently shuffle Column A and Column B
@@ -1989,6 +2365,12 @@ export function generateShuffledExamVariants(
             questionNumber: assignedQNum,
             pairs: newPairs,
           });
+        });
+        const sectionEndQ = globalQuestionIndex - 1;
+        if (sectionEndQ >= sectionStartQ) {
+          for (let bi = sectionStartIdx; bi < sectionStartIdx + 1 + sec.introNodesHtml.length; bi++) {
+            bodyBlocks[bi] = updateSectionQuestionRangeText(bodyBlocks[bi], sectionStartQ, sectionEndQ);
+          }
         }
         continue;
       }
@@ -2000,17 +2382,27 @@ export function generateShuffledExamVariants(
             ? [...sec.genericQuestions]
             : derangedShuffle(sec.genericQuestions, rng);
 
-        for (const q of orderedFb) {
-          const assignedQNum = nextQNum++;
+        orderedFb.forEach((q) => {
+          const origFbPos = sec.genericQuestions!.indexOf(q);
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
           bodyBlocks.push(
             ...updateQuestionNumbersInHtml(q.nodesHtml, assignedQNum, parseDoc)
           );
-          const ansHtml = baseKey.fillBlankMap.get(q.origNumber);
+          const ansHtml =
+            (origFbPos >= 0 ? Array.from(baseKey.fillBlankMap.values())[origFbPos] : undefined) ||
+            baseKey.fillBlankMap.get(q.origNumber);
           if (ansHtml) {
             fillBlankAnswers.push({
               questionNumber: assignedQNum,
               answerHtml: ansHtml,
             });
+          }
+        });
+        const sectionEndQ = globalQuestionIndex - 1;
+        if (sectionEndQ >= sectionStartQ) {
+          for (let bi = sectionStartIdx; bi < sectionStartIdx + 1 + sec.introNodesHtml.length; bi++) {
+            bodyBlocks[bi] = updateSectionQuestionRangeText(bodyBlocks[bi], sectionStartQ, sectionEndQ);
           }
         }
         continue;
@@ -2019,12 +2411,19 @@ export function generateShuffledExamVariants(
       // ---- SECTION: ESSAY (Keep unchanged at end, update continuous numbering if needed) ----
       if (sec.kind === "essay" && sec.genericQuestions) {
         for (const q of sec.genericQuestions) {
-          const assignedQNum = nextQNum++;
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
           essayCount++;
           essayRenumberMap.set(q.origNumber, assignedQNum);
           bodyBlocks.push(
             ...updateQuestionNumbersInHtml(q.nodesHtml, assignedQNum, parseDoc)
           );
+        }
+        const sectionEndQ = globalQuestionIndex - 1;
+        if (sectionEndQ >= sectionStartQ) {
+          for (let bi = sectionStartIdx; bi < sectionStartIdx + 1 + sec.introNodesHtml.length; bi++) {
+            bodyBlocks[bi] = updateSectionQuestionRangeText(bodyBlocks[bi], sectionStartQ, sectionEndQ);
+          }
         }
         continue;
       }
@@ -2032,13 +2431,26 @@ export function generateShuffledExamVariants(
       // ---- OTHER SECTIONS ----
       if (sec.genericQuestions) {
         for (const q of sec.genericQuestions) {
-          const assignedQNum = nextQNum++;
+          const assignedQNum = globalQuestionIndex++;
+          if (assignedQNum !== q.origNumber) hadAnyNumberShift = true;
           bodyBlocks.push(
             ...updateQuestionNumbersInHtml(q.nodesHtml, assignedQNum, parseDoc)
           );
         }
+        const sectionEndQ = globalQuestionIndex - 1;
+        if (sectionEndQ >= sectionStartQ) {
+          for (let bi = sectionStartIdx; bi < sectionStartIdx + 1 + sec.introNodesHtml.length; bi++) {
+            bodyBlocks[bi] = updateSectionQuestionRangeText(bodyBlocks[bi], sectionStartQ, sectionEndQ);
+          }
+        }
       }
     }
+
+    // Update section range descriptions for MCQ section as well (in case of trailing adjustment)
+    const finalBodyBlocks = enforceContinuousExamQuestionNumbering(
+      bodyBlocks,
+      parseDoc
+    );
 
     // Update any essay question number references in essayKeyHtml if essay numbers shifted
     let variantEssayKeyHtml = baseKey.essayKeyHtml;
@@ -2046,34 +2458,47 @@ export function generateShuffledExamVariants(
       ([orig, next]) => orig !== next
     );
     if (variantEssayKeyHtml && hasEssayShift) {
-      // Use temporary placeholder tokens to avoid cascade replacement collisions
-      essayRenumberMap.forEach((next, orig) => {
+      const expectedEssayNums = Array.from(essayRenumberMap.values());
+      const existingEssayMatches = Array.from(
+        variantEssayKeyHtml.matchAll(/Câu\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s|$)/gi)
+      ).map((m) => parseInt(m[1], 10));
+      const alreadyAligned =
+        expectedEssayNums.length > 0 &&
+        expectedEssayNums.every((n) => existingEssayMatches.includes(n)) &&
+        existingEssayMatches.length >= expectedEssayNums.length &&
+        expectedEssayNums.every((n, i) => existingEssayMatches[i] === n);
+
+      if (!alreadyAligned) {
+        // Use temporary placeholder tokens to avoid cascade replacement collisions
+        essayRenumberMap.forEach((next, orig) => {
+          variantEssayKeyHtml = variantEssayKeyHtml.replace(
+            new RegExp(`Câu\\s*${orig}(?:\\s*\\*)?(?=\\s*[\\.\\:\\(\\-–]|\\s|$)`, "gi"),
+            `__ESSAY_Q_NUM_${next}__`
+          );
+        });
         variantEssayKeyHtml = variantEssayKeyHtml.replace(
-          new RegExp(`Câu\\s*${orig}\\b`, "gi"),
-          `__ESSAY_Q_NUM_${next}__`
+          /__ESSAY_Q_NUM_(\d+)__/g,
+          "Câu $1"
         );
-      });
-      variantEssayKeyHtml = variantEssayKeyHtml.replace(
-        /__ESSAY_Q_NUM_(\d+)__/g,
-        "Câu $1"
-      );
+      }
     }
 
-    const examOnlyHtml = `${headStyles}${bodyBlocks.join("\n")}`;
+    const examOnlyHtml = `${headStyles}${finalBodyBlocks.join("\n")}`;
 
-    // For base exam (101), keep original rich HƯỚNG DẪN CHẤM if present (with code label in title),
-    // and for shuffled variants (102, 103, ...), emit exact synchronized HƯỚNG DẪN CHẤM!
-    const keyOnlyHtml = isBase && baseKey.rawKeyHtml
-      ? baseKey.rawKeyHtml
-      : buildSingleVariantKeyHtml(
-          code,
-          parsedSections,
-          mcqAnswers,
-          tfAnswers,
-          matchingAnswers,
-          fillBlankAnswers,
-          variantEssayKeyHtml
-        );
+    // For base exam (101), keep original rich HƯỚNG DẪN CHẤM only if all question numbers matched verbatim;
+    // if any duplicate/missing numbering was repaired, rebuild synchronized HƯỚNG DẪN CHẤM automatically!
+    const keyOnlyHtml =
+      isBase && baseKey.rawKeyHtml && !hadAnyNumberShift
+        ? baseKey.rawKeyHtml
+        : buildSingleVariantKeyHtml(
+            code,
+            parsedSections,
+            mcqAnswers,
+            tfAnswers,
+            matchingAnswers,
+            fillBlankAnswers,
+            variantEssayKeyHtml
+          );
 
     const fullHtml = `${examOnlyHtml}\n${keyOnlyHtml}`;
 
@@ -2116,13 +2541,49 @@ export function generateShuffledExamVariants(
 // 7. Multi-Code Combined Answer Key HTML & Excel Builders
 // ---------------------------------------------------------------------------
 
+function normalizeEssayHeadingRoman(
+  essayHtml: string,
+  roman: string
+): string {
+  if (!essayHtml || !essayHtml.trim()) return "";
+  const hasPartHeading = /(?:PHẦN|Phần)\s+[IVX]+\b/i.test(essayHtml);
+  if (hasPartHeading) {
+    return essayHtml.replace(
+      /(PHẦN|Phần)(\s+)[IVX]+\b/i,
+      (_m, word, ws) => `${word}${ws}${roman}`
+    );
+  }
+  return `<p style="margin:10px 0 6px 0;"><b>PHẦN ${roman}. HƯỚNG DẪN CHẤM TỰ LUẬN (DÙNG CHUNG CÁC MÃ ĐỀ)</b></p>\n${essayHtml}`;
+}
+
+function formatTfOmrSummary(items: TfAnswerMap): string {
+  const parts = TF_KEYS.map((k) => {
+    const val = items[k];
+    return val ? `${k}-${val}` : `${k}-?`;
+  });
+  return parts.join(", ");
+}
+
+function stripHtmlTagsForExcel(html: string): string {
+  return (html || "")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<\/(?:p|div|li|tr)>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Generates a print-ready, Word-export-ready HTML document containing:
  * - Horizontal MCQ cross-reference table: Câu | Mã 101 | Mã 102 | Mã 103 | ...
- * - Synchronized True/False answers per exam code
+ * - Synchronized True/False answers per exam code (Ý a..d + OMR summary + GDPT 2018 scale)
  * - Synchronized Matching pairs per exam code
  * - Synchronized Fill-in-the-blank answers per exam code
- * - Detailed Essay grading rubric
+ * - Detailed Essay grading rubric with sequential Roman part numbering
  */
 export function buildMultiCodeAnswerKeyHtml(
   bundle: ShuffledExamBundle,
@@ -2130,6 +2591,16 @@ export function buildMultiCodeAnswerKeyHtml(
 ): string {
   const { variants } = bundle;
   if (variants.length === 0) return "";
+
+  const activeConfigTypes = meta?.questionConfig
+    ? new Set(getActiveQuestionTypes(meta.questionConfig).map((t) => t.key))
+    : null;
+
+  const includeMcq = bundle.hasMcq || Boolean(activeConfigTypes?.has("type1") && variants.some((v) => v.mcqAnswers.length > 0));
+  const includeTf = bundle.hasTf || Boolean(activeConfigTypes?.has("type2"));
+  const includeMatching = bundle.hasMatching || Boolean(activeConfigTypes?.has("type3") && variants.some((v) => v.matchingAnswers.length > 0));
+  const includeFillBlank = bundle.hasFillBlank || Boolean(activeConfigTypes?.has("type4") && variants.some((v) => v.fillBlankAnswers.length > 0));
+  const includeEssay = Boolean(bundle.essayKeyHtml) || bundle.hasEssay || Boolean(activeConfigTypes?.has("essay"));
 
   const subjectLabel = meta?.subject ? `MÔN: ${meta.subject.toUpperCase()}` : "";
   const gradeLabel = meta?.grade ? `KHỐI ${meta.grade}` : "";
@@ -2148,7 +2619,7 @@ export function buildMultiCodeAnswerKeyHtml(
   let partNum = 0;
 
   // 1) MCQ Horizontal Cross-Reference Matrix (Câu | Mã 101 | Mã 102 | ...)
-  if (bundle.hasMcq) {
+  if (includeMcq) {
     partNum++;
     const roman = toRomanNumeral(partNum);
     blocks.push(
@@ -2191,8 +2662,8 @@ export function buildMultiCodeAnswerKeyHtml(
     </table>`);
   }
 
-  // 2) True / False Matrix per Exam Code
-  if (bundle.hasTf) {
+  // 2) True / False Matrix per Exam Code (immediately after MCQ and before Matching)
+  if (includeTf) {
     partNum++;
     const roman = toRomanNumeral(partNum);
     blocks.push(
@@ -2201,41 +2672,56 @@ export function buildMultiCodeAnswerKeyHtml(
 
     const rowsHtml: string[] = [];
     for (const v of variants) {
-      v.tfAnswers.forEach((tf, idx) => {
+      const tfList = v.tfAnswers;
+      if (tfList.length === 0) {
+        rowsHtml.push(`<tr>
+          <td style="width:13%; border:1px solid black; padding:4px; text-align:center; vertical-align:middle; font-weight:bold;">Mã ${escapeHtml(v.code)}</td>
+          <td colspan="6" style="width:87%; border:1px solid black; padding:4px; text-align:center; font-style:italic;">(Chưa có dữ liệu đáp án Đúng/Sai)</td>
+        </tr>`);
+        continue;
+      }
+      tfList.forEach((tf, idx) => {
         const formatVal = (val?: TfValue) =>
           val === "Đ" ? "Đúng" : val === "S" ? "Sai" : "-";
+        const omrSummary = formatTfOmrSummary(tf.items);
         const codeCell =
           idx === 0
-            ? `<td rowspan="${v.tfAnswers.length}" style="width:16%; border:1px solid black; padding:4px; text-align:center; vertical-align:middle; font-weight:bold;">Mã ${escapeHtml(v.code)}</td>`
+            ? `<td rowspan="${tfList.length}" style="width:13%; border:1px solid black; padding:4px; text-align:center; vertical-align:middle; font-weight:bold;">Mã ${escapeHtml(v.code)}</td>`
             : "";
         rowsHtml.push(`<tr>
           ${codeCell}
-          <td style="width:14%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Câu ${tf.questionNumber}</td>
-          <td style="width:17.5%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.a)}</td>
-          <td style="width:17.5%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.b)}</td>
-          <td style="width:17.5%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.c)}</td>
-          <td style="width:17.5%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.d)}</td>
+          <td style="width:10%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Câu ${tf.questionNumber}</td>
+          <td style="width:12%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.a)}</td>
+          <td style="width:12%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.b)}</td>
+          <td style="width:12%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.c)}</td>
+          <td style="width:12%; border:1px solid black; padding:4px; text-align:center;">${formatVal(tf.items.d)}</td>
+          <td style="width:29%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">${escapeHtml(omrSummary)}</td>
         </tr>`);
       });
     }
 
-    blocks.push(`<table border="1" style="width:100%; border-collapse:collapse; border:1px solid black; margin:4pt 0 12pt 0;">
+    blocks.push(`<table border="1" style="width:100%; border-collapse:collapse; border:1px solid black; margin:4pt 0 6pt 0;">
       <thead>
         <tr>
-          <th style="width:16%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Mã đề</th>
-          <th style="width:14%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Câu</th>
-          <th style="width:17.5%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý a)</th>
-          <th style="width:17.5%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý b)</th>
-          <th style="width:17.5%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý c)</th>
-          <th style="width:17.5%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý d)</th>
+          <th style="width:13%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Mã đề</th>
+          <th style="width:10%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Câu</th>
+          <th style="width:12%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý a)</th>
+          <th style="width:12%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý b)</th>
+          <th style="width:12%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý c)</th>
+          <th style="width:12%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Ý d)</th>
+          <th style="width:29%; border:1px solid black; padding:4px; text-align:center; font-weight:bold;">Chuỗi OMR</th>
         </tr>
       </thead>
       <tbody>${rowsHtml.join("\n")}</tbody>
     </table>`);
+
+    blocks.push(
+      `<p style="margin:2px 0 12px 0; font-style:italic;"><b>Thang điểm quy đổi chuẩn:</b> Đúng 1 ý: 0,1đ; Đúng 2 ý: 0,25đ; Đúng 3 ý: 0,5đ; Đúng 4 ý: 1,0đ.</p>`
+    );
   }
 
   // 3) Matching Pairs Table per Exam Code
-  if (bundle.hasMatching) {
+  if (includeMatching) {
     partNum++;
     const roman = toRomanNumeral(partNum);
     blocks.push(
@@ -2273,7 +2759,7 @@ export function buildMultiCodeAnswerKeyHtml(
   }
 
   // 4) Fill-in-the-blank Table per Exam Code
-  if (bundle.hasFillBlank) {
+  if (includeFillBlank) {
     partNum++;
     const roman = toRomanNumeral(partNum);
     blocks.push(
@@ -2307,10 +2793,13 @@ export function buildMultiCodeAnswerKeyHtml(
     </table>`);
   }
 
-  // 5) Essay Grading Rubric (shared across all codes)
-  if (bundle.essayKeyHtml) {
+  // 5) Essay Grading Rubric (shared across all codes, normalized sequential Roman numeral)
+  if (includeEssay && bundle.essayKeyHtml) {
+    partNum++;
+    const roman = toRomanNumeral(partNum);
+    const normalizedEssayHtml = normalizeEssayHeadingRoman(bundle.essayKeyHtml, roman);
     blocks.push(
-      `<div style="margin-top:12px;">${bundle.essayKeyHtml}</div>`
+      `<div style="margin-top:12px;">${normalizedEssayHtml}</div>`
     );
   }
 
@@ -2320,7 +2809,8 @@ export function buildMultiCodeAnswerKeyHtml(
 /**
  * Generates an Excel (.xlsx) workbook with:
  * - Sheet 1 "Dap_an_Trac_nghiem": Câu | Mã 101 | Mã 102 | ... (OMR scanner ready)
- * - Sheet 2 "Dung_Sai_Ghep_noi": Detailed per-code T/F and Matching answers
+ * - Sheet 2 "Dung_Sai_Ghep_noi": Detailed per-code T/F (with OMR string & GDPT 2018 scale), Matching & Fill-blank answers
+ * - Sheet 3 "Huong_dan_Tu_luan": Shared Essay grading rubric (when present)
  */
 export function buildMultiCodeAnswerKeyExcelBlob(
   bundle: ShuffledExamBundle,
@@ -2329,10 +2819,27 @@ export function buildMultiCodeAnswerKeyExcelBlob(
   const wb = XLSX.utils.book_new();
   const { variants } = bundle;
 
+  const activeConfigTypes = meta?.questionConfig
+    ? new Set(getActiveQuestionTypes(meta.questionConfig).map((t) => t.key))
+    : null;
+
+  const includeMcq = bundle.hasMcq || Boolean(activeConfigTypes?.has("type1") && variants.some((v) => v.mcqAnswers.length > 0));
+  const includeTf = bundle.hasTf || Boolean(activeConfigTypes?.has("type2"));
+  const includeMatching = bundle.hasMatching || Boolean(activeConfigTypes?.has("type3") && variants.some((v) => v.matchingAnswers.length > 0));
+  const includeFillBlank = bundle.hasFillBlank || Boolean(activeConfigTypes?.has("type4") && variants.some((v) => v.fillBlankAnswers.length > 0));
+  const includeEssay = Boolean(bundle.essayKeyHtml) || bundle.hasEssay || Boolean(activeConfigTypes?.has("essay"));
+
+  let partNum = 0;
+  const mcqRoman = includeMcq ? toRomanNumeral(++partNum) : "";
+  const tfRoman = includeTf ? toRomanNumeral(++partNum) : "";
+  const matchRoman = includeMatching ? toRomanNumeral(++partNum) : "";
+  const fbRoman = includeFillBlank ? toRomanNumeral(++partNum) : "";
+  const essayRoman = includeEssay ? toRomanNumeral(++partNum) : "";
+
   // Sheet 1: MCQ Cross-Reference Matrix
   const mcqRows: (string | number)[][] = [];
   mcqRows.push([
-    `BẢNG ĐÁP ÁN TRẮC NGHIỆM - ${(meta?.subject || "").toUpperCase()} ${meta?.grade ? `KHỐI ${meta.grade}` : ""}`.trim(),
+    `${mcqRoman ? `PHẦN ${mcqRoman}. ` : ""}BẢNG ĐÁP ÁN TRẮC NGHIỆM - ${(meta?.subject || "").toUpperCase()} ${meta?.grade ? `KHỐI ${meta.grade}` : ""}`.trim(),
   ]);
   mcqRows.push(["Câu", ...variants.map((v) => `Mã ${v.code}`)]);
 
@@ -2354,16 +2861,19 @@ export function buildMultiCodeAnswerKeyExcelBlob(
   wsMcq["!cols"] = [{ wch: 10 }, ...variants.map(() => ({ wch: 12 }))];
   XLSX.utils.book_append_sheet(wb, wsMcq, "Dap_an_Trac_nghiem");
 
-  // Sheet 2: True/False & Matching per Exam Code
-  if (bundle.hasTf || bundle.hasMatching) {
+  // Sheet 2: True/False, Matching & Fill-in-the-blank per Exam Code
+  if (includeTf || includeMatching || includeFillBlank) {
     const detailRows: (string | number)[][] = [];
-    if (bundle.hasTf) {
-      detailRows.push(["PHẦN ĐÚNG / SAI"]);
-      detailRows.push(["Mã đề", "Câu", "Ý a)", "Ý b)", "Ý c)", "Ý d)"]);
+    if (includeTf) {
+      detailRows.push([`PHẦN ${tfRoman}. ĐÁP ÁN ĐÚNG / SAI THEO TỪNG MÃ ĐỀ`]);
+      detailRows.push([
+        "Thang điểm quy đổi chuẩn: Đúng 1 ý: 0,1đ; Đúng 2 ý: 0,25đ; Đúng 3 ý: 0,5đ; Đúng 4 ý: 1,0đ.",
+      ]);
+      detailRows.push(["Mã đề", "Câu", "Ý a)", "Ý b)", "Ý c)", "Ý d)", "Chuỗi OMR"]);
       for (const v of variants) {
         for (const tf of v.tfAnswers) {
           const fmt = (val?: TfValue) =>
-            val === "Đ" ? "Đúng" : val === "S" ? "Sai" : "";
+            val === "Đ" ? "Đúng" : val === "S" ? "Sai" : "-";
           detailRows.push([
             `Mã ${v.code}`,
             `Câu ${tf.questionNumber}`,
@@ -2371,14 +2881,15 @@ export function buildMultiCodeAnswerKeyExcelBlob(
             fmt(tf.items.b),
             fmt(tf.items.c),
             fmt(tf.items.d),
+            formatTfOmrSummary(tf.items),
           ]);
         }
       }
       detailRows.push([]);
     }
 
-    if (bundle.hasMatching) {
-      detailRows.push(["PHẦN GHÉP NỐI"]);
+    if (includeMatching) {
+      detailRows.push([`PHẦN ${matchRoman}. ĐÁP ÁN GHÉP NỐI THEO TỪNG MÃ ĐỀ`]);
       detailRows.push(["Mã đề", "Câu", "Đáp án ghép nối"]);
       for (const v of variants) {
         for (const m of v.matchingAnswers) {
@@ -2389,18 +2900,66 @@ export function buildMultiCodeAnswerKeyExcelBlob(
           ]);
         }
       }
+      detailRows.push([]);
+    }
+
+    if (includeFillBlank) {
+      detailRows.push([`PHẦN ${fbRoman}. ĐÁP ÁN ĐIỀN KHUYẾT THEO TỪNG MÃ ĐỀ`]);
+      detailRows.push(["Mã đề", "Câu", "Đáp án"]);
+      for (const v of variants) {
+        for (const fb of v.fillBlankAnswers) {
+          detailRows.push([
+            `Mã ${v.code}`,
+            `Câu ${fb.questionNumber}`,
+            stripHtmlTagsForExcel(fb.answerHtml),
+          ]);
+        }
+      }
     }
 
     const wsDetail = XLSX.utils.aoa_to_sheet(detailRows);
     wsDetail["!cols"] = [
       { wch: 12 },
       { wch: 10 },
-      { wch: 14 },
-      { wch: 14 },
-      { wch: 14 },
-      { wch: 14 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 30 },
     ];
     XLSX.utils.book_append_sheet(wb, wsDetail, "Dung_Sai_Ghep_noi");
+  }
+
+  // Sheet 3: Essay Rubric (when present)
+  if (includeEssay && bundle.essayKeyHtml) {
+    const essayRows: (string | number)[][] = [];
+    essayRows.push([`PHẦN ${essayRoman}. HƯỚNG DẪN CHẤM TỰ LUẬN (DÙNG CHUNG CÁC MÃ ĐỀ)`]);
+    const normalizedEssayHtml = normalizeEssayHeadingRoman(bundle.essayKeyHtml, essayRoman);
+    const blockLines = normalizedEssayHtml
+      .replace(/<\/tr>/gi, "\n")
+      .replace(/<\/(?:p|div|li|h[1-6])>/gi, "\n")
+      .replace(/<\/(?:td|th)>/gi, " | ")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<[^>]+>/g, "")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .split("\n")
+      .map((line) => line.replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+
+    for (const line of blockLines) {
+      if (line.includes("|")) {
+        essayRows.push(line.split("|").map((c) => c.trim()).filter(Boolean));
+      } else {
+        essayRows.push([line]);
+      }
+    }
+
+    const wsEssay = XLSX.utils.aoa_to_sheet(essayRows);
+    wsEssay["!cols"] = [{ wch: 18 }, { wch: 65 }, { wch: 14 }];
+    XLSX.utils.book_append_sheet(wb, wsEssay, "Huong_dan_Tu_luan");
   }
 
   const wbout = XLSX.write(wb, { bookType: "xlsx", type: "array" });
