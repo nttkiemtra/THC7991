@@ -4,6 +4,7 @@ import {
   serverBatchExtractQuestions,
   serverConvertMatrixFileToHtml,
   serverExtractInfoFromDocuments,
+  serverGenerateBackupExam,
   serverGenerateStep1Matrix,
   serverGenerateStep2Specs,
   serverGenerateStep3Exam,
@@ -272,6 +273,40 @@ export async function handleGenerateExam(req: any, res: any) {
   }
 }
 
+export async function handleGenerateBackupExam(req: any, res: any) {
+  if (req.method && req.method !== "POST") {
+    return res.status(405).json({ error: "Method Not Allowed" });
+  }
+  try {
+    const { specsContent, officialExamHtml, data, aiMode, modelName } =
+      req.body || {};
+    if (
+      typeof specsContent !== "string" ||
+      typeof officialExamHtml !== "string" ||
+      !officialExamHtml.trim() ||
+      !data ||
+      typeof data !== "object" ||
+      !data.questionConfig
+    ) {
+      return res.status(400).json({
+        error:
+          "Dữ liệu đầu vào để tạo Đề dự phòng không hợp lệ (thiếu Bảng đặc tả hoặc Đề chính thức).",
+      });
+    }
+    const result = await serverGenerateBackupExam(
+      specsContent,
+      officialExamHtml,
+      data,
+      aiMode || modelName
+    );
+    return res.status(200).json(result);
+  } catch (err: any) {
+    console.error("Error in /api/gemini/backup-exam:", err);
+    const { status, message } = formatApiError(err, "Lỗi API Gemini.");
+    return res.status(status).json({ error: message });
+  }
+}
+
 /**
  * Registers all /api/* routes on an Express application.
  */
@@ -298,6 +333,7 @@ export function registerApiRoutes(app: Express): void {
   app.post("/api/gemini/matrix", handleGenerateMatrix);
   app.post("/api/gemini/specs", handleGenerateSpecs);
   app.post("/api/gemini/exam", handleGenerateExam);
+  app.post("/api/gemini/backup-exam", handleGenerateBackupExam);
 
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });

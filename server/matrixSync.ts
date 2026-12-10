@@ -16,6 +16,14 @@ import {
   type QuestionLevelKey,
   type KeyedSlotMap,
 } from "../utils/questionTypeUtils.ts";
+import {
+  formatExamTitleHeading,
+  formatSubjectGradeLine,
+  getSchoolLevelPrefix,
+  normalizeGradeLabel,
+  sanitizeVietnameseHtml,
+  sanitizeVietnameseText,
+} from "../utils/textSanitizer.ts";
 
 export interface QuestionSpecEntry {
   num: number;
@@ -676,6 +684,61 @@ function syncMatrixSummaryParagraph(
   table.after(summaryHtml);
 }
 
+/**
+ * Synchronizes non-table heading/title elements (e.g. MA TRẬN ĐỀ KIỂM TRA..., MÔN: ... - LỚP X)
+ * against `InputData` SSOT so stale grade/examType labels from AI never persist.
+ */
+function syncNonTableDocumentHeaders(
+  $: cheerio.CheerioAPI,
+  data: InputData
+): void {
+  const gradeInfo = normalizeGradeLabel(data.grade);
+  const canonicalTitle = formatExamTitleHeading(data.examType);
+  const canonicalSubjectGrade = formatSubjectGradeLine(data.subject, data.grade);
+
+  $("h1, h2, h3, h4, p, div").each((_, el) => {
+    const $el = $(el);
+    if ($el.closest("table").length > 0) return;
+    if ($el.find("table").length > 0) return;
+    const tag = el.tagName?.toLowerCase();
+    if ((tag === "div" || tag === "p") && $el.children("h1, h2, h3, h4, p, div").length > 0) {
+      return;
+    }
+    const rawHtml = $el.html() || "";
+    if (!rawHtml.trim()) return;
+
+    let updated = rawHtml;
+    if (gradeInfo.lopUpper) {
+      updated = updated.replace(/(?<![\p{L}\p{N}])LỚP\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.lopUpper);
+      updated = updated.replace(/(?<![\p{L}\p{N}])Lớp\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.display);
+      updated = updated.replace(/(?<![\p{L}\p{N}])KHỐI\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.khoiUpper);
+    }
+    if (/BÀI\s+KIỂM\s+TRA|KIỂM\s+TRA\s+KIỂM\s+TRA/i.test(updated)) {
+      updated = updated.replace(
+        /(?:BÀI\s+)?(?:KIỂM\s+TRA\s+)+[^\n<]{0,60}/gi,
+        (m) => {
+          if (/MA\s+TRẬN|BẢNG\s+ĐẶC\s+TẢ|HƯỚNG\s+DẪN/i.test(m)) {
+            return m.replace(/KIỂM\s+TRA\s+KIỂM\s+TRA/gi, "KIỂM TRA");
+          }
+          if (/^BÀI\s+KIỂM\s+TRA/i.test(m)) {
+            return canonicalTitle;
+          }
+          return m.replace(/KIỂM\s+TRA\s+KIỂM\s+TRA/gi, "KIỂM TRA");
+        }
+      );
+    }
+    if (/MÔN\s*:/i.test($el.text())) {
+      updated = updated.replace(
+        /MÔN\s*:\s*[^<\n]+/gi,
+        canonicalSubjectGrade
+      );
+    }
+    if (updated !== rawHtml) {
+      $el.html(updated);
+    }
+  });
+}
+
 export function reconcileMatrixHtml(
   matrixHtml: string,
   data: InputData,
@@ -1032,8 +1095,9 @@ export function reconcileMatrixHtml(
 
   const dynamicSummaryText = formatActiveQuestionSummary(activeTypes, actualCountsByType);
   syncMatrixSummaryParagraph($, table, dynamicSummaryText);
+  syncNonTableDocumentHeaders($, data);
 
-  return $.html();
+  return sanitizeVietnameseHtml($.html());
 }
 
 function buildFallbackSpecHtmlForLesson(
@@ -1242,8 +1306,193 @@ export function reconcileSpecsHtml(
   sTable.html(
     `${buildColgroupHtml(getSpecsColWidths(activeTypes.length))}${buildSpecsHeaderHtml(activeTypes)}<tbody>${bodyRowsHtml.join("")}${footerRow1}${footerRow2}${footerRow3}</tbody>`
   );
+  syncNonTableDocumentHeaders($s, data);
 
-  return $s.html();
+  return sanitizeVietnameseHtml($s.html());
+}
+
+export interface BackupSpecUpdateEntry {
+  lessonName: string;
+  bietAddition?: string;
+  hieuAddition?: string;
+  vanDungAddition?: string;
+}
+
+/**
+ * Bidirectional Spec Auto-Sync:
+ * Merges new GDPT 2018 indicator additions returned during Backup Exam generation
+ * into the corresponding lesson's "Mức độ kiểm tra, đánh giá" cell in `specsHtml`,
+ * without duplicating existing requirements or breaking rowspan/formatting.
+ */
+export function mergeBackupSpecUpdatesIntoSpecsHtml(
+  specsHtml: string,
+  updates?: BackupSpecUpdateEntry[]
+): { updatedSpecsHtml: string; didUpdate: boolean } {
+  if (!specsHtml || !specsHtml.trim() || !Array.isArray(updates) || updates.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+
+  const $ = cheerio.load(specsHtml);
+  const table = $("table").first();
+  if (table.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+
+  const grid = parseTableTo2DGrid($, table);
+  const bodyRows: Array<{ lessonName: string; specEl: Element }> = [];
+  for (const gRow of grid) {
+    if (gRow.isHeader || gRow.isFooter) continue;
+    const lessonCell = gRow.cells[2];
+    const specCell = gRow.cells[3];
+    if (!lessonCell?.el || !specCell?.el) continue;
+    const lessonText = $(lessonCell.el)
+      .text()
+      .replace(/\u00a0/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (lessonText) {
+      bodyRows.push({ lessonName: lessonText, specEl: specCell.el });
+    }
+  }
+
+  if (bodyRows.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+
+  const stripPrefixForMatch = (s: string) =>
+    normalizeMatchKey(s).replace(/^(?:bài|chủ\s*đề)\s*\d+[a-z]?\s*[\.\:\-–]?\s*/i, "");
+
+  const findTargetRow = (targetLesson: string) => {
+    const targetKey = normalizeMatchKey(targetLesson);
+    const targetShort = stripPrefixForMatch(targetLesson);
+    if (!targetKey) return null;
+
+    // 1. Exact match
+    for (const r of bodyRows) {
+      if (normalizeMatchKey(r.lessonName) === targetKey) return r;
+    }
+    // 2. Substring match
+    for (const r of bodyRows) {
+      const rk = normalizeMatchKey(r.lessonName);
+      if (rk.includes(targetKey) || targetKey.includes(rk)) return r;
+    }
+    // 3. Stripped lesson title match
+    if (targetShort) {
+      for (const r of bodyRows) {
+        const rs = stripPrefixForMatch(r.lessonName);
+        if (rs && (rs === targetShort || rs.includes(targetShort) || targetShort.includes(rs))) {
+          return r;
+        }
+      }
+    }
+    return null;
+  };
+
+  const isAlreadyCovered = (existingPlain: string, addition: string): boolean => {
+    const existNorm = normalizeMatchKey(existingPlain);
+    const addNorm = normalizeMatchKey(addition);
+    if (!addNorm) return true;
+    if (existNorm.includes(addNorm)) return true;
+
+    const addWords = addNorm.split(" ").filter((w) => w.length >= 2);
+    if (addWords.length >= 4) {
+      const hitCount = addWords.filter((w) => existNorm.includes(w)).length;
+      if (hitCount / addWords.length >= 0.85) return true;
+    }
+    return false;
+  };
+
+  const appendToLevelSection = (
+    cellHtml: string,
+    level: QuestionLevelKey,
+    addition: string
+  ): { nextHtml: string; changed: boolean } => {
+    const cleanAddition = sanitizeVietnameseText(addition, { trim: true })
+      .replace(/^(?:Nhận\s*biết|Thông\s*hiểu|Vận\s*dụng(?:\s*cao)?|Biết|Hiểu)\s*[:：]\s*/i, "")
+      .replace(/[;\s]+$/, "")
+      .trim();
+    if (!cleanAddition) return { nextHtml: cellHtml, changed: false };
+
+    const plainCell = cheerio.load(`<div>${cellHtml}</div>`)("div").text();
+    if (isAlreadyCovered(plainCell, cleanAddition)) {
+      return { nextHtml: cellHtml, changed: false };
+    }
+
+    const labelDisplay =
+      level === "biet" ? "Biết" : level === "hieu" ? "Hiểu" : "Vận dụng";
+    const escapedAddition = escapeHtmlText(cleanAddition);
+
+    // Match existing section up to the next level marker or end of cell
+    const nextMarkerLookahead =
+      level === "biet"
+        ? "(?=<br\\s*\\/?>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Thông\\s*hiểu|Hiểu|Vận\\s*dụng)|<(?:p|div)[^>]*>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Thông\\s*hiểu|Hiểu|Vận\\s*dụng)|$)"
+        : level === "hieu"
+          ? "(?=<br\\s*\\/?>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Vận\\s*dụng)|<(?:p|div)[^>]*>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Vận\\s*dụng)|$)"
+          : "$";
+
+    const sectionRegex = new RegExp(
+      `((?:<(?:strong|b)[^>]*>\\s*)?(?:${
+        level === "biet"
+          ? "Nhận\\s*biết|Biết"
+          : level === "hieu"
+            ? "Thông\\s*hiểu|Hiểu"
+            : "Vận\\s*dụng(?:\\s*cao)?"
+      })\\s*[:：]?\\s*(?:<\\/(?:strong|b)>\\s*)?[:：]?\\s*)([\\s\\S]*?)${nextMarkerLookahead}`,
+      "i"
+    );
+
+    if (sectionRegex.test(cellHtml)) {
+      const nextHtml = cellHtml.replace(sectionRegex, (_m, head, body) => {
+        const cleanBody = String(body || "").replace(/(?:<br\s*\/?>|\s|;|\.)+$/i, "").trim();
+        const sep = cleanBody ? "; " : "";
+        return `${head}${cleanBody}${sep}${escapedAddition}.`;
+      });
+      return { nextHtml, changed: nextHtml !== cellHtml };
+    }
+
+    // Section missing -> append neatly at the end
+    const prefix = cellHtml.trim() ? "<br/>" : "";
+    return {
+      nextHtml: `${cellHtml.trim()}${prefix}<strong>${labelDisplay}:</strong> ${escapedAddition}.`,
+      changed: true,
+    };
+  };
+
+  let didUpdate = false;
+  for (const upd of updates) {
+    if (!upd?.lessonName) continue;
+    const target = findTargetRow(upd.lessonName);
+    if (!target) continue;
+
+    let curHtml = $(target.specEl).html() || "";
+    let rowChanged = false;
+
+    if (upd.bietAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "biet", upd.bietAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+    if (upd.hieuAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "hieu", upd.hieuAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+    if (upd.vanDungAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "van_dung", upd.vanDungAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+
+    if (rowChanged) {
+      $(target.specEl).html(curHtml);
+      didUpdate = true;
+    }
+  }
+
+  return {
+    updatedSpecsHtml: didUpdate ? sanitizeVietnameseHtml($.html()) : specsHtml,
+    didUpdate,
+  };
 }
 
 function extractLevelRequirementFromSpecCell(
@@ -1267,23 +1516,160 @@ function extractLevelRequirementFromSpecCell(
   return normalized;
 }
 
-export function extractSpecsManifest(
+const DATA_QUESTION_TYPE_TO_KEY: Record<string, QuestionTypeKey> = {
+  multiple_choice: "type1",
+  true_false: "type2",
+  matching: "type3",
+  fill_blank: "type4",
+  essay: "essay",
+};
+
+/**
+ * Extracts explicit essay question scores (e.g. Câu 17 ... (2,0 điểm) -> 2.0)
+ * from the Official Exam HTML (before HƯỚNG DẪN CHẤM) so Backup Exam locks identical scores.
+ */
+export function extractEssayScoresFromExamHtml(
+  examHtml?: string
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (!examHtml || !examHtml.trim()) return result;
+
+  const $ = cheerio.load(examHtml);
+  $("style, script, noscript").remove();
+  const blocks = $("body").find("p, h1, h2, h3, h4, div, li").toArray();
+
+  for (const el of blocks) {
+    const txt = $(el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt) continue;
+    if (/^HƯỚNG\s*DẪN\s*CHẤM/i.test(txt) && txt.length < 180) break;
+
+    const qMatch = txt.match(/^Câu\s*(\d+)\s*[\.\:\(]/i);
+    if (!qMatch) continue;
+    const qNum = parseInt(qMatch[1], 10);
+    if (!Number.isFinite(qNum) || qNum <= 0) continue;
+
+    // Look for explicit point annotation like (2,0 điểm), (2.0 điểm), (1 điểm), (1,5 đ)
+    const scoreMatch = txt.match(/\(\s*(\d+(?:[.,]\d+)?)\s*(?:điểm|đ)\s*\)/i);
+    if (scoreMatch) {
+      const val = parseFloat(scoreMatch[1].replace(",", "."));
+      if (Number.isFinite(val) && val > 0 && val <= 10) {
+        result.set(qNum, Math.round(val * 100) / 100);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Resolves the actual QuestionTypeKey[] columns present in a Specs HTML table,
+ * prioritizing explicit `data-question-type` attributes and semantic column headers
+ * rather than trusting potentially stale `data.questionConfig`.
+ */
+function detectSpecsActualTypes(
+  $: cheerio.CheerioAPI,
+  table: cheerio.Cheerio<Element>,
+  fallbackActiveTypes: ActiveQuestionTypeInfo[]
+): QuestionTypeKey[] {
+  // 1. Check explicit data-question-type on thead row-2 headers
+  const headerTypeAttrs: QuestionTypeKey[] = [];
+  table.find("thead tr").each((_ri, tr) => {
+    $(tr)
+      .children("th[data-question-type], td[data-question-type]")
+      .each((_ci, cell) => {
+        const attr = ($(cell).attr("data-question-type") || "").trim().toLowerCase();
+        const mapped = DATA_QUESTION_TYPE_TO_KEY[attr];
+        if (mapped && !headerTypeAttrs.includes(mapped)) {
+          headerTypeAttrs.push(mapped);
+        }
+      });
+  });
+  if (headerTypeAttrs.length > 0) {
+    return headerTypeAttrs;
+  }
+
+  // 2. Fallback to semantic header/colspan detection
+  return detectIncomingTableTypeMapping($, table, "specs", fallbackActiveTypes);
+}
+
+export interface SpecsGroundTruth {
+  questionConfig: QuestionConfig;
+  essayScoreDistribution: { biet: number[]; hieu: number[]; van_dung: number[] };
+  activeTypes: ActiveQuestionTypeInfo[];
+  manifest: QuestionSpecEntry[];
+  derivedFromSpecsTable: boolean;
+}
+
+/**
+ * Derives the 100% authoritative question structure, active types, per-question cognitive
+ * levels, lessons, and locked essay scores directly from `specsHtml` (+ optional `officialExamHtml`),
+ * preventing stale/default `data.questionConfig` from injecting non-existent sections (like Điền khuyết)
+ * or altering essay score splits (e.g., 2.0 + 1.0 vs 1.5 + 1.5).
+ */
+export function resolveSpecsGroundTruth(
   specsHtml: string,
-  data: InputData
-): QuestionSpecEntry[] {
+  data: InputData,
+  officialExamHtml?: string
+): SpecsGroundTruth {
+  const fallbackConfig = data.questionConfig;
+  const fallbackEssayDist = data.essayScoreDistribution || {
+    biet: [],
+    hieu: [],
+    van_dung: [],
+  };
+
   const $ = cheerio.load(specsHtml || "");
   const table = $("table").first();
-  if (table.length === 0) return [];
+  if (table.length === 0) {
+    return {
+      questionConfig: fallbackConfig,
+      essayScoreDistribution: fallbackEssayDist,
+      activeTypes: getEffectiveActiveTypes(fallbackConfig),
+      manifest: [],
+      derivedFromSpecsTable: false,
+    };
+  }
 
-  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
-  const specRows = parseSpecsStructuredRows($, table, activeTypes);
+  const fallbackActiveTypes = getEffectiveActiveTypes(fallbackConfig);
+  const detectedTypeKeys = detectSpecsActualTypes($, table, fallbackActiveTypes);
+  const specRows = parseSpecsStructuredRows($, table, fallbackActiveTypes);
+
+  // Build lookup of explicit essay scores from Official Exam (if provided)
+  const officialEssayScores = extractEssayScoresFromExamHtml(officialExamHtml);
+
+  // Check if any tokens were actually parsed from the table
+  const derivedConfig: QuestionConfig = {
+    type1: { biet: 0, hieu: 0, van_dung: 0 },
+    type2: { biet: 0, hieu: 0, van_dung: 0 },
+    type3: { biet: 0, hieu: 0, van_dung: 0 },
+    type4: { biet: 0, hieu: 0, van_dung: 0 },
+    essay: { biet: 0, hieu: 0, van_dung: 0 },
+  };
+  const derivedEssayDist: { biet: number[]; hieu: number[]; van_dung: number[] } = {
+    biet: [],
+    hieu: [],
+    van_dung: [],
+  };
 
   const entries: QuestionSpecEntry[] = [];
+  const typeLoopOrder: QuestionTypeKey[] = QUESTION_TYPE_ORDER.filter((k) =>
+    detectedTypeKeys.includes(k)
+  );
+  // Also include any type that actually holds parsed tokens in specRows
+  for (const k of QUESTION_TYPE_ORDER) {
+    if (typeLoopOrder.includes(k)) continue;
+    const hasTokens = specRows.some((r) =>
+      LEVEL_ORDER.some((lvl) => (r.slotCodes[k][lvl.level] || []).length > 0)
+    );
+    if (hasTokens) typeLoopOrder.push(k);
+  }
 
-  for (const activeT of activeTypes) {
+  // Track whether each essay entry had an explicit score in the Specs cell token
+  const explicitScoreFlags = new WeakMap<QuestionSpecEntry, boolean>();
+
+  for (const typeKey of typeLoopOrder) {
     for (const lvl of LEVEL_ORDER) {
       for (const sRow of specRows) {
-        const tokens = sRow.slotCodes[activeT.key][lvl.level] || [];
+        const tokens = sRow.slotCodes[typeKey][lvl.level] || [];
         if (tokens.length === 0) continue;
 
         const specPlainText = cheerio
@@ -1299,23 +1685,33 @@ export function extractSpecsManifest(
         tokens.forEach((tok) => {
           const numMatch = tok.match(/\d+/);
           const num = numMatch ? parseInt(numMatch[0], 10) : 0;
-          const scoreMatch = tok.match(/(\d+(?:\.\d+)?)\s*đ/i);
+          const scoreMatch = tok.match(/(\d+(?:[.,]\d+)?)\s*(?:đ|điểm)/i);
           let score = 0.25;
-          if (activeT.key === "type1") score = 0.25;
-          else if (
-            activeT.key === "type2" ||
-            activeT.key === "type3" ||
-            activeT.key === "type4"
-          ) {
+          let hasExplicitScore = false;
+          if (typeKey === "type1") {
+            score = 0.25;
+            hasExplicitScore = true;
+          } else if (typeKey === "type2" || typeKey === "type3" || typeKey === "type4") {
             score = 1.0;
-          } else if (activeT.key === "essay") {
-            score = scoreMatch ? parseFloat(scoreMatch[1]) : 1.0;
+            hasExplicitScore = true;
+          } else if (typeKey === "essay") {
+            if (scoreMatch) {
+              score = parseFloat(scoreMatch[1].replace(",", "."));
+              hasExplicitScore = true;
+            } else if (num > 0 && officialEssayScores.has(num)) {
+              score = officialEssayScores.get(num)!;
+              hasExplicitScore = true;
+            } else {
+              score = 1.0;
+            }
           }
 
-          entries.push({
+          derivedConfig[typeKey][lvl.level] += 1;
+
+          const entry: QuestionSpecEntry = {
             num,
             code: tok,
-            type: activeT.key,
+            type: typeKey,
             level: lvl.level,
             levelCode: lvl.levelCode,
             levelLabel: lvl.levelLabel,
@@ -1323,35 +1719,75 @@ export function extractSpecsManifest(
             topicName: sRow.topicName,
             score,
             specRequirement,
-          });
+          };
+          explicitScoreFlags.set(entry, hasExplicitScore);
+          entries.push(entry);
         });
       }
     }
   }
 
+  if (entries.length === 0) {
+    return {
+      questionConfig: fallbackConfig,
+      essayScoreDistribution: fallbackEssayDist,
+      activeTypes: fallbackActiveTypes,
+      manifest: [],
+      derivedFromSpecsTable: false,
+    };
+  }
+
+  // Sort by question number when all entries carry a positive number; otherwise assign sequential 1..N
   if (entries.every((e) => e.num > 0)) {
     entries.sort((a, b) => a.num - b.num);
   }
+  entries.forEach((entry, idx) => {
+    entry.num = idx + 1;
+  });
 
-  const essayDist = data.essayScoreDistribution;
-  if (essayDist) {
-    const idxMap: Record<QuestionLevelKey, number> = {
-      biet: 0,
-      hieu: 0,
-      van_dung: 0,
-    };
-    entries.forEach((entry) => {
-      if (entry.type === "essay") {
-        const arr = essayDist[entry.level] || [];
-        const i = idxMap[entry.level]++;
-        if (typeof arr[i] === "number" && arr[i] > 0) {
-          entry.score = arr[i];
-        }
+  // Finalize essay scores:
+  // Priority 1: Explicit score in Official Exam HTML (guarantees Backup matches Official 100%)
+  // Priority 2: Explicit score parsed from Specs cell token e.g. "C17 (2đ)"
+  // Priority 3: Fallback to data.essayScoreDistribution ONLY when no explicit score was found
+  const fallbackIdxMap: Record<QuestionLevelKey, number> = {
+    biet: 0,
+    hieu: 0,
+    van_dung: 0,
+  };
+  for (const entry of entries) {
+    if (entry.type !== "essay") continue;
+    const officialOverride = officialEssayScores.get(entry.num);
+    if (typeof officialOverride === "number" && officialOverride > 0) {
+      entry.score = officialOverride;
+    } else if (!explicitScoreFlags.get(entry)) {
+      const arr = fallbackEssayDist[entry.level] || [];
+      const i = fallbackIdxMap[entry.level];
+      if (typeof arr[i] === "number" && arr[i] > 0) {
+        entry.score = arr[i];
       }
-    });
+    }
+    fallbackIdxMap[entry.level]++;
+    derivedEssayDist[entry.level].push(entry.score);
   }
 
-  return entries;
+  const derivedActiveTypes = getActiveQuestionTypes(derivedConfig);
+
+  return {
+    questionConfig: derivedConfig,
+    essayScoreDistribution: derivedEssayDist,
+    activeTypes:
+      derivedActiveTypes.length > 0 ? derivedActiveTypes : fallbackActiveTypes,
+    manifest: entries,
+    derivedFromSpecsTable: true,
+  };
+}
+
+export function extractSpecsManifest(
+  specsHtml: string,
+  data: InputData,
+  officialExamHtml?: string
+): QuestionSpecEntry[] {
+  return resolveSpecsGroundTruth(specsHtml, data, officialExamHtml).manifest;
 }
 
 export interface CompactExamQuestionSpec {
@@ -1369,15 +1805,17 @@ export interface CompactExamLessonSpec {
 
 export function buildCompactSpecsForExamPrompt(
   specsHtml: string,
-  data: InputData
+  data: InputData,
+  officialExamHtml?: string
 ): CompactExamLessonSpec[] {
   const $ = cheerio.load(specsHtml || "");
   const table = $("table").first();
   if (table.length === 0) return [];
 
-  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
+  const groundTruth = resolveSpecsGroundTruth(specsHtml, data, officialExamHtml);
+  const activeTypes = groundTruth.activeTypes;
   const specRows = parseSpecsStructuredRows($, table, activeTypes);
-  const manifest = extractSpecsManifest(specsHtml, data);
+  const manifest = groundTruth.manifest;
 
   const typeShortMap: Record<string, string> = {};
   activeTypes.forEach((t) => {
@@ -1484,6 +1922,196 @@ export function buildCompactMatrixForSpecsPrompt(
   });
 }
 
+/**
+ * Structured representation of an Official Exam question extracted before "HƯỚNG DẪN CHẤM".
+ */
+export interface ExtractedOfficialQuestion {
+  qNum: number;
+  sectionType: QuestionTypeKey | "other";
+  fullText: string;
+}
+
+export interface ExtractedOfficialExamData {
+  allQuestions: ExtractedOfficialQuestion[];
+  essayQuestions: ExtractedOfficialQuestion[];
+}
+
+/**
+ * Extracts every student-facing question (grouped by question number and section type)
+ * from an Official Exam HTML document before "HƯỚNG DẪN CHẤM".
+ * Used by both the Backup Exam anti-duplication prompt and the server-side similarity validator.
+ */
+export function extractOfficialQuestionsStructured(
+  officialExamHtml: string
+): ExtractedOfficialExamData {
+  if (!officialExamHtml || !officialExamHtml.trim()) {
+    return { allQuestions: [], essayQuestions: [] };
+  }
+
+  const $ = cheerio.load(officialExamHtml);
+  $("style, script, noscript, svg").remove();
+
+  const rawChildren = $("body").children().toArray();
+  const blocks: any[] = [];
+  const collectBlocks = (nodes: any[]) => {
+    for (const el of nodes) {
+      const tag = (el as any).tagName?.toLowerCase?.() || "";
+      if (!tag) continue;
+      if (
+        tag === "div" &&
+        !$(el).hasClass("exam-header-block") &&
+        !$(el).hasClass("omr-tf-list")
+      ) {
+        const inner = $(el).children().toArray();
+        if (inner.length > 0) {
+          collectBlocks(inner);
+          continue;
+        }
+      }
+      blocks.push(el);
+    }
+  };
+  collectBlocks(rawChildren);
+
+  const allQuestions: ExtractedOfficialQuestion[] = [];
+  let currentSection: QuestionTypeKey | "other" = "other";
+  let currentQ: {
+    qNum: number;
+    sectionType: QuestionTypeKey | "other";
+    parts: string[];
+  } | null = null;
+
+  const flushQ = () => {
+    if (!currentQ) return;
+    const text = currentQ.parts.join("\n").replace(/\s+\n/g, "\n").trim();
+    if (text) {
+      allQuestions.push({
+        qNum: currentQ.qNum,
+        sectionType: currentQ.sectionType,
+        fullText: text,
+      });
+    }
+    currentQ = null;
+  };
+
+  for (const el of blocks) {
+    const $el = $(el);
+    if ($el.hasClass("exam-header-block")) continue;
+    const tag = (el as any).tagName?.toLowerCase?.() || "";
+
+    const rawText = $el
+      .text()
+      .replace(/\u00a0/g, " ")
+      .replace(/[ \t]+/g, " ")
+      .trim();
+    if (!rawText) continue;
+
+    if (/^HƯỚNG\s*DẪN\s*CHẤM/i.test(rawText) && rawText.length < 180) {
+      break;
+    }
+    if (/^-+\s*HẾT\s*-+$/i.test(rawText)) {
+      break;
+    }
+
+    if (tag !== "table" && /^(?:PHẦN|Phần)\s*[IVXLC1-5]+\b/i.test(rawText) && rawText.length < 220) {
+      flushQ();
+      currentSection = inferQuestionTypeFromLabel(rawText) || "other";
+      continue;
+    }
+
+    if (tag === "table") {
+      // Skip student quick answer grid ("Câu | 1 | 2..." / "Đáp án")
+      const firstRowTxt = $el.find("tr").first().text().replace(/\s+/g, " ").trim();
+      const rowCount = $el.find("tr").length;
+      if (
+        $el.hasClass("student-answer-grid") ||
+        (rowCount <= 4 && /^Câu\b/i.test(firstRowTxt))
+      ) {
+        continue;
+      }
+      if (currentQ) {
+        const tableRows: string[] = [];
+        $el.find("tr").each((_ri, tr) => {
+          const cellTexts = $(tr)
+            .children("td, th")
+            .toArray()
+            .map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim())
+            .filter(Boolean);
+          if (cellTexts.length > 0) tableRows.push(cellTexts.join(" | "));
+        });
+        if (tableRows.length > 0) {
+          currentQ.parts.push(tableRows.join(" || "));
+        }
+      }
+      continue;
+    }
+
+    const qMatch = rawText.match(/^Câu\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s+\S)/i);
+    if (qMatch) {
+      flushQ();
+      currentQ = {
+        qNum: parseInt(qMatch[1], 10),
+        sectionType: currentSection,
+        parts: [rawText],
+      };
+      continue;
+    }
+
+    if (currentQ) {
+      currentQ.parts.push(rawText);
+    }
+  }
+  flushQ();
+
+  const essayQuestions = allQuestions.filter((q) => q.sectionType === "essay");
+  return { allQuestions, essayQuestions };
+}
+
+/**
+ * Extracts a compact plain-text summary of Official Exam questions (excluding header and
+ * HƯỚNG DẪN CHẤM) with GUARANTEED full preservation of Essay questions so the Backup Exam
+ * generator never misses or copies Official Essay questions.
+ */
+export function extractCompactExamSummaryForBackupPrompt(
+  officialExamHtml: string,
+  maxChars = 16000
+): string {
+  if (!officialExamHtml || !officialExamHtml.trim()) return "";
+
+  const extracted = extractOfficialQuestionsStructured(officialExamHtml);
+  if (extracted.allQuestions.length > 0) {
+    const nonEssayLines = extracted.allQuestions
+      .filter((q) => q.sectionType !== "essay")
+      .map((q) => `[${q.sectionType.toUpperCase()} - Câu ${q.qNum}] ${q.fullText.replace(/\n+/g, " | ")}`);
+
+    const essayLines = extracted.essayQuestions.map(
+      (q) => `[TỰ LUẬN CẤM TRÙNG - Câu ${q.qNum}] ${q.fullText.replace(/\n+/g, " | ")}`
+    );
+
+    const essayBlock =
+      essayLines.length > 0
+        ? `\n=== CÁC CÂU TỰ LUẬN ĐỀ CHÍNH THỨC (BẮT BUỘC ĐỔI HOÀN TOÀN 100%, CẤM LẤY LẠI) ===\n${essayLines.join("\n")}`
+        : "";
+
+    const budgetForNonEssay = Math.max(4000, maxChars - essayBlock.length - 120);
+    let nonEssayJoined = nonEssayLines.join("\n");
+    if (nonEssayJoined.length > budgetForNonEssay) {
+      nonEssayJoined =
+        nonEssayJoined.slice(0, budgetForNonEssay) +
+        "\n... (rút gọn bớt câu trắc nghiệm cũ)";
+    }
+    return `${nonEssayJoined}${essayBlock}`.trim();
+  }
+
+  // Fallback raw text extraction if non-standard HTML
+  const $ = cheerio.load(officialExamHtml);
+  $("style, script, noscript, svg").remove();
+  const bodyTxt = $("body").text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const keyIdx = bodyTxt.search(/HƯỚNG\s*DẪN\s*CHẤM/i);
+  const sliced = keyIdx > 0 ? bodyTxt.slice(0, keyIdx) : bodyTxt;
+  return sliced.slice(0, maxChars).trim();
+}
+
 function generateBalancedLetters(n: number): ("A" | "B" | "C" | "D")[] {
   const letters: ("A" | "B" | "C" | "D")[] = ["A", "B", "C", "D"];
   if (n <= 0) return [];
@@ -1541,7 +2169,12 @@ function isOrderSensitiveMcq(options: Record<"A" | "B" | "C" | "D", string>): bo
 /**
  * Replaces manual dot strings (....) in .header-table with borderless aligned fill rows
  */
-export function normalizeExamHeaderHtml($: cheerio.CheerioAPI, examType?: string): void {
+export function normalizeExamHeaderHtml(
+  $: cheerio.CheerioAPI,
+  examType?: string,
+  grade?: string,
+  subject?: string
+): void {
   const headerTable = $("table.header-table").first();
   if (headerTable.length === 0) return;
 
@@ -1551,23 +2184,17 @@ export function normalizeExamHeaderHtml($: cheerio.CheerioAPI, examType?: string
 
   const leftTd = $(tds[0]);
   const rightTd = $(tds[1]);
+  const schoolPrefix = escapeHtmlText(getSchoolLevelPrefix(grade));
+  const canonicalTitle = escapeHtmlText(formatExamTitleHeading(examType));
 
   // Replace literal dot placeholders in left cell if present
   const leftText = leftTd.text();
   if (/\.{3,}/.test(leftText) || /TRƯỜNG|Họ và tên/i.test(leftText)) {
-    // Preserve custom school name if the teacher typed one (not dots)
-    const schoolMatch = leftText.match(/TRƯỜNG\s+([^\n\rL]+)/i);
-    const rawSchool = schoolMatch ? schoolMatch[1].replace(/\.+/g, "").trim() : "";
-    const schoolValue =
-      rawSchool && !/^THCS$/i.test(rawSchool) && !/^THPT$/i.test(rawSchool)
-        ? ""
-        : "";
-
     const leftHtml = `
       <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
         <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">${schoolValue || "&nbsp;"}</td>
+          <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">${schoolPrefix}</td>
+          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
         </tr>
         <tr>
           <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Lớp:</td>
@@ -1580,16 +2207,33 @@ export function normalizeExamHeaderHtml($: cheerio.CheerioAPI, examType?: string
       </table>`;
     leftTd.html(leftHtml);
     leftTd.attr("style", "width:45%; border:none !important; padding:2px 10px 2px 0; vertical-align:top;");
+  } else if (grade) {
+    // Sync school prefix if header-fill-table already exists
+    const leftHtml = leftTd.html() || "";
+    const syncedLeft = leftHtml.replace(
+      /TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)/gi,
+      schoolPrefix
+    );
+    if (syncedLeft !== leftHtml) leftTd.html(syncedLeft);
   }
 
-  // Replace literal dots in right cell ("BÀI KIỂM TRA .......") with actual examType
+  // Normalize exam title, subject/grade line, and remove literal dot placeholders in right cell
   let rightHtml = rightTd.html() || "";
   if (/\.{3,}/.test(rightHtml)) {
-    const label = examType ? examType.toUpperCase() : "ĐỊNH KỲ";
-    rightHtml = rightHtml.replace(/BÀI KIỂM TRA\s*\.{3,}/gi, `BÀI KIỂM TRA ${label}`);
-    rightHtml = rightHtml.replace(/\.{4,}/g, label);
-    rightTd.html(rightHtml);
+    rightHtml = rightHtml.replace(/BÀI\s+KIỂM\s+TRA\s*\.{3,}/gi, canonicalTitle);
+    rightHtml = rightHtml.replace(/\.{4,}/g, canonicalTitle.replace(/^BÀI\s+KIỂM\s+TRA\s+/i, ""));
   }
+  if (examType) {
+    rightHtml = rightHtml.replace(
+      /(?:BÀI\s+)?(?:KIỂM\s+TRA\s+)+[^\n<]{0,60}/gi,
+      canonicalTitle
+    );
+  }
+  if (subject || grade) {
+    const canonicalSubjectLine = escapeHtmlText(formatSubjectGradeLine(subject, grade));
+    rightHtml = rightHtml.replace(/MÔN\s*:\s*[^<\n]+/gi, canonicalSubjectLine);
+  }
+  rightTd.html(sanitizeVietnameseHtml(rightHtml));
   rightTd.attr("style", "width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;");
 }
 
@@ -2523,9 +3167,34 @@ export function postProcessExamHtml(
     (data.questionConfig?.type1?.hieu || 0) +
     (data.questionConfig?.type1?.van_dung || 0);
 
-  // 1. Replace literal dots in exam header with clean aligned borderless fill cells (for direct format)
+  // 1. Synchronize exam administrative header SSOT (school level, title without doubled KIỂM TRA, MÔN - LỚP)
   if (data.examFormat !== "omr-sheet") {
-    normalizeExamHeaderHtml($, data.examType);
+    normalizeExamHeaderHtml($, data.examType, data.grade, data.subject);
+  } else {
+    const headerTable = $("table.header-table, table.omr-header-table").first();
+    if (headerTable.length > 0) {
+      const tds = headerTable.find("tr").first().children("td, th");
+      if (tds.length >= 2) {
+        const schoolPrefix = escapeHtmlText(getSchoolLevelPrefix(data.grade));
+        const canonicalTitle = escapeHtmlText(formatExamTitleHeading(data.examType));
+        const canonicalSubjectLine = escapeHtmlText(
+          formatSubjectGradeLine(data.subject, data.grade)
+        );
+        const leftHtml = $(tds[0]).html() || "";
+        $(tds[0]).html(
+          leftHtml.replace(/TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)/gi, schoolPrefix)
+        );
+        let rightHtml = $(tds[1]).html() || "";
+        if (data.examType) {
+          rightHtml = rightHtml.replace(
+            /(?:BÀI\s+)?(?:KIỂM\s+TRA\s+)+[^\n<]{0,60}/gi,
+            canonicalTitle
+          );
+        }
+        rightHtml = rightHtml.replace(/MÔN\s*:\s*[^<\n]+/gi, canonicalSubjectLine);
+        $(tds[1]).html(sanitizeVietnameseHtml(rightHtml));
+      }
+    }
   }
 
   // 2. Normalize dynamic PHẦN I..N headings for active question types (Exam & Answer Key)
@@ -2552,7 +3221,7 @@ export function postProcessExamHtml(
   }
 
   return {
-    html: $.html(),
+    html: sanitizeVietnameseHtml($.html()),
     warnings,
     tfValidation,
   };

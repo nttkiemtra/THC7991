@@ -54,6 +54,8 @@ export interface SavedExam {
   matrix: string;
   specs: string;
   exam: string;
+  backupExam?: string;
+  backupExamCodes?: string[];
 }
 
 export interface QuestionBankItem {
@@ -106,6 +108,7 @@ export interface GenerationState {
   matrix: string;
   specs: string;
   exam: string;
+  backupExam?: string;
   isLoading: boolean;
   error: string | null;
 }

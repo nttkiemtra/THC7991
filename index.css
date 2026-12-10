@@ -35,7 +35,82 @@
   background: white;
 }
 
-/* Ensure tooltis aren't clipped by modal overflow */
+/* Ensure tooltips aren't clipped by modal overflow */
 .ql-tooltip {
   z-index: 1000 !important;
 }
+
+/* Prevent horizontal viewport overflow and iOS Safari zoom-out on mobile */
+html,
+body,
+#root {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
+}
+
+/* Responsive exam paper: fits cleanly edge-to-edge full-screen on mobile, exact A4 210mm with cm margins on desktop */
+.exam-paper-sheet {
+  width: 100%;
+  max-width: 100%;
+  padding: 14px 12px;
+  overflow-x: auto;
+  box-sizing: border-box;
+}
+
+@media (max-width: 767px) {
+  .exam-paper-sheet,
+  .exam-paper-sheet .print-editor-content,
+  .exam-paper-sheet .doc-preview-container {
+    font-size: 11.5pt !important;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+  .exam-paper-sheet table.header-table,
+  .exam-paper-sheet table.omr-header-table,
+  .exam-paper-sheet table.omr-candidate-table {
+    table-layout: fixed !important;
+    width: 100% !important;
+  }
+  .exam-paper-sheet table.header-table td,
+  .exam-paper-sheet table.omr-header-table td,
+  .exam-paper-sheet table.omr-candidate-table td {
+    font-size: 10pt !important;
+    word-break: break-word !important;
+    overflow-wrap: break-word !important;
+  }
+  .exam-paper-sheet td.omr-exam-code-cell {
+    font-size: 9.5pt !important;
+    padding: 3px 6px !important;
+  }
+  .exam-paper-sheet table.student-answer-grid th,
+  .exam-paper-sheet table.student-answer-grid td {
+    font-size: 9pt !important;
+    padding: 3px 1px !important;
+  }
+  .exam-paper-sheet table.student-answer-grid th:first-child,
+  .exam-paper-sheet table.student-answer-grid td:first-child {
+    min-width: 48px !important;
+    padding: 3px 3px !important;
+  }
+  .exam-paper-sheet table.omr-matching-table td,
+  .exam-paper-sheet table.omr-matching-table th {
+    font-size: 10.5pt !important;
+    padding: 4px 5px !important;
+    word-break: break-word !important;
+  }
+}
+
+@media (min-width: 768px) {
+  .exam-paper-sheet {
+    width: 210mm;
+    max-width: 210mm;
+    min-height: 297mm;
+    padding-top: var(--paper-pt, 2cm);
+    padding-bottom: var(--paper-pb, 2cm);
+    padding-left: var(--paper-pl, 2cm);
+    padding-right: var(--paper-pr, 1.5cm);
+    overflow-x: visible;
+  }
+}
+

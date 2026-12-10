@@ -32,6 +32,10 @@ import {
   ptToHalfPoints,
 } from "./documentFormatConfig";
 import {
+  sanitizeVietnameseHtml,
+  sanitizeVietnameseText,
+} from "./textSanitizer";
+import {
   applyExamAnswerFormat,
   type ExamFormatOptions,
 } from "./examFormatTransformer";
@@ -221,7 +225,7 @@ function emitTextWithScratchTokens(
       if (idx > 0) {
         runs.push(new TextRun({ break: 1 }));
       }
-      const normalizedSpace = sub.replace(/[ \t]+/g, " ");
+      const normalizedSpace = sanitizeVietnameseText(sub);
       if (normalizedSpace.length > 0) {
         runs.push(buildTextRun(normalizedSpace, style, runtime));
       }
@@ -911,16 +915,40 @@ export async function exportExamHtmlToDocxBlob(
 
   let contentToExport = rawContent || "";
   if (!formatOptions?.skipFormatTransform) {
-    const splitMarker = "HƯỚNG DẪN CHẤM";
-    const splitIndex = contentToExport.indexOf(splitMarker);
+    const keyHeadingRegex =
+      /<(h[1-6]|p|div)\b[^>]*>(?:(?!<(?:div|p|table|tr|h[1-6])\b)[\s\S])*?HƯỚNG\s+DẪN\s+CHẤM(?:\s+VÀ\s+THANG\s+ĐIỂM)?(?:\s*\(MÃ\s+ĐỀ[^)]*\))?(?:(?!<(?:div|p|table|tr|h[1-6])\b)[\s\S])*?<\/\1>/i;
+    const keyHeadingMatch = contentToExport.match(keyHeadingRegex);
 
-    if (splitIndex !== -1) {
+    if (keyHeadingMatch && typeof keyHeadingMatch.index === "number") {
       if (splitMode === "exam") {
-        contentToExport = contentToExport.substring(0, splitIndex);
+        contentToExport = contentToExport.substring(0, keyHeadingMatch.index);
       } else if (splitMode === "key") {
+        const afterHeading = contentToExport
+          .substring(keyHeadingMatch.index + keyHeadingMatch[0].length)
+          .replace(
+            /^\s*<(h[1-6]|p|div)\b[^>]*>(?:\s*<(?:b|strong|span|i|u)[^>]*>)*\s*(?:HƯỚNG\s+DẪN\s+CHẤM(?:\s+VÀ\s+THANG\s+ĐIỂM)?|VÀ\s+THANG\s+ĐIỂM)\s*(?:<\/(?:b|strong|span|i|u)>\s*)*<\/\1>/i,
+            ""
+          );
         contentToExport =
           `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
-          contentToExport.substring(splitIndex + splitMarker.length);
+          afterHeading;
+      }
+    } else {
+      const splitIndex = contentToExport.search(/HƯỚNG\s+DẪN\s+CHẤM/i);
+      if (splitIndex !== -1) {
+        if (splitMode === "exam") {
+          contentToExport = contentToExport.substring(0, splitIndex);
+        } else if (splitMode === "key") {
+          const afterMarker = contentToExport
+            .substring(splitIndex)
+            .replace(
+              /^HƯỚNG\s+DẪN\s+CHẤM(?:\s+VÀ\s+THANG\s+ĐIỂM)?(?:\s*\([^)]*\))?(?:\s*<\/[^>]+>)?/i,
+              ""
+            );
+          contentToExport =
+            `<h2 style="text-align: center; font-weight: bold;">HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM</h2>` +
+            afterMarker;
+        }
       }
     }
 
@@ -929,6 +957,9 @@ export async function exportExamHtmlToDocxBlob(
       formatOptions?.examFormat || "direct",
       {
         ...formatOptions,
+        hideLevelTags: forceBlackForStudentExam
+          ? true
+          : formatOptions?.hideLevelTags,
         highlightAnswersForReview: forceBlackForStudentExam
           ? false
           : Boolean(formatOptions?.highlightAnswersForReview),
@@ -978,7 +1009,12 @@ export async function exportExamHtmlToDocxBlob(
     }
   }
 
-  const normalizedHtml = normalizeExamHeaderDots(tokenizedContent);
+  const normalizedHtml = sanitizeVietnameseHtml(
+    normalizeExamHeaderDots(tokenizedContent, {
+      grade: formatOptions?.grade,
+      examType: formatOptions?.examType,
+    })
+  );
 
   const isHtmlContent =
     normalizedHtml.includes("<") &&
@@ -1491,7 +1527,9 @@ export async function exportLandscapeHtmlToDocxBlob(
     textColorHex: typography.textColorWord,
   };
 
-  const normalizedHtml = normalizeLandscapeTableHtml(rawContent || "", kind);
+  const normalizedHtml = sanitizeVietnameseHtml(
+    normalizeLandscapeTableHtml(rawContent || "", kind)
+  );
   const emptyPngMap = new Map<string, ScratchPngResult>();
   const emptyCodeMap = new Map<string, string>();
   const docChildren: DocxBlock[] = [];

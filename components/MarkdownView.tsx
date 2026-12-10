@@ -17,6 +17,10 @@ import {
   type QuestionTypeKey,
 } from '../utils/questionTypeUtils';
 import { DOCUMENT_FORMAT_SSOT } from '../utils/documentFormatConfig';
+import {
+  formatExamTitleHeading,
+  getSchoolLevelPrefix,
+} from '../utils/textSanitizer';
 
 export function parsePlainScratchToHtml(scratchCode: string): string {
   const lines = scratchCode.split('\n');
@@ -196,7 +200,10 @@ export function injectScratchInlineStyles(html: string): string {
   });
 }
 
-export function normalizeExamHeaderDots(content: string): string {
+export function normalizeExamHeaderDots(
+  content: string,
+  options?: { grade?: string; examType?: string }
+): string {
   if (!content || typeof document === "undefined") return content;
   if (!content.includes("header-table") || !/\.{3,}/.test(content)) return content;
 
@@ -214,10 +221,19 @@ export function normalizeExamHeaderDots(content: string): string {
       const leftText = leftTd.textContent || "";
 
       if (/\.{3,}/.test(leftText)) {
+        const existingSchoolMatch = leftText.match(
+          /TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)/i
+        );
+        const schoolPrefix = options?.grade
+          ? getSchoolLevelPrefix(options.grade)
+          : existingSchoolMatch
+            ? existingSchoolMatch[0].replace(/\s+/g, " ").toUpperCase()
+            : "TRƯỜNG THCS";
+
         leftTd.innerHTML = `
           <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
             <tr>
-              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
+              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">${schoolPrefix}</td>
               <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
             </tr>
             <tr>
@@ -233,7 +249,12 @@ export function normalizeExamHeaderDots(content: string): string {
       }
 
       if (/\.{3,}/.test(rightTd.innerHTML)) {
-        rightTd.innerHTML = rightTd.innerHTML.replace(/BÀI KIỂM TRA\s*\.{3,}/gi, "BÀI KIỂM TRA ĐỊNH KỲ").replace(/\.{4,}/g, "");
+        const fallbackTitle = options?.examType
+          ? formatExamTitleHeading(options.examType)
+          : "BÀI KIỂM TRA ĐỊNH KỲ";
+        rightTd.innerHTML = rightTd.innerHTML
+          .replace(/BÀI KIỂM TRA\s*\.{3,}/gi, fallbackTitle)
+          .replace(/\.{4,}/g, "");
       }
       rightTd.setAttribute("style", "width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;");
 
@@ -729,14 +750,21 @@ interface Props {
   config?: VisualConfig;
   isMatrixOrSpecs?: boolean;
   embeddedInPaper?: boolean;
+  examMeta?: { grade?: string; examType?: string };
 }
 
-const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs, embeddedInPaper }) => {
+const MarkdownView: React.FC<Props> = ({
+  content,
+  config,
+  isMatrixOrSpecs,
+  embeddedInPaper,
+  examMeta,
+}) => {
   const previewContainerRef = useRef<HTMLDivElement>(null);
 
   const { processedContent, scratchItems } = useMemo(() => {
     const extracted = extractScratchBlocksForPreview(content);
-    const normalizedDots = normalizeExamHeaderDots(extracted.html);
+    const normalizedDots = normalizeExamHeaderDots(extracted.html, examMeta);
     const injectedLegacy = injectScratchInlineStyles(normalizedDots);
     const finalHtml = isMatrixOrSpecs
       ? normalizeLandscapeTableHtml(injectedLegacy)
@@ -745,7 +773,7 @@ const MarkdownView: React.FC<Props> = ({ content, config, isMatrixOrSpecs, embed
       processedContent: finalHtml,
       scratchItems: extracted.items,
     };
-  }, [content, isMatrixOrSpecs]);
+  }, [content, isMatrixOrSpecs, examMeta?.grade, examMeta?.examType]);
 
   const [portalState, setPortalState] = useState<{
     html: string;

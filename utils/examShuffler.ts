@@ -1,6 +1,11 @@
 import * as XLSX from "xlsx";
 import type { QuestionConfig } from "../types";
 import { getActiveQuestionTypes } from "./questionTypeUtils";
+import {
+  formatExamTitleHeading,
+  normalizeGradeLabel,
+  sanitizeVietnameseHtml,
+} from "./textSanitizer";
 
 export type McqLetter = "A" | "B" | "C" | "D";
 export type TfSubKey = "a" | "b" | "c" | "d";
@@ -94,6 +99,7 @@ export interface MultiCodeKeyMeta {
   examType?: string;
   duration?: number;
   questionConfig?: QuestionConfig;
+  examSetLabel?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -235,6 +241,116 @@ function derangedShuffle<T>(items: T[], rng: () => number): T[] {
   }
   // Fallback rotation guarantees a non-identity permutation
   return [...items.slice(1), items[0]];
+}
+
+/**
+ * Permutes Column B items against an ordered Column A and original correct pairs so that
+ * NO item in Column B sits on the same horizontal row as its matching Column A partner
+ * (0 horizontal alignments whenever mathematically possible; <= 1 only on degenerate inputs).
+ */
+function derangeMatchingColumnB(
+  orderedA: ParsedMatchingItem[],
+  colBItems: ParsedMatchingItem[],
+  origPairs: Map<number, string> | undefined,
+  rng: () => number
+): { orderedB: ParsedMatchingItem[]; pairs: MatchingAnswerPair[] } {
+  const nB = colBItems.length;
+  if (nB < 2 || !origPairs || origPairs.size === 0) {
+    const fallbackB = nB >= 2 ? derangedShuffle(colBItems, rng) : [...colBItems];
+    const bMap = new Map<string, string>();
+    fallbackB.forEach((b, idx) => {
+      bMap.set(b.origLabel.toUpperCase(), String.fromCharCode(65 + idx));
+    });
+    const fallbackPairs: MatchingAnswerPair[] = [];
+    if (origPairs) {
+      orderedA.forEach((itemA, idx) => {
+        const origR = origPairs.get(itemA.origIndex);
+        if (origR) {
+          fallbackPairs.push({
+            leftNum: idx + 1,
+            rightLetter: bMap.get(origR.toUpperCase()) || origR,
+          });
+        }
+      });
+    }
+    return { orderedB: fallbackB, pairs: fallbackPairs };
+  }
+
+  // targetOldBIdx[rowIdx] = index inside colBItems that matches orderedA[rowIdx]
+  const targetOldBIdx = orderedA.map((a) => {
+    const origR = origPairs.get(a.origIndex)?.toUpperCase();
+    if (!origR) return -1;
+    return colBItems.findIndex((b) => b.origLabel.toUpperCase() === origR);
+  });
+
+  const countHorizontalMatches = (perm: number[]) => {
+    let cnt = 0;
+    for (let i = 0; i < Math.min(orderedA.length, perm.length); i++) {
+      if (targetOldBIdx[i] !== -1 && perm[i] === targetOldBIdx[i]) {
+        cnt++;
+      }
+    }
+    return cnt;
+  };
+
+  let chosenPerm: number[] = Array.from({ length: nB }, (_, i) => i);
+
+  if (nB <= 5) {
+    const allPerms: number[][] = [];
+    const buildPerms = (cur: number[], usedMask: number) => {
+      if (cur.length === nB) {
+        allPerms.push(cur);
+        return;
+      }
+      for (let v = 0; v < nB; v++) {
+        if (!(usedMask & (1 << v))) {
+          buildPerms([...cur, v], usedMask | (1 << v));
+        }
+      }
+    };
+    buildPerms([], 0);
+    const zeroMatch = allPerms.filter((p) => countHorizontalMatches(p) === 0);
+    const pool =
+      zeroMatch.length > 0
+        ? zeroMatch
+        : allPerms.filter((p) => countHorizontalMatches(p) <= 1);
+    const candidates = pool.length > 0 ? pool : allPerms;
+    chosenPerm = candidates[Math.floor(rng() * candidates.length)];
+  } else {
+    let bestPerm = fisherYatesShuffle(chosenPerm, rng);
+    let bestScore = countHorizontalMatches(bestPerm);
+    for (let attempt = 0; attempt < 40 && bestScore > 0; attempt++) {
+      const cand = fisherYatesShuffle(chosenPerm, rng);
+      const sc = countHorizontalMatches(cand);
+      if (sc < bestScore) {
+        bestPerm = cand;
+        bestScore = sc;
+      }
+    }
+    chosenPerm = bestPerm;
+  }
+
+  const orderedB = chosenPerm.map((idx) => colBItems[idx]);
+  const origBToNewLetter = new Map<string, string>();
+  orderedB.forEach((item, idx) => {
+    origBToNewLetter.set(item.origLabel.toUpperCase(), String.fromCharCode(65 + idx));
+  });
+
+  const pairs: MatchingAnswerPair[] = [];
+  orderedA.forEach((itemA, idx) => {
+    const newLeftNum = idx + 1;
+    const origRightLetter = origPairs.get(itemA.origIndex);
+    if (origRightLetter) {
+      const newRightLetter =
+        origBToNewLetter.get(origRightLetter.toUpperCase()) || origRightLetter;
+      pairs.push({
+        leftNum: newLeftNum,
+        rightLetter: newRightLetter,
+      });
+    }
+  });
+
+  return { orderedB, pairs };
 }
 
 const MCQ_LETTERS: readonly McqLetter[] = ["A", "B", "C", "D"];
@@ -1610,11 +1726,9 @@ function buildMatchingTableHtml(
   orderedA: ParsedMatchingItem[],
   orderedB: ParsedMatchingItem[]
 ): string {
-  const is3Col = q.colCHeaderHtml !== null;
   const rowCount = Math.max(orderedA.length, orderedB.length);
-  const wA = is3Col ? "40%" : "50%";
-  const wB = is3Col ? "40%" : "50%";
-  const cls = is3Col ? "" : ` class="omr-matching-table"`;
+  const wA = "50%";
+  const wB = "50%";
 
   const bodyRows = Array.from({ length: rowCount }, (_, idx) => {
     const itemA = orderedA[idx];
@@ -1623,31 +1737,21 @@ function buildMatchingTableHtml(
     const htmlB = itemB
       ? `<b>${String.fromCharCode(65 + idx)}.</b> ${itemB.contentHtml}`
       : "&nbsp;";
-    const cellC = is3Col
-      ? `<td style="width:20%; border:1px solid black; padding:5px; text-align:center;">&nbsp;</td>`
-      : "";
     return `<tr>
       <td style="width:${wA}; border:1px solid black; padding:5px; vertical-align:top; text-align:justify;">${htmlA}</td>
       <td style="width:${wB}; border:1px solid black; padding:5px; vertical-align:top; text-align:justify;">${htmlB}</td>
-      ${cellC}
     </tr>`;
   }).join("\n");
 
-  const colCTh = is3Col
-    ? `<th style="width:20%; border:1px solid black; padding:5px; text-align:center; font-weight:bold;">${q.colCHeaderHtml}</th>`
-    : "";
-
-  return `<table${cls} border="1" style="width:100%; border-collapse:collapse; border:1px solid black; table-layout:fixed; margin:6pt 0;">
+  return `<table class="omr-matching-table" border="1" style="width:100%; border-collapse:collapse; border:1px solid black; table-layout:fixed; margin:6pt 0;">
     <colgroup>
       <col style="width:${wA};" />
       <col style="width:${wB};" />
-      ${is3Col ? `<col style="width:20%;" />` : ""}
     </colgroup>
     <thead>
       <tr>
         <th style="width:${wA}; border:1px solid black; padding:5px; text-align:center; font-weight:bold;">${q.colAHeaderHtml}</th>
         <th style="width:${wB}; border:1px solid black; padding:5px; text-align:center; font-weight:bold;">${q.colBHeaderHtml}</th>
-        ${colCTh}
       </tr>
     </thead>
     <tbody>${bodyRows}</tbody>
@@ -2301,6 +2405,45 @@ export function generateShuffledExamVariants(
             q.colAItems.length < 2 ||
             q.colBItems.length < 2
           ) {
+            let alignedCount = 0;
+            if (origPairs && q.colAItems.length >= 2 && q.colBItems.length >= 2) {
+              q.colAItems.forEach((itemA, idx) => {
+                const expectedLetter = origPairs.get(itemA.origIndex)?.toUpperCase();
+                const rowBLetter = q.colBItems[idx]?.origLabel?.toUpperCase();
+                if (expectedLetter && rowBLetter && expectedLetter === rowBLetter) {
+                  alignedCount++;
+                }
+              });
+            }
+
+            if (
+              isBase &&
+              origPairs &&
+              q.colAItems.length >= 2 &&
+              q.colBItems.length >= 2 &&
+              alignedCount > 1
+            ) {
+              // Repair base exam matching tables where Column B aligned row-by-row with Column A (e.g. 1-A, 2-B, 3-C, 4-D)
+              const { orderedB, pairs } = derangeMatchingColumnB(
+                q.colAItems,
+                q.colBItems,
+                origPairs,
+                rng
+              );
+              hadAnyNumberShift = true;
+              bodyBlocks.push(
+                ...updateQuestionNumbersInHtml(
+                  q.stemNodesHtml,
+                  assignedQNum,
+                  parseDoc
+                )
+              );
+              bodyBlocks.push(buildMatchingTableHtml(q, q.colAItems, orderedB));
+              bodyBlocks.push(...q.trailingNodesHtml);
+              matchingAnswers.push({ questionNumber: assignedQNum, pairs });
+              return;
+            }
+
             bodyBlocks.push(
               ...updateQuestionNumbersInHtml(
                 q.rawNodesHtml,
@@ -2320,36 +2463,14 @@ export function generateShuffledExamVariants(
             return;
           }
 
-          // Independently shuffle Column A and Column B
+          // Independently shuffle Column A and strictly derange Column B so 0 pairs align horizontally
           const shuffledA = derangedShuffle(q.colAItems, rng);
-          const shuffledB = derangedShuffle(q.colBItems, rng);
-
-          // Map origLetter -> newLetter for Column B
-          const origBToNewLetter = new Map<string, string>();
-          shuffledB.forEach((item, idx) => {
-            origBToNewLetter.set(
-              item.origLabel.toUpperCase(),
-              String.fromCharCode(65 + idx)
-            );
-          });
-
-          // Recompute exact matching pairs for new numbering 1..M
-          const newPairs: MatchingAnswerPair[] = [];
-          if (origPairs) {
-            shuffledA.forEach((itemA, idx) => {
-              const newLeftNum = idx + 1;
-              const origRightLetter = origPairs.get(itemA.origIndex);
-              if (origRightLetter) {
-                const newRightLetter =
-                  origBToNewLetter.get(origRightLetter.toUpperCase()) ||
-                  origRightLetter;
-                newPairs.push({
-                  leftNum: newLeftNum,
-                  rightLetter: newRightLetter,
-                });
-              }
-            });
-          }
+          const { orderedB: shuffledB, pairs: newPairs } = derangeMatchingColumnB(
+            shuffledA,
+            q.colBItems,
+            origPairs,
+            rng
+          );
 
           bodyBlocks.push(
             ...updateQuestionNumbersInHtml(
@@ -2483,11 +2604,11 @@ export function generateShuffledExamVariants(
       }
     }
 
-    const examOnlyHtml = `${headStyles}${finalBodyBlocks.join("\n")}`;
+    const examOnlyHtml = sanitizeVietnameseHtml(`${headStyles}${finalBodyBlocks.join("\n")}`);
 
     // For base exam (101), keep original rich HƯỚNG DẪN CHẤM only if all question numbers matched verbatim;
-    // if any duplicate/missing numbering was repaired, rebuild synchronized HƯỚNG DẪN CHẤM automatically!
-    const keyOnlyHtml =
+    // if any duplicate/missing numbering or matching alignment was repaired, rebuild synchronized HƯỚNG DẪN CHẤM automatically!
+    const rawKeyOut =
       isBase && baseKey.rawKeyHtml && !hadAnyNumberShift
         ? baseKey.rawKeyHtml
         : buildSingleVariantKeyHtml(
@@ -2499,8 +2620,8 @@ export function generateShuffledExamVariants(
             fillBlankAnswers,
             variantEssayKeyHtml
           );
-
-    const fullHtml = `${examOnlyHtml}\n${keyOnlyHtml}`;
+    const keyOnlyHtml = sanitizeVietnameseHtml(rawKeyOut);
+    const fullHtml = sanitizeVietnameseHtml(`${examOnlyHtml}\n${keyOnlyHtml}`);
 
     return {
       code,
@@ -2603,14 +2724,16 @@ export function buildMultiCodeAnswerKeyHtml(
   const includeEssay = Boolean(bundle.essayKeyHtml) || bundle.hasEssay || Boolean(activeConfigTypes?.has("essay"));
 
   const subjectLabel = meta?.subject ? `MÔN: ${meta.subject.toUpperCase()}` : "";
-  const gradeLabel = meta?.grade ? `KHỐI ${meta.grade}` : "";
-  const examTypeLabel = meta?.examType ? meta.examType.toUpperCase() : "ĐỀ KIỂM TRA";
+  const gradeInfo = normalizeGradeLabel(meta?.grade);
+  const gradeLabel = gradeInfo.khoiUpper || "";
+  const examTypeLabel = formatExamTitleHeading(meta?.examType);
   const subtitleParts = [subjectLabel, gradeLabel].filter(Boolean).join(" – ");
   const codesListStr = variants.map((v) => v.code).join(", ");
 
+  const examSetSuffix = meta?.examSetLabel ? ` (${meta.examSetLabel.toUpperCase()})` : "";
   const blocks: string[] = [
     `<div style="text-align:center; margin-bottom:12px;">
-      <h2 style="text-align:center; font-weight:bold; margin:0 0 4px 0; text-transform:uppercase;">BẢNG ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM CÁC MÃ ĐỀ</h2>
+      <h2 style="text-align:center; font-weight:bold; margin:0 0 4px 0; text-transform:uppercase;">BẢNG ĐÁP ÁN VÀ HƯỚNG DẪN CHẤM CÁC MÃ ĐỀ${escapeHtml(examSetSuffix)}</h2>
       <p style="text-align:center; font-weight:bold; margin:0 0 2px 0;">${escapeHtml(examTypeLabel)}${subtitleParts ? ` – ${escapeHtml(subtitleParts)}` : ""}</p>
       <p style="text-align:center; font-style:italic; margin:0;">Danh sách mã đề: ${escapeHtml(codesListStr)}</p>
     </div>`,
@@ -2803,7 +2926,7 @@ export function buildMultiCodeAnswerKeyHtml(
     );
   }
 
-  return blocks.join("\n");
+  return sanitizeVietnameseHtml(blocks.join("\n"));
 }
 
 /**
@@ -2838,8 +2961,10 @@ export function buildMultiCodeAnswerKeyExcelBlob(
 
   // Sheet 1: MCQ Cross-Reference Matrix
   const mcqRows: (string | number)[][] = [];
+  const excelSetSuffix = meta?.examSetLabel ? ` [${meta.examSetLabel.toUpperCase()}]` : "";
+  const excelGradeInfo = normalizeGradeLabel(meta?.grade);
   mcqRows.push([
-    `${mcqRoman ? `PHẦN ${mcqRoman}. ` : ""}BẢNG ĐÁP ÁN TRẮC NGHIỆM - ${(meta?.subject || "").toUpperCase()} ${meta?.grade ? `KHỐI ${meta.grade}` : ""}`.trim(),
+    `${mcqRoman ? `PHẦN ${mcqRoman}. ` : ""}BẢNG ĐÁP ÁN TRẮC NGHIỆM${excelSetSuffix} - ${(meta?.subject || "").toUpperCase()} ${excelGradeInfo.khoiUpper}`.trim(),
   ]);
   mcqRows.push(["Câu", ...variants.map((v) => `Mã ${v.code}`)]);
 

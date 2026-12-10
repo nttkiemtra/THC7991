@@ -29,6 +29,7 @@ import {
 } from "./utils/documentFormatConfig";
 import {
   applyExamAnswerFormat,
+  deriveQuestionConfigFromSpecsHtml,
   toggleAnswerReviewHighlightingOnHtml,
 } from "./utils/examFormatTransformer";
 import {
@@ -64,6 +65,7 @@ import {
   generateStep1Matrix,
   generateStep2Specs,
   generateStep3Exam,
+  generateStep3BackupExam,
   extractInfoFromDocuments,
   convertMatrixFileToHtml,
   type ActiveModelStatus,
@@ -127,6 +129,7 @@ import {
   Shuffle,
   EyeOff,
   ListChecks,
+  Copy,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
@@ -921,6 +924,15 @@ const App: React.FC = () => {
   const [step4CodesDraft, setStep4CodesDraft] = useState<string>("101");
   const [reviewHighlightEnabled, setReviewHighlightEnabled] = useState<boolean>(true);
 
+  // -- Equivalent Backup Exam (Đề dự phòng) States --
+  const [activeExamSet, setActiveExamSet] = useState<"official" | "backup">("official");
+  const [isGeneratingBackup, setIsGeneratingBackup] = useState<boolean>(false);
+  const [backupExamCodes, setBackupExamCodes] = useState<string[]>(["201"]);
+  const [backupActivePreviewCode, setBackupActivePreviewCode] = useState<string>("201");
+  const [backupShuffleSeed, setBackupShuffleSeed] = useState<number>(0);
+  const [backupCodesDraft, setBackupCodesDraft] = useState<string>("201");
+  const [editingExamSet, setEditingExamSet] = useState<"official" | "backup">("official");
+
   // -- Exam & AI Configuration States --
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false);
   const [isManualDuration, setIsManualDuration] = useState(false);
@@ -958,6 +970,7 @@ const App: React.FC = () => {
     matrix: "",
     specs: "",
     exam: "",
+    backupExam: "",
     isLoading: false,
     error: null,
   });
@@ -987,8 +1000,10 @@ const App: React.FC = () => {
 
   // Background error scanner (synchronized with inputData.questionConfig)
   useEffect(() => {
-    if (currentStep === AppStep.EXAM && (genState.exam || isEditing)) {
-      const content = isEditing ? editValue : genState.exam;
+    const activeExamSource =
+      activeExamSet === "backup" ? genState.backupExam || "" : genState.exam;
+    if (currentStep === AppStep.EXAM && (activeExamSource || isEditing)) {
+      const content = isEditing ? editValue : activeExamSource;
       const timeoutId = setTimeout(() => {
         const errors: ExamError[] = [];
         const q = inputData.questionConfig;
@@ -1091,7 +1106,9 @@ const App: React.FC = () => {
     }
   }, [
     currentStep,
+    activeExamSet,
     genState.exam,
+    genState.backupExam,
     editValue,
     isEditing,
     inputData.referenceFiles,
@@ -1120,13 +1137,15 @@ const App: React.FC = () => {
 
     const updateDimensions = () => {
       if (paperViewportRef.current) {
+        const isSmallScreen = typeof window !== "undefined" && window.innerWidth < 640;
+        const horizontalPadding = isSmallScreen ? 16 : 48;
         const availableWidth = Math.max(
-          320,
-          paperViewportRef.current.clientWidth - 48,
+          220,
+          paperViewportRef.current.clientWidth - horizontalPadding,
         );
         const fitRatio = Math.min(
           1,
-          Math.max(0.5, Math.floor((availableWidth / A4_LANDSCAPE_WIDTH_PX) * 100) / 100),
+          Math.max(0.25, Math.floor((availableWidth / A4_LANDSCAPE_WIDTH_PX) * 100) / 100),
         );
         setPaperFitZoom(fitRatio);
       }
@@ -1299,17 +1318,58 @@ const App: React.FC = () => {
     [inputData.examCodeCount, inputData.examCodes, inputData.examCode]
   );
 
+  const resolvedBackupCodes = useMemo(
+    () =>
+      resolveExamCodes(
+        backupExamCodes.length,
+        backupExamCodes,
+        backupExamCodes[0] || "201"
+      ),
+    [backupExamCodes]
+  );
+
+  const activeResolvedExamCodes =
+    activeExamSet === "backup" ? resolvedBackupCodes : resolvedExamCodes;
+  const currentPreviewCode =
+    activeExamSet === "backup" ? backupActivePreviewCode : activePreviewCode;
+  const currentCodesDraft =
+    activeExamSet === "backup" ? backupCodesDraft : step4CodesDraft;
+
   useEffect(() => {
     setStep4CodesDraft(resolvedExamCodes.join(", "));
     if (!resolvedExamCodes.includes(activePreviewCode)) {
       setActivePreviewCode(resolvedExamCodes[0] || "101");
     }
-    if (resolvedExamCodes.length <= 1 && previewExamViewMode === "multi-key") {
+    if (
+      activeExamSet === "official" &&
+      resolvedExamCodes.length <= 1 &&
+      previewExamViewMode === "multi-key"
+    ) {
       setPreviewExamViewMode("exam");
     }
-  }, [resolvedExamCodes.join(",")]);
+  }, [resolvedExamCodes.join(","), activeExamSet]);
 
-  const shuffledExamBundle = useMemo(() => {
+  useEffect(() => {
+    setBackupCodesDraft(resolvedBackupCodes.join(", "));
+    if (!resolvedBackupCodes.includes(backupActivePreviewCode)) {
+      setBackupActivePreviewCode(resolvedBackupCodes[0] || "201");
+    }
+    if (
+      activeExamSet === "backup" &&
+      resolvedBackupCodes.length <= 1 &&
+      previewExamViewMode === "multi-key"
+    ) {
+      setPreviewExamViewMode("exam");
+    }
+  }, [resolvedBackupCodes.join(","), activeExamSet]);
+
+  useEffect(() => {
+    if (activeExamSet === "backup" && !genState.backupExam) {
+      setActiveExamSet("official");
+    }
+  }, [activeExamSet, genState.backupExam]);
+
+  const officialShuffledBundle = useMemo(() => {
     if (!genState.exam) return null;
     return generateShuffledExamVariants(genState.exam, {
       examCodes: resolvedExamCodes,
@@ -1323,15 +1383,38 @@ const App: React.FC = () => {
     shuffleSeed,
   ]);
 
+  const backupShuffledBundle = useMemo(() => {
+    if (!genState.backupExam) return null;
+    return generateShuffledExamVariants(genState.backupExam, {
+      examCodes: resolvedBackupCodes,
+      shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
+      seedOffset: backupShuffleSeed,
+    });
+  }, [
+    genState.backupExam,
+    resolvedBackupCodes.join(","),
+    inputData.shuffleMcqByLevel,
+    backupShuffleSeed,
+  ]);
+
+  const shuffledExamBundle =
+    activeExamSet === "backup" ? backupShuffledBundle : officialShuffledBundle;
+
   const activeExamVariant = useMemo(() => {
     if (!shuffledExamBundle || shuffledExamBundle.variants.length === 0) {
       return null;
     }
     return (
-      shuffledExamBundle.variants.find((v) => v.code === activePreviewCode) ||
+      shuffledExamBundle.variants.find((v) => v.code === currentPreviewCode) ||
       shuffledExamBundle.variants[0]
     );
-  }, [shuffledExamBundle, activePreviewCode]);
+  }, [shuffledExamBundle, currentPreviewCode]);
+
+  const activeExamSetLabel = genState.backupExam
+    ? activeExamSet === "backup"
+      ? "Đề dự phòng"
+      : "Đề chính thức"
+    : undefined;
 
   const multiCodeAnswerKeyHtml = useMemo(() => {
     if (!shuffledExamBundle || shuffledExamBundle.variants.length === 0) {
@@ -1343,6 +1426,7 @@ const App: React.FC = () => {
       examType: inputData.examType,
       duration: inputData.duration,
       questionConfig: inputData.questionConfig,
+      examSetLabel: activeExamSetLabel,
     });
   }, [
     shuffledExamBundle,
@@ -1351,10 +1435,13 @@ const App: React.FC = () => {
     inputData.examType,
     inputData.duration,
     inputData.questionConfig,
+    activeExamSetLabel,
   ]);
 
   const displayedExamHtml = useMemo(() => {
-    if (!genState.exam) return "";
+    const activeCanonicalHtml =
+      activeExamSet === "backup" ? genState.backupExam || "" : genState.exam;
+    if (!activeCanonicalHtml) return "";
     if (
       previewExamViewMode === "multi-key" &&
       shuffledExamBundle &&
@@ -1362,15 +1449,18 @@ const App: React.FC = () => {
     ) {
       return multiCodeAnswerKeyHtml;
     }
-    const sourceHtml = activeExamVariant?.fullHtml || genState.exam;
+    const sourceHtml = activeExamVariant?.fullHtml || activeCanonicalHtml;
     const codeForHeader =
-      activeExamVariant?.code || resolvedExamCodes[0] || inputData.examCode || "101";
+      activeExamVariant?.code ||
+      activeResolvedExamCodes[0] ||
+      (activeExamSet === "backup" ? "201" : inputData.examCode || "101");
     return applyExamAnswerFormat(
       sourceHtml,
       inputData.examFormat || "direct",
       {
         examType: inputData.examType,
         subject: inputData.subject,
+        grade: inputData.grade,
         duration: inputData.duration,
         examCode: codeForHeader,
         hideLevelTags: inputData.hideLevelTagsOnExam !== false,
@@ -1378,15 +1468,18 @@ const App: React.FC = () => {
       },
     );
   }, [
+    activeExamSet,
     genState.exam,
+    genState.backupExam,
     previewExamViewMode,
     shuffledExamBundle,
     multiCodeAnswerKeyHtml,
     activeExamVariant,
-    resolvedExamCodes,
+    activeResolvedExamCodes,
     inputData.examFormat,
     inputData.examType,
     inputData.subject,
+    inputData.grade,
     inputData.duration,
     inputData.examCode,
     inputData.hideLevelTagsOnExam,
@@ -1629,7 +1722,15 @@ const App: React.FC = () => {
       } else if (currentStep === AppStep.SPECS) {
         setGenState((prev) => ({ ...prev, specs: contentToSave }));
       } else if (currentStep === AppStep.EXAM) {
-        setGenState((prev) => ({ ...prev, exam: contentToSave }));
+        const canonical = toggleAnswerReviewHighlightingOnHtml(
+          contentToSave,
+          false,
+        );
+        setGenState((prev) =>
+          editingExamSet === "backup"
+            ? { ...prev, backupExam: canonical }
+            : { ...prev, exam: canonical },
+        );
       }
       setIsEditing(false);
     }
@@ -1663,6 +1764,12 @@ const App: React.FC = () => {
       matrix: genState.matrix,
       specs: genState.specs,
       exam: genState.exam,
+      ...(genState.backupExam
+        ? {
+            backupExam: genState.backupExam,
+            backupExamCodes: resolvedBackupCodes,
+          }
+        : {}),
     };
 
     setShowSaveNamingModal(false);
@@ -1718,16 +1825,40 @@ const App: React.FC = () => {
       matrix: exam.matrix,
       specs: exam.specs,
       exam: exam.exam,
+      backupExam: exam.backupExam || "",
       isLoading: false,
       error: null,
     });
-    setInputData((prev) => ({
-      ...prev,
-      subject: exam.subject,
-      grade: exam.grade,
-      examFormat: prev.examFormat || "direct",
-      examCode: prev.examCode || "101",
-    }));
+    const loadedBackupCodes =
+      exam.backupExamCodes && exam.backupExamCodes.length > 0
+        ? exam.backupExamCodes
+        : ["201"];
+    setBackupExamCodes(loadedBackupCodes);
+    setBackupCodesDraft(loadedBackupCodes.join(", "));
+    setBackupActivePreviewCode(loadedBackupCodes[0] || "201");
+    setActiveExamSet("official");
+    setPreviewExamViewMode("exam");
+    setInputData((prev) => {
+      const synced = deriveQuestionConfigFromSpecsHtml(
+        exam.specs,
+        exam.exam,
+        prev.questionConfig,
+        prev.essayScoreDistribution,
+      );
+      return {
+        ...prev,
+        subject: exam.subject,
+        grade: exam.grade,
+        examFormat: prev.examFormat || "direct",
+        examCode: prev.examCode || "101",
+        ...(synced
+          ? {
+              questionConfig: synced.questionConfig,
+              essayScoreDistribution: synced.essayScoreDistribution,
+            }
+          : {}),
+      };
+    });
     setCurrentStep(AppStep.EXAM);
     setCompletedSteps(3);
     setShowSavedExams(false);
@@ -2067,18 +2198,28 @@ const App: React.FC = () => {
     }
   };
 
-  const getLiveStepContent = (step: AppStep): string => {
+  const getLiveStepContent = (
+    step: AppStep,
+    targetExamSet?: "official" | "backup",
+  ): string => {
+    const resolvedTargetSet = targetExamSet || activeExamSet;
     if (isEditing && currentStep === step && editorRef.current) {
-      return editorRef.current.innerHTML;
+      if (step !== AppStep.EXAM || editingExamSet === resolvedTargetSet) {
+        return editorRef.current.innerHTML;
+      }
     }
     if (step === AppStep.MATRIX) return genState.matrix;
     if (step === AppStep.SPECS) return genState.specs;
-    if (step === AppStep.EXAM) return genState.exam;
+    if (step === AppStep.EXAM) {
+      return resolvedTargetSet === "backup"
+        ? genState.backupExam || ""
+        : genState.exam;
+    }
     return "";
   };
 
   const handlePaperZoomOut = () => {
-    const next = Math.max(0.5, Math.round((effectivePaperZoom - 0.1) * 100) / 100);
+    const next = Math.max(0.25, Math.round((effectivePaperZoom - 0.1) * 100) / 100);
     setPaperManualZoom(next);
     setPaperZoomMode("manual");
   };
@@ -2155,15 +2296,90 @@ const App: React.FC = () => {
     setGenState((prev) => ({ ...prev, isLoading: true, error: null }));
     try {
       const exam = await generateStep3Exam(
-        liveSpecs, 
-        { ...inputData, temperature, equationFormat, useTikZ, tikzRetries }, 
-        aiModel
+        liveSpecs,
+        { ...inputData, temperature, equationFormat, useTikZ, tikzRetries },
+        aiModel,
       );
       setGenState((prev) => ({ ...prev, exam, isLoading: false }));
+      setActiveExamSet("official");
+      setPreviewExamViewMode("exam");
       setCurrentStep(AppStep.EXAM);
       setCompletedSteps(Math.max(completedSteps, 3));
     } catch (e: any) {
       setGenState((prev) => ({ ...prev, isLoading: false, error: e.message }));
+    }
+  };
+
+  const handleGenerateBackupExam = async () => {
+    const liveSpecs = getLiveStepContent(AppStep.SPECS);
+    const liveOfficialRaw = getLiveStepContent(AppStep.EXAM, "official");
+    if (!liveSpecs || !liveOfficialRaw) {
+      setGenState((prev) => ({
+        ...prev,
+        error:
+          "Vui lòng tạo Đề chính thức và Bảng đặc tả trước khi tạo Đề dự phòng.",
+      }));
+      return;
+    }
+
+    if (
+      isEditing &&
+      currentStep === AppStep.EXAM &&
+      editorRef.current
+    ) {
+      const canonical = toggleAnswerReviewHighlightingOnHtml(
+        editorRef.current.innerHTML,
+        false,
+      );
+      setGenState((prev) =>
+        editingExamSet === "backup"
+          ? { ...prev, backupExam: canonical }
+          : { ...prev, exam: canonical },
+      );
+      setIsEditing(false);
+    }
+
+    const canonicalOfficial = toggleAnswerReviewHighlightingOnHtml(
+      liveOfficialRaw,
+      false,
+    );
+
+    setIsGeneratingBackup(true);
+    setGenState((prev) => ({ ...prev, error: null }));
+    try {
+      const { html: backupHtml, updatedSpecsHtml } = await generateStep3BackupExam(
+        liveSpecs,
+        canonicalOfficial,
+        { ...inputData, temperature, equationFormat, useTikZ, tikzRetries },
+        aiModel,
+      );
+
+      // Initialize independent backup code sequence starting at 201 (matching official count)
+      const defaultStart = resolvedBackupCodes[0] || "201";
+      const nextBackupCodes = generateExamCodeList(
+        resolvedExamCodes.length,
+        defaultStart,
+      );
+      setBackupExamCodes(nextBackupCodes);
+      setBackupCodesDraft(nextBackupCodes.join(", "));
+      setBackupActivePreviewCode(nextBackupCodes[0] || "201");
+
+      setGenState((prev) => ({
+        ...prev,
+        backupExam: backupHtml,
+        ...(updatedSpecsHtml ? { specs: updatedSpecsHtml } : {}),
+      }));
+      setActiveExamSet("backup");
+      setPreviewExamViewMode("exam");
+      setSuccessMessage(
+        updatedSpecsHtml
+          ? "Đã tạo Đề dự phòng tương đương và tự động đồng bộ bổ sung YCCĐ vào Bảng đặc tả!"
+          : "Đã tạo Đề dự phòng tương đương thành công!"
+      );
+    } catch (e: any) {
+      setGenState((prev) => ({ ...prev, error: e.message }));
+    } finally {
+      setIsGeneratingBackup(false);
     }
   };
 
@@ -2187,13 +2403,17 @@ const App: React.FC = () => {
     }
   };
 
-  const handleEdit = (content: string) => {
+  const handleEdit = (
+    content: string,
+    examSetOverride?: "official" | "backup",
+  ) => {
     let prepared = content;
     if (currentStep === AppStep.MATRIX && content) {
       prepared = enforceLandscapeWordTableLayout(content, "matrix");
     } else if (currentStep === AppStep.SPECS && content) {
       prepared = enforceLandscapeWordTableLayout(content, "specs");
     } else if (currentStep === AppStep.EXAM && content) {
+      setEditingExamSet(examSetOverride || activeExamSet);
       prepared = toggleAnswerReviewHighlightingOnHtml(
         content,
         reviewHighlightEnabled,
@@ -2255,21 +2475,29 @@ const App: React.FC = () => {
         matrix: contentToSave,
         specs: "",
         exam: "",
+        backupExam: "",
       }));
+      setActiveExamSet("official");
       setCompletedSteps(1);
     } else if (currentStep === AppStep.SPECS) {
       setGenState((prev) => ({
         ...prev,
         specs: contentToSave,
         exam: "",
+        backupExam: "",
       }));
+      setActiveExamSet("official");
       setCompletedSteps(2);
     } else if (currentStep === AppStep.EXAM) {
       const canonicalExamHtml = toggleAnswerReviewHighlightingOnHtml(
         contentToSave,
         false,
       );
-      setGenState((prev) => ({ ...prev, exam: canonicalExamHtml }));
+      setGenState((prev) =>
+        editingExamSet === "backup"
+          ? { ...prev, backupExam: canonicalExamHtml }
+          : { ...prev, exam: canonicalExamHtml },
+      );
     }
     setIsEditing(false);
   };
@@ -2393,9 +2621,8 @@ const App: React.FC = () => {
       const effectiveCode =
         overrideOptions?.examCode ||
         activeExamVariant?.code ||
-        resolvedExamCodes[0] ||
-        inputData.examCode ||
-        "101";
+        activeResolvedExamCodes[0] ||
+        (activeExamSet === "backup" ? "201" : inputData.examCode || "101");
       const effectiveHighlight =
         splitMode === "exam"
           ? false
@@ -2406,12 +2633,15 @@ const App: React.FC = () => {
         examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
         examType: inputData.examType,
         subject: inputData.subject,
+        grade: inputData.grade,
         duration: inputData.duration,
         examCode: effectiveCode,
         hideLevelTags:
-          overrideOptions?.hideLevelTags !== undefined
-            ? overrideOptions.hideLevelTags
-            : inputData.hideLevelTagsOnExam !== false,
+          splitMode === "exam"
+            ? true
+            : overrideOptions?.hideLevelTags !== undefined
+              ? overrideOptions.hideLevelTags
+              : inputData.hideLevelTagsOnExam !== false,
         highlightAnswersForReview: effectiveHighlight,
         skipFormatTransform: Boolean(overrideOptions?.skipFormatTransform),
         visualConfig,
@@ -2449,11 +2679,16 @@ const App: React.FC = () => {
       examType: inputData.examType,
       duration: inputData.duration,
       questionConfig: inputData.questionConfig,
+      examSetLabel: activeExamSetLabel,
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "04_Bang_Dap_An_Cac_Ma_De.xlsx";
+    link.download = genState.backupExam
+      ? activeExamSet === "backup"
+        ? "04_Bang_Dap_An_De_du_phong.xlsx"
+        : "04_Bang_Dap_An_De_chinh_thuc.xlsx"
+      : "04_Bang_Dap_An_Cac_Ma_De.xlsx";
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -2469,7 +2704,7 @@ const App: React.FC = () => {
 
       if (!folder) throw new Error("Could not create zip folder");
 
-      // 1. Matrix Excel (.xlsx) & Native OOXML Landscape Word (.docx)
+      // 1. Shared Matrix Excel (.xlsx) & Native OOXML Landscape Word (.docx) at root
       const liveMatrix = getLiveStepContent(AppStep.MATRIX);
       const matrixBlob = getExcelBlob(liveMatrix);
       if (matrixBlob) folder.file("01_Ma_tran.xlsx", matrixBlob);
@@ -2481,7 +2716,7 @@ const App: React.FC = () => {
       );
       folder.file("01_Ma_tran.docx", matrixWord);
 
-      // 2. Specs Excel (.xlsx) & Native OOXML Landscape Word (.docx)
+      // 2. Shared Specs Excel (.xlsx) & Native OOXML Landscape Word (.docx) at root
       const liveSpecs = getLiveStepContent(AppStep.SPECS);
       const specsBlob = getExcelBlob(liveSpecs);
       if (specsBlob) folder.file("02_Bang_dac_ta.xlsx", specsBlob);
@@ -2493,107 +2728,157 @@ const App: React.FC = () => {
       );
       folder.file("02_Bang_dac_ta.docx", specsWord);
 
-      // 3. Real .docx Exam & Answer Key files (supports 1 to 8 shuffled exam codes!)
-      const rawExamContent = getLiveStepContent(AppStep.EXAM) || editValue;
-      const examContent = toggleAnswerReviewHighlightingOnHtml(rawExamContent, false);
-      const exportBundle = generateShuffledExamVariants(examContent, {
-        examCodes: resolvedExamCodes,
-        shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
-        seedOffset: shuffleSeed,
-      });
-
       const baseFormatOptions = {
         examFormat: (inputData.examFormat || "direct") as ExamAnswerFormat,
         examType: inputData.examType,
         subject: inputData.subject,
+        grade: inputData.grade,
         duration: inputData.duration,
         hideLevelTags: inputData.hideLevelTagsOnExam !== false,
         visualConfig,
       };
 
-      if (exportBundle.variants.length > 1) {
-        // Export a separate .docx file for EACH shuffled exam code (student exam only -> ALWAYS black #000000)
-        for (const variant of exportBundle.variants) {
-          const safeCode = variant.code.replace(/[^A-Za-z0-9_-]/g, "");
-          const examDocx = await exportExamHtmlToDocxBlob(
-            variant.fullHtml,
-            `03_De_thi_Ma_${safeCode}`,
+      const writeExamSetToZipFolder = async (
+        targetFolder: JSZip,
+        rawHtml: string,
+        codes: string[],
+        seed: number,
+        filePrefix: string,
+        setLabel?: string,
+      ) => {
+        const canonicalHtml = toggleAnswerReviewHighlightingOnHtml(rawHtml, false);
+        const exportBundle = generateShuffledExamVariants(canonicalHtml, {
+          examCodes: codes,
+          shuffleMcqByLevel: Boolean(inputData.shuffleMcqByLevel),
+          seedOffset: seed,
+        });
+
+        if (exportBundle.variants.length > 1) {
+          for (const variant of exportBundle.variants) {
+            const safeCode = variant.code.replace(/[^A-Za-z0-9_-]/g, "");
+            const docName = `${filePrefix}_Ma_${safeCode}`;
+            const examDocx = await exportExamHtmlToDocxBlob(
+              variant.fullHtml,
+              docName,
+              "exam",
+              {
+                ...baseFormatOptions,
+                examCode: variant.code,
+                highlightAnswersForReview: false,
+              },
+            );
+            targetFolder.file(`${docName}.docx`, examDocx);
+          }
+
+          const combinedKeyHtml = buildMultiCodeAnswerKeyHtml(exportBundle, {
+            subject: inputData.subject,
+            grade: inputData.grade,
+            examType: inputData.examType,
+            duration: inputData.duration,
+            questionConfig: inputData.questionConfig,
+            examSetLabel: setLabel,
+          });
+          const combinedKeyDocx = await exportExamHtmlToDocxBlob(
+            combinedKeyHtml,
+            "04_Bang_Dap_An_Cac_Ma_De",
+            "full",
+            {
+              ...baseFormatOptions,
+              skipFormatTransform: true,
+            },
+          );
+          targetFolder.file("04_Bang_Dap_An_Cac_Ma_De.docx", combinedKeyDocx);
+
+          const combinedKeyExcel = buildMultiCodeAnswerKeyExcelBlob(exportBundle, {
+            subject: inputData.subject,
+            grade: inputData.grade,
+            examType: inputData.examType,
+            duration: inputData.duration,
+            questionConfig: inputData.questionConfig,
+            examSetLabel: setLabel,
+          });
+          targetFolder.file("04_Bang_Dap_An_Cac_Ma_De.xlsx", combinedKeyExcel);
+        } else {
+          const singleVariant = exportBundle.variants[0];
+          const singleCode = singleVariant?.code || codes[0] || "101";
+          const singleHtml = singleVariant?.fullHtml || canonicalHtml;
+          const safeCode = singleCode.replace(/[^A-Za-z0-9_-]/g, "");
+          const examDocName = `${filePrefix}_Ma_${safeCode}`;
+          const fullDocName = `${filePrefix.replace(/^03_/, "05_")}_va_Dap_an_Ma_${safeCode}`;
+
+          const wordExam = await exportExamHtmlToDocxBlob(
+            singleHtml,
+            examDocName,
             "exam",
             {
               ...baseFormatOptions,
-              examCode: variant.code,
+              examCode: singleCode,
               highlightAnswersForReview: false,
             },
           );
-          folder.file(`03_De_thi_Ma_${safeCode}.docx`, examDocx);
+          targetFolder.file(`${examDocName}.docx`, wordExam);
+
+          const wordKey = await exportExamHtmlToDocxBlob(
+            singleHtml,
+            "04_Huong_dan_cham",
+            "key",
+            {
+              ...baseFormatOptions,
+              examCode: singleCode,
+              highlightAnswersForReview: false,
+            },
+          );
+          targetFolder.file("04_Huong_dan_cham.docx", wordKey);
+
+          const wordFull = await exportExamHtmlToDocxBlob(
+            singleHtml,
+            fullDocName,
+            "full",
+            {
+              ...baseFormatOptions,
+              examCode: singleCode,
+              highlightAnswersForReview: reviewHighlightEnabled,
+            },
+          );
+          targetFolder.file(`${fullDocName}.docx`, wordFull);
         }
+      };
 
-        // Export consolidated Multi-Code Answer Key (.docx + OMR-ready .xlsx)
-        const combinedKeyHtml = buildMultiCodeAnswerKeyHtml(exportBundle, {
-          subject: inputData.subject,
-          grade: inputData.grade,
-          examType: inputData.examType,
-          duration: inputData.duration,
-          questionConfig: inputData.questionConfig,
-        });
-        const combinedKeyDocx = await exportExamHtmlToDocxBlob(
-          combinedKeyHtml,
-          "04_Bang_Dap_An_Cac_Ma_De",
-          "full",
-          {
-            ...baseFormatOptions,
-            skipFormatTransform: true,
-          },
+      const rawOfficialExam = getLiveStepContent(AppStep.EXAM, "official") || editValue;
+      const rawBackupExam = getLiveStepContent(AppStep.EXAM, "backup");
+      const hasBackupExam = Boolean(rawBackupExam && rawBackupExam.trim());
+
+      if (hasBackupExam) {
+        const officialSubfolder = folder.folder("1_De_Chinh_Thuc");
+        const backupSubfolder = folder.folder("2_De_Du_Phong");
+        if (officialSubfolder && rawOfficialExam) {
+          await writeExamSetToZipFolder(
+            officialSubfolder,
+            rawOfficialExam,
+            resolvedExamCodes,
+            shuffleSeed,
+            "03_De_chinh_thuc",
+            "Đề chính thức",
+          );
+        }
+        if (backupSubfolder && rawBackupExam) {
+          await writeExamSetToZipFolder(
+            backupSubfolder,
+            rawBackupExam,
+            resolvedBackupCodes,
+            backupShuffleSeed,
+            "03_De_du_phong",
+            "Đề dự phòng",
+          );
+        }
+      } else if (rawOfficialExam) {
+        await writeExamSetToZipFolder(
+          folder,
+          rawOfficialExam,
+          resolvedExamCodes,
+          shuffleSeed,
+          "03_De_thi",
         );
-        folder.file("04_Bang_Dap_An_Cac_Ma_De.docx", combinedKeyDocx);
-
-        const combinedKeyExcel = buildMultiCodeAnswerKeyExcelBlob(exportBundle, {
-          subject: inputData.subject,
-          grade: inputData.grade,
-          examType: inputData.examType,
-          duration: inputData.duration,
-          questionConfig: inputData.questionConfig,
-        });
-        folder.file("04_Bang_Dap_An_Cac_Ma_De.xlsx", combinedKeyExcel);
-      } else {
-        const singleCode = resolvedExamCodes[0] || inputData.examCode || "101";
-        const safeCode = singleCode.replace(/[^A-Za-z0-9_-]/g, "");
-
-        const wordExam = await exportExamHtmlToDocxBlob(
-          examContent,
-          `03_De_thi_Ma_${safeCode}`,
-          "exam",
-          {
-            ...baseFormatOptions,
-            examCode: singleCode,
-            highlightAnswersForReview: false,
-          },
-        );
-        folder.file(`03_De_thi_Ma_${safeCode}.docx`, wordExam);
-
-        const wordKey = await exportExamHtmlToDocxBlob(
-          examContent,
-          "04_Huong_dan_cham",
-          "key",
-          {
-            ...baseFormatOptions,
-            examCode: singleCode,
-            highlightAnswersForReview: false,
-          },
-        );
-        folder.file("04_Huong_dan_cham.docx", wordKey);
-
-        const wordFull = await exportExamHtmlToDocxBlob(
-          examContent,
-          `05_De_thi_va_Dap_an_Ma_${safeCode}`,
-          "full",
-          {
-            ...baseFormatOptions,
-            examCode: singleCode,
-            highlightAnswersForReview: reviewHighlightEnabled,
-          },
-        );
-        folder.file(`05_De_thi_va_Dap_an_Ma_${safeCode}.docx`, wordFull);
       }
 
       const content = await zip.generateAsync({ type: "blob" });
@@ -2710,7 +2995,7 @@ const App: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900">
+    <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900 overflow-x-clip">
       <AnimatePresence mode="wait">
         {isAnalyzingFile && (
           <LoadingOverlay
@@ -2737,41 +3022,41 @@ const App: React.FC = () => {
           />
         )}
       </AnimatePresence>
-      <div className="bg-white shadow-sm border-b border-slate-200 sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 bg-gradient-to-br from-blue-500 to-blue-700 rounded-lg flex items-center justify-center text-white font-bold shadow-lg shadow-blue-200">
+      <div className="w-full bg-white shadow-sm border-b border-slate-200 sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-2.5 sm:px-4 h-14 sm:h-16 flex items-center justify-between gap-1.5 sm:gap-2">
+          <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 bg-gradient-to-br from-blue-500 to-blue-700 rounded-lg flex items-center justify-center text-white font-bold text-xs sm:text-sm shadow-md shadow-blue-200 shrink-0">
               AI
             </div>
-            <h1 className="text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-blue-800">
+            <h1 className="text-sm sm:text-xl font-bold bg-clip-text text-transparent bg-gradient-to-r from-blue-600 to-blue-800 whitespace-nowrap">
               EXAMCRAFT AI
             </h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-0.5 sm:gap-2 shrink-0">
             <button
               onClick={() => setShowQuestionBank(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-full transition-all active:scale-95"
+              className="flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 text-sm font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-full transition-all active:scale-95 shrink-0"
               title="Kho câu hỏi"
             >
-              <Database className="w-4 h-4" />
-              <span className="hidden sm:inline">Kho câu hỏi</span>
+              <Database className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline whitespace-nowrap">Kho câu hỏi</span>
             </button>
             <button
               onClick={() => setShowSavedExams(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-full transition-all active:scale-95"
+              className="flex items-center gap-1.5 p-1.5 sm:px-3 sm:py-1.5 text-sm font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-full transition-all active:scale-95 shrink-0"
               title="Kho lưu trữ cá nhân"
             >
-              <Archive className="w-4 h-4" />
-              <span className="hidden sm:inline">
+              <Archive className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline whitespace-nowrap">
                 Kho lưu trữ ({savedExams.length})
               </span>
             </button>
 
-            <div className="h-8 w-px bg-slate-200 mx-1 hidden sm:block"></div>
+            <div className="h-7 w-px bg-slate-200 mx-0.5 sm:mx-1 hidden sm:block"></div>
 
             {user ? (
-              <div className="flex items-center gap-2 pl-2">
-                <div className="hidden md:block text-right">
+              <div className="flex items-center gap-1.5 sm:gap-2 sm:pl-1 shrink-0">
+                <div className="hidden lg:block text-right">
                   <p className="text-xs font-bold text-slate-800 leading-none">
                     {user.displayName || "Giáo viên"}
                   </p>
@@ -2786,7 +3071,7 @@ const App: React.FC = () => {
                       `https://ui-avatars.com/api/?name=${user.displayName || "User"}&background=random`
                     }
                     referrerPolicy="no-referrer"
-                    className="w-9 h-9 rounded-full border-2 border-white shadow-sm cursor-pointer"
+                    className="w-7 h-7 sm:w-9 sm:h-9 rounded-full border-2 border-white shadow-sm cursor-pointer"
                     alt="Avatar"
                   />
                   <div className="absolute right-0 top-full mt-2 w-48 bg-white rounded-xl shadow-xl border border-slate-100 py-2 opacity-0 invisible group-hover:opacity-100 group-hover:visible transition-all z-50">
@@ -2814,37 +3099,38 @@ const App: React.FC = () => {
                     );
                   });
                 }}
-                className="flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-full text-sm font-bold hover:bg-blue-700 transition-all shadow-md shadow-blue-200 active:scale-95"
+                className="flex items-center gap-1.5 p-1.5 sm:px-4 sm:py-2 bg-blue-600 text-white rounded-full text-xs sm:text-sm font-bold hover:bg-blue-700 transition-all shadow-md shadow-blue-200 active:scale-95 whitespace-nowrap shrink-0"
+                title="Đăng nhập"
               >
-                <LogIn className="w-4 h-4" />
-                <span>Đăng nhập</span>
+                <LogIn className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Đăng nhập</span>
               </button>
             )}
 
             <button
               type="button"
               onClick={() => setShowSettingsModal(true)}
-              className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
+              className="p-1.5 sm:p-2 hover:bg-slate-100 rounded-full text-slate-500 shrink-0"
               title="Cấu hình mô hình AI"
             >
-              <Settings className="w-5 h-5" />
+              <Settings className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
 
             <button
               type="button"
               onClick={() => setShowHelp(true)}
-              className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
+              className="p-1.5 sm:p-2 hover:bg-slate-100 rounded-full text-slate-500 shrink-0"
               title="Hướng dẫn sử dụng"
             >
-              <HelpCircle className="w-5 h-5" />
+              <HelpCircle className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="p-2 hover:bg-slate-100 rounded-full text-slate-500"
+              className="p-1.5 sm:p-2 hover:bg-slate-100 rounded-full text-slate-500 shrink-0"
               title="Làm mới"
             >
-              <RotateCcw className="w-5 h-5" />
+              <RotateCcw className="w-4 h-4 sm:w-5 sm:h-5" />
             </button>
           </div>
         </div>
@@ -3081,11 +3367,15 @@ const App: React.FC = () => {
       )}
 
       <main
-        className={`flex-1 ${currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS ? "max-w-[98%]" : "max-w-7xl"} mx-auto w-full px-4 pb-12`}
+        className={`flex-1 w-full mx-auto px-2.5 sm:px-4 pb-12 ${
+          currentStep === AppStep.MATRIX || currentStep === AppStep.SPECS
+            ? "lg:max-w-[98%]"
+            : "lg:max-w-7xl"
+        }`}
       >
         {/* Compact AI Model Status Line */}
-        <div className="pt-3 mb-2 flex items-center justify-end text-xs text-slate-500">
-          <span>
+        <div className="pt-2.5 sm:pt-3 mb-2 flex items-center justify-end text-xs text-slate-500">
+          <span className="text-right">
             {displayedModelStatus.isRunning ? "Đang chạy: " : "Model AI: "}
             <strong className="text-slate-700 font-semibold">
               {displayedModelStatus.modelDisplayName}
@@ -3095,7 +3385,7 @@ const App: React.FC = () => {
         </div>
 
         {/* Progress Bar */}
-        <div className="mb-6 h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+        <div className="mb-4 sm:mb-6 h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
           <div
             className="h-full bg-blue-600 transition-all duration-500 ease-out"
             style={{
@@ -3113,9 +3403,9 @@ const App: React.FC = () => {
 
         {/* STEP 1: INPUT */}
         {currentStep === AppStep.INPUT && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-8">
             {/* Left Column: Config */}
-            <div className="lg:col-span-5 space-y-6">
+            <div className="lg:col-span-5 min-w-0 space-y-6">
               <GeneralInfoSection
                 subject={inputData.subject}
                 grade={inputData.grade}
@@ -3641,7 +3931,7 @@ const App: React.FC = () => {
             </div>
 
             {/* Right Column: Content Selection */}
-            <div className="lg:col-span-7 space-y-6">
+            <div className="lg:col-span-7 min-w-0 space-y-6">
               <div 
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
@@ -4058,16 +4348,32 @@ const App: React.FC = () => {
         {currentStep !== AppStep.INPUT && (
           <div className="flex flex-col lg:flex-row gap-6 items-start w-full">
             <div className="lg:flex-1 w-full min-w-0 h-auto flex flex-col">
-              <div className="bg-white rounded-t-xl border border-slate-200 border-b-0 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <h2 className="font-bold text-slate-800 text-lg flex items-center gap-2 whitespace-nowrap">
-                    {currentStep === AppStep.MATRIX
-                      ? "Ma trận đề thi"
-                      : currentStep === AppStep.SPECS
-                        ? "Bảng đặc tả"
-                        : "Đề thi chi tiết"}
+              <div className="bg-white rounded-t-xl border border-slate-200 border-b-0 px-3 sm:px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3">
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                  <h2 className="font-bold text-slate-800 text-base sm:text-lg flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                    <span>
+                      {currentStep === AppStep.MATRIX
+                        ? "Ma trận đề thi"
+                        : currentStep === AppStep.SPECS
+                          ? "Bảng đặc tả"
+                          : "Đề thi chi tiết"}
+                    </span>
+                    {currentStep === AppStep.EXAM && genState.backupExam && (
+                      <span
+                        className={`text-xs font-semibold whitespace-nowrap ${
+                          activeExamSet === "backup"
+                            ? "text-violet-700"
+                            : "text-blue-700"
+                        }`}
+                      >
+                        ·{" "}
+                        {activeExamSet === "backup"
+                          ? "Đề dự phòng"
+                          : "Đề chính thức"}
+                      </span>
+                    )}
                     {isEditing && (
-                      <span className="text-xs font-medium text-amber-700">
+                      <span className="text-xs font-medium text-amber-700 whitespace-nowrap">
                         · Đang chỉnh sửa
                       </span>
                     )}
@@ -4091,7 +4397,7 @@ const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={handlePaperZoomOut}
-                        disabled={effectivePaperZoom <= 0.5}
+                        disabled={effectivePaperZoom <= 0.25}
                         className="p-1.5 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
                         title="Thu nhỏ (-10%)"
                       >
@@ -4137,7 +4443,7 @@ const App: React.FC = () => {
                   )}
 
                   {currentStep === AppStep.EXAM && !isEditing && (
-                    <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 mr-2">
+                    <div className="hidden md:flex bg-slate-100 p-1 rounded-lg border border-slate-200 mr-2">
                       <button
                         onClick={() => setIsPreviewMobile(false)}
                         className={`p-1.5 rounded-md transition-all ${!isPreviewMobile ? "bg-white shadow-sm text-blue-600" : "text-slate-400 hover:text-slate-600"}`}
@@ -4175,18 +4481,23 @@ const App: React.FC = () => {
                               ? genState.matrix
                               : currentStep === AppStep.SPECS
                                 ? genState.specs
-                                : genState.exam,
+                                : activeExamSet === "backup"
+                                  ? genState.backupExam || ""
+                                  : genState.exam,
+                            currentStep === AppStep.EXAM ? activeExamSet : undefined,
                           )
                         }
                         icon={<Pencil className="w-4 h-4" />}
                         className="whitespace-nowrap shrink-0"
                         title={
-                          currentStep === AppStep.EXAM && resolvedExamCodes.length > 1
+                          currentStep === AppStep.EXAM &&
+                          activeResolvedExamCodes.length > 1
                             ? "Chỉnh sửa đề gốc (tự động cập nhật cho tất cả các mã đề)"
                             : undefined
                         }
                       >
-                        {currentStep === AppStep.EXAM && resolvedExamCodes.length > 1
+                        {currentStep === AppStep.EXAM &&
+                        activeResolvedExamCodes.length > 1
                           ? "Sửa đề gốc"
                           : "Chỉnh sửa"}
                       </Button>
@@ -4245,123 +4556,221 @@ const App: React.FC = () => {
                 </div>
               </div>
 
-              {/* Multi-Code Preview Switcher Bar (Step 4) */}
+              {/* Multi-Code & Exam Set Preview Switcher Bar (Step 4) */}
               {currentStep === AppStep.EXAM && !isEditing && genState.exam && (
-                <div className="bg-slate-50/90 border-x border-b border-slate-200 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide mr-1 flex items-center gap-1">
-                      <Shuffle className="w-3.5 h-3.5 text-blue-600" />
-                      Xem mã đề:
-                    </span>
-                    {resolvedExamCodes.map((code, idx) => {
-                      const isActive =
-                        previewExamViewMode === "exam" &&
-                        (activeExamVariant?.code || resolvedExamCodes[0]) === code;
-                      return (
+                <div className="bg-slate-50/90 border-x border-b border-slate-200 px-3 sm:px-4 py-2 flex flex-col gap-2">
+                  {/* Level 1 Switcher: Đề chính thức vs Đề dự phòng (Tương đương) */}
+                  {genState.backupExam && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200/80">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide mr-1">
+                          Bộ đề:
+                        </span>
                         <button
-                          key={code}
                           type="button"
                           onClick={() => {
+                            setActiveExamSet("official");
                             setPreviewExamViewMode("exam");
-                            setActivePreviewCode(code);
                           }}
-                          className={`px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums transition-all cursor-pointer border ${
-                            isActive
+                          className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                            activeExamSet === "official"
                               ? "bg-blue-600 text-white border-blue-600 shadow-xs"
                               : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:border-blue-300"
                           }`}
                         >
-                          Mã đề {code}
-                          {idx === 0 && resolvedExamCodes.length > 1 ? " (Gốc)" : ""}
+                          <FileText className="w-3.5 h-3.5 shrink-0" />
+                          <span className="whitespace-nowrap">Đề chính thức</span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded tabular-nums whitespace-nowrap shrink-0 ${
+                              activeExamSet === "official"
+                                ? "bg-blue-500 text-white"
+                                : "bg-slate-100 text-slate-600"
+                            }`}
+                          >
+                            {resolvedExamCodes.length} mã
+                          </span>
                         </button>
-                      );
-                    })}
-                    {resolvedExamCodes.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setPreviewExamViewMode("multi-key")}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer border flex items-center gap-1 ${
-                          previewExamViewMode === "multi-key"
-                            ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
-                            : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
-                        }`}
-                      >
-                        <ListChecks className="w-3.5 h-3.5" />
-                        <span>Bảng đáp án ({resolvedExamCodes.length} mã)</span>
-                      </button>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2">
-                    {previewExamViewMode === "exam" &&
-                      activeExamVariant &&
-                      activeExamVariant.stats.mcqCount > 0 && (
-                        <span
-                          className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-0.5 tabular-nums"
-                          title="Phân bổ đáp án đúng phần Trắc nghiệm của mã đề đang xem"
-                        >
-                          <span>TN:</span>
-                          <span>A:{activeExamVariant.stats.mcqDistribution.A}</span>
-                          <span>B:{activeExamVariant.stats.mcqDistribution.B}</span>
-                          <span>C:{activeExamVariant.stats.mcqDistribution.C}</span>
-                          <span>D:{activeExamVariant.stats.mcqDistribution.D}</span>
-                        </span>
-                      )}
-                    {previewExamViewMode === "exam" && (
-                      <button
-                        type="button"
-                        onClick={() => handleToggleReviewHighlight()}
-                        aria-pressed={reviewHighlightEnabled}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition-all cursor-pointer border ${
-                          reviewHighlightEnabled
-                            ? "bg-red-50 text-red-700 border-red-300 shadow-xs hover:bg-red-100"
-                            : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
-                        }`}
-                        title="Bật/tắt tô màu đáp án đúng trực tiếp trên đề (TN/Đúng: Đỏ; Ghép nối: 4 màu theo cặp). File Chỉ Đề thi luôn in đen."
-                      >
-                        <Palette className="w-3.5 h-3.5 shrink-0" />
-                        <span>Tô màu đáp án (Rà soát)</span>
-                        <span
-                          className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold uppercase ${
-                            reviewHighlightEnabled
-                              ? "bg-red-600 text-white"
-                              : "bg-slate-200 text-slate-600"
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveExamSet("backup");
+                            setPreviewExamViewMode("exam");
+                          }}
+                          className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer border flex items-center gap-1.5 ${
+                            activeExamSet === "backup"
+                              ? "bg-violet-600 text-white border-violet-600 shadow-xs"
+                              : "bg-violet-50 text-violet-800 border-violet-200 hover:bg-violet-100"
                           }`}
                         >
-                          {reviewHighlightEnabled ? "BẬT" : "TẮT"}
-                        </span>
-                      </button>
-                    )}
-                    {resolvedExamCodes.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setShuffleSeed((s) => s + 1)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 transition-colors cursor-pointer"
-                        title="Sinh bộ hoán vị trộn đề mới tức thì (không gọi lại AI)"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Trộn lại</span>
-                      </button>
-                    )}
+                          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                          <span className="whitespace-nowrap">Đề dự phòng</span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded tabular-nums whitespace-nowrap shrink-0 ${
+                              activeExamSet === "backup"
+                                ? "bg-violet-500 text-white"
+                                : "bg-violet-100 text-violet-700"
+                            }`}
+                          >
+                            {resolvedBackupCodes.length} mã
+                          </span>
+                        </button>
+                      </div>
+                      <span className="text-[11px] text-slate-500 italic hidden sm:inline">
+                        Dùng chung Ma trận & Bảng đặc tả đã duyệt
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Level 2 Switcher: Mã đề 101/102... hoặc 201/202... & Bảng đáp án */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wide mr-1 flex items-center gap-1">
+                        <Shuffle
+                          className={`w-3.5 h-3.5 ${
+                            activeExamSet === "backup"
+                              ? "text-violet-600"
+                              : "text-blue-600"
+                          }`}
+                        />
+                        Xem mã đề:
+                      </span>
+                      {activeResolvedExamCodes.map((code, idx) => {
+                        const isActive =
+                          previewExamViewMode === "exam" &&
+                          (activeExamVariant?.code || activeResolvedExamCodes[0]) ===
+                            code;
+                        return (
+                          <button
+                            key={`${activeExamSet}-${code}`}
+                            type="button"
+                            onClick={() => {
+                              setPreviewExamViewMode("exam");
+                              if (activeExamSet === "backup") {
+                                setBackupActivePreviewCode(code);
+                              } else {
+                                setActivePreviewCode(code);
+                              }
+                            }}
+                            className={`px-2.5 py-1 rounded-lg text-xs font-bold tabular-nums transition-all cursor-pointer border ${
+                              isActive
+                                ? activeExamSet === "backup"
+                                  ? "bg-violet-600 text-white border-violet-600 shadow-xs"
+                                  : "bg-blue-600 text-white border-blue-600 shadow-xs"
+                                : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50 hover:border-blue-300"
+                            }`}
+                          >
+                            Mã đề {code}
+                            {idx === 0 && activeResolvedExamCodes.length > 1
+                              ? " (Gốc)"
+                              : ""}
+                          </button>
+                        );
+                      })}
+                      {activeResolvedExamCodes.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewExamViewMode("multi-key")}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer border flex items-center gap-1 ${
+                            previewExamViewMode === "multi-key"
+                              ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                              : "bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100"
+                          }`}
+                        >
+                          <ListChecks className="w-3.5 h-3.5" />
+                          <span>Bảng đáp án ({activeResolvedExamCodes.length} mã)</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {previewExamViewMode === "exam" &&
+                        activeExamVariant &&
+                        activeExamVariant.stats.mcqCount > 0 && (
+                          <span
+                            className="hidden md:inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 bg-white border border-slate-200 rounded-md px-2 py-0.5 tabular-nums"
+                            title="Phân bổ đáp án đúng phần Trắc nghiệm của mã đề đang xem"
+                          >
+                            <span>TN:</span>
+                            <span>A:{activeExamVariant.stats.mcqDistribution.A}</span>
+                            <span>B:{activeExamVariant.stats.mcqDistribution.B}</span>
+                            <span>C:{activeExamVariant.stats.mcqDistribution.C}</span>
+                            <span>D:{activeExamVariant.stats.mcqDistribution.D}</span>
+                          </span>
+                        )}
+                      {previewExamViewMode === "exam" && (
+                        <button
+                          type="button"
+                          onClick={() => handleToggleReviewHighlight()}
+                          aria-pressed={reviewHighlightEnabled}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer border ${
+                            reviewHighlightEnabled
+                              ? "bg-red-50 text-red-700 border-red-300 shadow-xs hover:bg-red-100"
+                              : "bg-white text-slate-600 border-slate-200 hover:bg-slate-100"
+                          }`}
+                          title="Bật/tắt tô màu đáp án đúng trực tiếp trên đề (TN/Đúng: Đỏ; Ghép nối: 4 màu theo cặp). File Chỉ Đề thi luôn in đen."
+                        >
+                          <Palette className="w-3.5 h-3.5 shrink-0" />
+                          <span className="whitespace-nowrap">Tô màu đáp án</span>
+                          <span
+                            className={`ml-0.5 px-1.5 py-0.5 rounded text-[10px] leading-none font-bold uppercase whitespace-nowrap shrink-0 ${
+                              reviewHighlightEnabled
+                                ? "bg-red-600 text-white"
+                                : "bg-slate-200 text-slate-600"
+                            }`}
+                          >
+                            {reviewHighlightEnabled ? "BẬT" : "TẮT"}
+                          </span>
+                        </button>
+                      )}
+                      {activeResolvedExamCodes.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            activeExamSet === "backup"
+                              ? setBackupShuffleSeed((s) => s + 1)
+                              : setShuffleSeed((s) => s + 1)
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold text-blue-700 bg-white border border-blue-200 hover:bg-blue-50 transition-colors cursor-pointer"
+                          title="Sinh bộ hoán vị trộn đề mới tức thì (không gọi lại AI)"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Trộn lại</span>
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               )}
 
               <div className="flex-1 bg-slate-100 border border-slate-200 rounded-b-xl h-auto overflow-hidden relative">
-                {genState.isLoading ? (
+                {genState.isLoading || isGeneratingBackup ? (
                   <div className="absolute inset-0 flex items-center justify-center bg-white/80 z-10">
                     <div className="text-center">
-                      <div className="w-10 h-10 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
-                      <p className="text-blue-700 font-medium animate-pulse">
-                        {currentStep === AppStep.INPUT
-                          ? "Đang tạo Ma trận..."
-                          : currentStep === AppStep.MATRIX
-                            ? "Đang soạn Bảng đặc tả..."
-                            : currentStep === AppStep.SPECS
-                              ? "Đang soạn Đề thi..."
-                              : currentStep === AppStep.EXAM
-                                ? "Đang soạn lại Đề thi..."
-                                : "Đang xử lý..."}
+                      <div
+                        className={`w-10 h-10 border-4 border-t-transparent rounded-full animate-spin mx-auto mb-3 ${
+                          isGeneratingBackup
+                            ? "border-violet-600"
+                            : "border-blue-500"
+                        }`}
+                      ></div>
+                      <p
+                        className={`font-medium animate-pulse ${
+                          isGeneratingBackup
+                            ? "text-violet-700"
+                            : "text-blue-700"
+                        }`}
+                      >
+                        {isGeneratingBackup
+                          ? "Đang tạo Đề dự phòng tương đương (chống trùng lặp với Đề chính thức)..."
+                          : currentStep === AppStep.INPUT
+                            ? "Đang tạo Ma trận..."
+                            : currentStep === AppStep.MATRIX
+                              ? "Đang soạn Bảng đặc tả..."
+                              : currentStep === AppStep.SPECS
+                                ? "Đang soạn Đề thi..."
+                                : currentStep === AppStep.EXAM
+                                  ? "Đang soạn lại Đề thi..."
+                                  : "Đang xử lý..."}
                       </p>
                     </div>
                   </div>
@@ -4616,13 +5025,13 @@ const App: React.FC = () => {
                     currentStep === AppStep.SPECS ? (
                       <div
                         ref={paperViewportRef}
-                        className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8"
+                        className="w-full overflow-x-auto bg-[#E2E8F0] p-2 sm:p-6 md:p-8"
                       >
                         <div
-                          className="mx-auto transition-[width,min-height] duration-150 ease-out"
+                          className="mx-auto overflow-hidden transition-[width,height] duration-150 ease-out"
                           style={{
-                            width: `${A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom}px`,
-                            minHeight: `${paperUnscaledHeight * effectivePaperZoom}px`,
+                            width: `${Math.ceil(A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom)}px`,
+                            height: `${Math.ceil(paperUnscaledHeight * effectivePaperZoom)}px`,
                           }}
                         >
                           <div
@@ -4708,22 +5117,22 @@ const App: React.FC = () => {
                         </div>
                       </div>
                     ) : (
-                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8 flex justify-center h-auto">
+                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-2 sm:p-6 md:p-8 h-auto">
                         <div
-                          className={`bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border ${isPreviewMobile ? "w-[375px] h-[667px] rounded-[2rem] border-[12px] border-slate-900 overflow-y-auto" : "w-[210mm] min-h-[297mm] shrink-0"} relative`}
+                          className={`mx-auto bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border ${isPreviewMobile ? "w-full max-w-[375px] h-[667px] rounded-[2rem] border-[10px] border-slate-900 overflow-y-auto" : "exam-paper-sheet"} relative`}
                           style={
                             !isPreviewMobile
-                              ? {
-                                  paddingTop: `${visualConfig.margins.top}cm`,
-                                  paddingBottom: `${visualConfig.margins.bottom}cm`,
-                                  paddingLeft: `${visualConfig.margins.left}cm`,
-                                  paddingRight: `${visualConfig.margins.right}cm`,
+                              ? ({
+                                  "--paper-pt": `${visualConfig.margins.top}cm`,
+                                  "--paper-pb": `${visualConfig.margins.bottom}cm`,
+                                  "--paper-pl": `${visualConfig.margins.left}cm`,
+                                  "--paper-pr": `${visualConfig.margins.right}cm`,
                                   fontFamily: visualConfig.fontFamily,
                                   fontSize: visualConfig.fontSize,
                                   lineHeight: visualConfig.lineHeight,
                                   color: visualConfig.primaryColor,
-                                }
-                              : { padding: "1.5rem" }
+                                } as React.CSSProperties)
+                              : { padding: "1.25rem" }
                           }
                         >
                           <style>{`
@@ -4855,15 +5264,24 @@ const App: React.FC = () => {
                   </div>
                 ) : (
                   <div
-                    className={`w-full h-auto flex flex-col ${isPreviewMobile ? "items-center justify-center p-8 bg-slate-200/50" : ""}`}
+                    className={`w-full h-auto flex flex-col ${isPreviewMobile ? "items-center justify-center p-2 sm:p-8 bg-slate-200/50" : ""}`}
                   >
                     {isPreviewMobile ? (
-                      <div className="w-[375px] h-[667px] bg-slate-900 rounded-[3rem] p-3 border-[12px] border-slate-950 shadow-2xl relative flex flex-col focus:outline-none">
+                      <div className="w-full max-w-[375px] h-[667px] bg-slate-900 rounded-[2.5rem] sm:rounded-[3rem] p-2.5 sm:p-3 border-[8px] sm:border-[12px] border-slate-950 shadow-2xl relative flex flex-col focus:outline-none">
                         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-32 h-6 bg-slate-950 rounded-b-xl z-20"></div>
-                        <div className="w-full h-full bg-white rounded-[2rem] overflow-y-auto p-5 pb-10 custom-mobile-preview">
+                        <div className="w-full h-full bg-white rounded-[2rem] overflow-y-auto p-4 sm:p-5 pb-10 custom-mobile-preview">
                           <MarkdownView
-                            content={displayedExamHtml || genState.exam}
+                            content={
+                              displayedExamHtml ||
+                              (activeExamSet === "backup"
+                                ? genState.backupExam || ""
+                                : genState.exam)
+                            }
                             config={visualConfig}
+                            examMeta={{
+                              grade: inputData.grade,
+                              examType: inputData.examType,
+                            }}
                           />
                         </div>
                         <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-10 h-10 rounded-full border-2 border-slate-800 flex items-center justify-center">
@@ -4874,13 +5292,13 @@ const App: React.FC = () => {
                       currentStep === AppStep.SPECS ? (
                       <div
                         ref={paperViewportRef}
-                        className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8"
+                        className="w-full overflow-x-auto bg-[#E2E8F0] p-2 sm:p-6 md:p-8"
                       >
                         <div
-                          className="mx-auto transition-[width,min-height] duration-150 ease-out"
+                          className="mx-auto overflow-hidden transition-[width,height] duration-150 ease-out"
                           style={{
-                            width: `${A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom}px`,
-                            minHeight: `${paperUnscaledHeight * effectivePaperZoom}px`,
+                            width: `${Math.ceil(A4_LANDSCAPE_WIDTH_PX * effectivePaperZoom)}px`,
+                            height: `${Math.ceil(paperUnscaledHeight * effectivePaperZoom)}px`,
                           }}
                         >
                           <div
@@ -4908,21 +5326,32 @@ const App: React.FC = () => {
                         </div>
                       </div>
                     ) : (
-                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-4 sm:p-6 md:p-8 flex justify-center">
+                      <div className="w-full overflow-x-auto bg-[#E2E8F0] p-2 sm:p-6 md:p-8">
                         <div
-                          className="bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border w-[210mm] min-h-[297mm] shrink-0"
-                          style={{
-                            paddingTop: `${visualConfig.margins.top}cm`,
-                            paddingBottom: `${visualConfig.margins.bottom}cm`,
-                            paddingLeft: `${visualConfig.margins.left}cm`,
-                            paddingRight: `${visualConfig.margins.right}cm`,
-                          }}
+                          className="mx-auto exam-paper-sheet bg-white border border-slate-300/80 shadow-[0_10px_30px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.08)] box-border"
+                          style={
+                            {
+                              "--paper-pt": `${visualConfig.margins.top}cm`,
+                              "--paper-pb": `${visualConfig.margins.bottom}cm`,
+                              "--paper-pl": `${visualConfig.margins.left}cm`,
+                              "--paper-pr": `${visualConfig.margins.right}cm`,
+                            } as React.CSSProperties
+                          }
                         >
                           <MarkdownView
-                            content={displayedExamHtml || genState.exam}
+                            content={
+                              displayedExamHtml ||
+                              (activeExamSet === "backup"
+                                ? genState.backupExam || ""
+                                : genState.exam)
+                            }
                             config={visualConfig}
                             isMatrixOrSpecs={false}
                             embeddedInPaper={true}
+                            examMeta={{
+                              grade: inputData.grade,
+                              examType: inputData.examType,
+                            }}
                           />
                         </div>
                       </div>
@@ -5130,9 +5559,24 @@ const App: React.FC = () => {
                         className="w-full bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                         onClick={handleGenerateStep3}
                         isLoading={genState.isLoading}
+                        disabled={isGeneratingBackup}
                         icon={<RotateCcw className="w-4 h-4" />}
                       >
                         Tạo lại Đề thi
+                      </Button>
+
+                      <Button
+                        variant="outline"
+                        className="w-full bg-gradient-to-r from-violet-50 to-indigo-50 text-violet-700 border-violet-300 hover:from-violet-100 hover:to-indigo-100 hover:border-violet-400 shadow-sm font-semibold"
+                        onClick={handleGenerateBackupExam}
+                        isLoading={isGeneratingBackup}
+                        disabled={!genState.exam || genState.isLoading}
+                        icon={<Copy className="w-4 h-4 text-violet-600" />}
+                        title="Tái sử dụng 100% Ma trận & Bảng đặc tả hiện tại để sinh thêm một bộ Đề dự phòng tương đương hoàn toàn mới, không trùng câu hỏi với Đề chính thức"
+                      >
+                        {genState.backupExam
+                          ? "Tạo lại Đề dự phòng"
+                          : "Tạo đề tương tự (Đề dự phòng)"}
                       </Button>
 
                       {/* Section 2: Lưu trữ & Chia sẻ */}
@@ -5151,15 +5595,31 @@ const App: React.FC = () => {
                         className="w-full bg-slate-800 hover:bg-slate-900 shadow-sm"
                         onClick={handleDownloadAll}
                         isLoading={genState.isLoading}
+                        disabled={isGeneratingBackup}
                         icon={<Archive className="w-4 h-4" />}
                       >
                         Tải toàn bộ (Zip)
                       </Button>
 
                       {/* Section 3: Mẫu đề, Trộn mã đề & Xuất Word */}
-                      <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-2 border-t border-slate-100">
-                        Mẫu đề & Trộn nhiều mã đề
-                      </p>
+                      <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                        <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">
+                          Mẫu đề & Trộn nhiều mã đề
+                        </p>
+                        {genState.backupExam && (
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                              activeExamSet === "backup"
+                                ? "bg-violet-100 text-violet-700"
+                                : "bg-blue-100 text-blue-700"
+                            }`}
+                          >
+                            {activeExamSet === "backup"
+                              ? "Đề dự phòng"
+                              : "Đề chính thức"}
+                          </span>
+                        )}
+                      </div>
                       <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 space-y-2.5">
                         <div className="grid grid-cols-2 gap-1.5">
                           <button
@@ -5202,32 +5662,49 @@ const App: React.FC = () => {
                             <span className="text-[11px] font-bold text-slate-600">
                               Số lượng mã đề:
                             </span>
-                            <span className="text-[11px] font-bold text-blue-600 tabular-nums">
-                              {resolvedExamCodes.length} mã
+                            <span
+                              className={`text-[11px] font-bold tabular-nums ${
+                                activeExamSet === "backup"
+                                  ? "text-violet-600"
+                                  : "text-blue-600"
+                              }`}
+                            >
+                              {activeResolvedExamCodes.length} mã
                             </span>
                           </div>
                           <div className="grid grid-cols-8 gap-1">
                             {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => {
-                              const active = resolvedExamCodes.length === n;
+                              const active = activeResolvedExamCodes.length === n;
                               return (
                                 <button
                                   key={n}
                                   type="button"
                                   onClick={() => {
-                                    const nextCodes = generateExamCodeList(
-                                      n,
-                                      resolvedExamCodes[0] || inputData.examCode || "101",
-                                    );
-                                    setInputData((prev) => ({
-                                      ...prev,
-                                      examCodeCount: n,
-                                      examCode: nextCodes[0],
-                                      examCodes: nextCodes,
-                                    }));
+                                    if (activeExamSet === "backup") {
+                                      const nextCodes = generateExamCodeList(
+                                        n,
+                                        resolvedBackupCodes[0] || "201",
+                                      );
+                                      setBackupExamCodes(nextCodes);
+                                      setBackupCodesDraft(nextCodes.join(", "));
+                                    } else {
+                                      const nextCodes = generateExamCodeList(
+                                        n,
+                                        resolvedExamCodes[0] || inputData.examCode || "101",
+                                      );
+                                      setInputData((prev) => ({
+                                        ...prev,
+                                        examCodeCount: n,
+                                        examCode: nextCodes[0],
+                                        examCodes: nextCodes,
+                                      }));
+                                    }
                                   }}
                                   className={`py-1 rounded-md text-[11px] font-bold tabular-nums transition-all cursor-pointer border ${
                                     active
-                                      ? "bg-blue-600 text-white border-blue-600"
+                                      ? activeExamSet === "backup"
+                                        ? "bg-violet-600 text-white border-violet-600"
+                                        : "bg-blue-600 text-white border-blue-600"
                                       : "bg-white text-slate-700 border-slate-200 hover:bg-blue-50"
                                   }`}
                                 >
@@ -5241,34 +5718,52 @@ const App: React.FC = () => {
                         {/* Danh sách mã đề tùy chỉnh */}
                         <div className="pt-1.5 border-t border-slate-200/70 space-y-1">
                           <span className="block text-[11px] font-semibold text-slate-600">
-                            {resolvedExamCodes.length > 1
+                            {activeResolvedExamCodes.length > 1
                               ? "Danh sách mã đề (sửa tự do):"
                               : "Mã đề thi:"}
                           </span>
                           <input
                             type="text"
-                            value={step4CodesDraft}
-                            onChange={(e) => setStep4CodesDraft(e.target.value)}
+                            value={currentCodesDraft}
+                            onChange={(e) =>
+                              activeExamSet === "backup"
+                                ? setBackupCodesDraft(e.target.value)
+                                : setStep4CodesDraft(e.target.value)
+                            }
                             onBlur={() => {
-                              const parsed = parseExamCodeInput(
-                                step4CodesDraft,
-                                resolvedExamCodes.length,
-                                inputData.examCode || "101",
-                              );
-                              setInputData((prev) => ({
-                                ...prev,
-                                examCodeCount: parsed.length,
-                                examCode: parsed[0] || "101",
-                                examCodes: parsed,
-                              }));
-                              setStep4CodesDraft(parsed.join(", "));
+                              if (activeExamSet === "backup") {
+                                const parsed = parseExamCodeInput(
+                                  backupCodesDraft,
+                                  resolvedBackupCodes.length,
+                                  resolvedBackupCodes[0] || "201",
+                                );
+                                setBackupExamCodes(parsed);
+                                setBackupCodesDraft(parsed.join(", "));
+                              } else {
+                                const parsed = parseExamCodeInput(
+                                  step4CodesDraft,
+                                  resolvedExamCodes.length,
+                                  inputData.examCode || "101",
+                                );
+                                setInputData((prev) => ({
+                                  ...prev,
+                                  examCodeCount: parsed.length,
+                                  examCode: parsed[0] || "101",
+                                  examCodes: parsed,
+                                }));
+                                setStep4CodesDraft(parsed.join(", "));
+                              }
                             }}
                             onKeyDown={(e) => {
                               if (e.key === "Enter") {
                                 (e.target as HTMLInputElement).blur();
                               }
                             }}
-                            placeholder="101, 102, 103, 104"
+                            placeholder={
+                              activeExamSet === "backup"
+                                ? "201, 202, 203, 204"
+                                : "101, 102, 103, 104"
+                            }
                             className="w-full border border-slate-300 rounded-md px-2 py-1 text-xs font-bold text-slate-800 bg-white focus:ring-1 focus:ring-blue-500 outline-none tabular-nums"
                           />
                         </div>
@@ -5310,7 +5805,7 @@ const App: React.FC = () => {
                               </span>
                             </span>
                           </label>
-                          {resolvedExamCodes.length > 1 && (
+                          {activeResolvedExamCodes.length > 1 && (
                             <label className="flex items-center gap-2 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
                               <input
                                 type="checkbox"
@@ -5332,6 +5827,11 @@ const App: React.FC = () => {
 
                       <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest pt-1">
                         Xuất file Word & Excel
+                        {genState.backupExam
+                          ? activeExamSet === "backup"
+                            ? " (Đề dự phòng)"
+                            : " (Đề chính thức)"
+                          : ""}
                       </p>
                       <Button
                         variant="outline"
@@ -5339,13 +5839,21 @@ const App: React.FC = () => {
                         onClick={() => {
                           const code =
                             activeExamVariant?.code ||
-                            resolvedExamCodes[0] ||
-                            "101";
+                            activeResolvedExamCodes[0] ||
+                            (activeExamSet === "backup" ? "201" : "101");
+                          const prefix =
+                            activeExamSet === "backup"
+                              ? "03_De_du_phong"
+                              : genState.backupExam
+                                ? "03_De_chinh_thuc"
+                                : "03_De_thi";
                           handleExportWord(
                             activeExamVariant?.fullHtml ||
-                              genState.exam ||
+                              (activeExamSet === "backup"
+                                ? genState.backupExam || ""
+                                : genState.exam) ||
                               editValue,
-                            `03_De_thi_Ma_${code}`,
+                            `${prefix}_Ma_${code}`,
                             "exam",
                             { examCode: code },
                           );
@@ -5353,7 +5861,10 @@ const App: React.FC = () => {
                         icon={<FileSignature className="w-4 h-4 shrink-0" />}
                       >
                         Chỉ Đề thi (Mã{" "}
-                        {activeExamVariant?.code || resolvedExamCodes[0] || "101"})
+                        {activeExamVariant?.code ||
+                          activeResolvedExamCodes[0] ||
+                          (activeExamSet === "backup" ? "201" : "101")}
+                        )
                       </Button>
                       <Button
                         variant="outline"
@@ -5361,13 +5872,21 @@ const App: React.FC = () => {
                         onClick={() => {
                           const code =
                             activeExamVariant?.code ||
-                            resolvedExamCodes[0] ||
-                            "101";
+                            activeResolvedExamCodes[0] ||
+                            (activeExamSet === "backup" ? "201" : "101");
+                          const prefix =
+                            activeExamSet === "backup"
+                              ? "05_De_du_phong_va_Dap_an"
+                              : genState.backupExam
+                                ? "05_De_chinh_thuc_va_Dap_an"
+                                : "05_De_thi_va_Dap_an";
                           handleExportWord(
                             activeExamVariant?.fullHtml ||
-                              genState.exam ||
+                              (activeExamSet === "backup"
+                                ? genState.backupExam || ""
+                                : genState.exam) ||
                               editValue,
-                            `05_De_thi_va_Dap_an_Ma_${code}`,
+                            `${prefix}_Ma_${code}`,
                             "full",
                             { examCode: code },
                           );
@@ -5375,9 +5894,12 @@ const App: React.FC = () => {
                         icon={<FileText className="w-4 h-4 shrink-0" />}
                       >
                         Đề & Đáp án (Mã{" "}
-                        {activeExamVariant?.code || resolvedExamCodes[0] || "101"})
+                        {activeExamVariant?.code ||
+                          activeResolvedExamCodes[0] ||
+                          (activeExamSet === "backup" ? "201" : "101")}
+                        )
                       </Button>
-                      {resolvedExamCodes.length > 1 ? (
+                      {activeResolvedExamCodes.length > 1 ? (
                         <>
                           <Button
                             variant="outline"
@@ -5385,14 +5907,18 @@ const App: React.FC = () => {
                             onClick={() =>
                               handleExportWord(
                                 multiCodeAnswerKeyHtml,
-                                "04_Bang_Dap_An_Cac_Ma_De",
+                                genState.backupExam
+                                  ? activeExamSet === "backup"
+                                    ? "04_Bang_Dap_An_De_du_phong"
+                                    : "04_Bang_Dap_An_De_chinh_thuc"
+                                  : "04_Bang_Dap_An_Cac_Ma_De",
                                 "full",
                                 { skipFormatTransform: true },
                               )
                             }
                             icon={<ListChecks className="w-4 h-4 shrink-0" />}
                           >
-                            Bảng Đáp án {resolvedExamCodes.length} mã (.docx)
+                            Bảng Đáp án {activeResolvedExamCodes.length} mã (.docx)
                           </Button>
                           <Button
                             variant="outline"
@@ -5410,13 +5936,21 @@ const App: React.FC = () => {
                           onClick={() => {
                             const code =
                               activeExamVariant?.code ||
-                              resolvedExamCodes[0] ||
-                              "101";
+                              activeResolvedExamCodes[0] ||
+                              (activeExamSet === "backup" ? "201" : "101");
+                            const keyName =
+                              activeExamSet === "backup"
+                                ? `04_Huong_dan_cham_De_du_phong_Ma_${code}`
+                                : genState.backupExam
+                                  ? `04_Huong_dan_cham_De_chinh_thuc_Ma_${code}`
+                                  : `04_Huong_dan_cham_Ma_${code}`;
                             handleExportWord(
                               activeExamVariant?.fullHtml ||
-                                genState.exam ||
+                                (activeExamSet === "backup"
+                                  ? genState.backupExam || ""
+                                  : genState.exam) ||
                                 editValue,
-                              `04_Huong_dan_cham_Ma_${code}`,
+                              keyName,
                               "key",
                               { examCode: code },
                             );

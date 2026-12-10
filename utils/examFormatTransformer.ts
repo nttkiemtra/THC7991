@@ -1,4 +1,4 @@
-import type { ExamAnswerFormat } from "../types";
+import type { ExamAnswerFormat, QuestionConfig } from "../types";
 import { DOCUMENT_FORMAT_SSOT } from "./documentFormatConfig";
 import {
   classifySectionHeading,
@@ -7,10 +7,22 @@ import {
   flattenSectionContainerNodes,
   type ExamSectionKind,
 } from "./examShuffler";
+import {
+  inferQuestionTypeFromLabel,
+  LEVEL_ORDER,
+  type QuestionTypeKey,
+} from "./questionTypeUtils";
+import {
+  formatExamTitleHeading,
+  formatSubjectGradeLine,
+  getSchoolLevelPrefix,
+  sanitizeVietnameseHtml,
+} from "./textSanitizer";
 
 export interface ExamFormatOptions {
   examType?: string;
   subject?: string;
+  grade?: string;
   duration?: number;
   examCode?: string;
   hideLevelTags?: boolean;
@@ -229,8 +241,10 @@ function extractHeaderMetadata(
   options?: ExamFormatOptions
 ): {
   schoolLine: string;
+  schoolPrefix: string;
   examTitle: string;
   subjectUpper: string;
+  subjectGradeLine: string;
   duration: number;
   examCode: string;
 } {
@@ -240,40 +254,48 @@ function extractHeaderMetadata(
     ""
   ).replace(/\s+/g, " ");
 
-  let schoolLine = "TRƯỜNG THCS .............................";
-  const schoolMatch = headerText.match(/TRƯỜNG\s+(?:THCS|THPT)?\s*([^\nLĐM]+)/i);
+  const inferredGrade =
+    (options?.grade || "").trim() ||
+    headerText.match(/MÔN\s*:[^T\n]{1,60}?(?:-|–|—)\s*(?:LỚP|KHỐI)?\s*(1[0-2]|[1-9])\b/i)?.[1] ||
+    headerText.match(/LỚP\s*(1[0-2]|[1-9])\b/i)?.[1] ||
+    "";
+
+  const schoolPrefix = getSchoolLevelPrefix(inferredGrade);
+  let schoolLine = `${schoolPrefix} .............................`;
+  const schoolMatch = headerText.match(
+    /TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)?\s*([^\nLĐM]+)/i
+  );
   if (schoolMatch) {
     const candidate = schoolMatch[0]
       .replace(/Lớp:.*$/i, "")
       .replace(/Họ và tên.*$/i, "")
       .replace(/BÀI KIỂM TRA.*$/i, "")
       .trim();
-    if (candidate.length >= 6 && !/\.{3,}/.test(candidate)) {
+    if (candidate.length >= 6 && !/\.{3,}/.test(candidate) && !/^TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)$/i.test(candidate)) {
       schoolLine = candidate.toUpperCase();
-    } else if (/TRƯỜNG\s+THPT/i.test(headerText)) {
-      schoolLine = "TRƯỜNG THPT .............................";
     }
   }
 
   const examTypeRaw = (options?.examType || "").trim();
   let examTitle = examTypeRaw
-    ? examTypeRaw.toUpperCase().startsWith("BÀI KIỂM TRA")
-      ? examTypeRaw.toUpperCase()
-      : `BÀI KIỂM TRA ${examTypeRaw.toUpperCase()}`
+    ? formatExamTitleHeading(examTypeRaw)
     : "BÀI KIỂM TRA ĐỊNH KỲ";
 
   if (!examTypeRaw) {
-    const titleMatch = headerText.match(/BÀI KIỂM TRA\s+([^\nM]+?)(?=\s+MÔN|$)/i);
+    const titleMatch = headerText.match(/BÀI\s+KIỂM\s+TRA\s+([^\nM]+?)(?=\s+MÔN|$)/i);
     if (titleMatch && titleMatch[1] && !/\.{3,}/.test(titleMatch[1])) {
-      examTitle = `BÀI KIỂM TRA ${titleMatch[1].trim().toUpperCase()}`;
+      examTitle = formatExamTitleHeading(titleMatch[1]);
     }
   }
 
-  const subjectUpper = (options?.subject || "").trim()
-    ? (options?.subject || "").trim().toUpperCase()
-    : (headerText.match(/MÔN:\s*([^\nT]+?)(?=\s+Thời gian|$)/i)?.[1] || "TIN HỌC")
-        .trim()
-        .toUpperCase();
+  const parsedSubjectFromHeader =
+    headerText.match(
+      /MÔN\s*:\s*(.+?)(?=\s*(?:-|–|—)\s*(?:LỚP|KHỐI|\d)|\s+Thời gian|$)/i
+    )?.[1] || "TIN HỌC";
+  const subjectUpper = ((options?.subject || "").trim() || parsedSubjectFromHeader)
+    .trim()
+    .toUpperCase();
+  const subjectGradeLine = formatSubjectGradeLine(subjectUpper, inferredGrade);
 
   const duration =
     options?.duration ||
@@ -282,7 +304,15 @@ function extractHeaderMetadata(
 
   const examCode = (options?.examCode ?? "").trim();
 
-  return { schoolLine, examTitle, subjectUpper, duration, examCode };
+  return {
+    schoolLine,
+    schoolPrefix,
+    examTitle,
+    subjectUpper,
+    subjectGradeLine,
+    duration,
+    examCode,
+  };
 }
 
 function buildOmrHeaderBlock(
@@ -301,11 +331,12 @@ function buildOmrHeaderBlock(
     <table class="header-table omr-header-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:6px;">
       <tr>
         <td style="width:42%; border:none !important; text-align:center !important; vertical-align:top; padding:2px 6px;">
-          <b>${escapeHtml(meta.schoolLine)}</b>
+          <b>${escapeHtml(meta.schoolLine)}</b><br />
+          <i>Năm học 20.... - 20....</i>
         </td>
         <td style="width:58%; border:none !important; text-align:center !important; vertical-align:top; padding:2px 6px;">
           <b>${escapeHtml(meta.examTitle)}</b><br />
-          <b>MÔN: ${escapeHtml(meta.subjectUpper)}</b><br />
+          <b>${escapeHtml(meta.subjectGradeLine)}</b><br />
           <i>Thời gian làm bài: ${meta.duration} phút</i>
         </td>
       </tr>
@@ -336,7 +367,7 @@ function buildDirectHeaderBlock(
         <td style="width:45%; border:none !important; padding:2px 10px 2px 0; vertical-align:top;">
           <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
             <tr>
-              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
+              <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">${escapeHtml(meta.schoolPrefix)}</td>
               <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
             </tr>
             <tr>
@@ -351,9 +382,12 @@ function buildDirectHeaderBlock(
         </td>
         <td style="width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;">
           <b>${escapeHtml(meta.examTitle)}</b><br />
-          MÔN: ${escapeHtml(meta.subjectUpper)}<br />
-          <i>Thời gian làm bài: ${meta.duration} Phút</i><br />
-          <span class="direct-exam-code" style="display:inline-block; margin-top:3px; padding:1px 10px; border:1px solid #000; font-weight:bold;">Mã đề: ${escapeHtml(meta.examCode)}</span>
+          <b>${escapeHtml(meta.subjectGradeLine)}</b><br />
+          <i>Thời gian làm bài: ${meta.duration} phút</i>${
+            meta.examCode
+              ? `<br /><span class="direct-exam-code" style="display:inline-block; margin-top:3px; padding:1px 10px; border:1px solid #000; font-weight:bold;">Mã đề: ${escapeHtml(meta.examCode)}</span>`
+              : ""
+          }
         </td>
       </tr>
     </table>
@@ -543,39 +577,28 @@ function transformExamToDirect(
   const omrHeader = examContainer.querySelector(".omr-header-block");
   if (omrHeader) {
     omrHeader.replaceWith(buildDirectHeaderBlock(doc, meta));
-  } else if (meta.examCode) {
-    // Sync or inject Mã đề into existing Direct header right cell
-    const existingCodeEl = examContainer.querySelector(".direct-exam-code");
-    if (existingCodeEl) {
-      existingCodeEl.textContent = `Mã đề: ${meta.examCode}`;
-    } else {
-      const headerTable = examContainer.querySelector("table.header-table");
-      if (headerTable) {
-        const firstRow = headerTable.querySelector("tr");
-        const cells = firstRow
-          ? Array.from(firstRow.children).filter((c) => c.closest("table") === headerTable)
-          : [];
-        const rightCell = cells[cells.length - 1] as HTMLElement | undefined;
-        if (rightCell) {
-          const rightText = rightCell.textContent || "";
-          if (/Mã\s*đề\s*[:：]/i.test(rightText)) {
-            rightCell.innerHTML = rightCell.innerHTML.replace(
-              /(Mã\s*đề\s*[:：]\s*)([A-Za-z0-9_-]+)/i,
-              `$1${escapeHtml(meta.examCode)}`
-            );
-          } else {
-            const br = doc.createElement("br");
-            const badge = doc.createElement("span");
-            badge.className = "direct-exam-code";
-            badge.setAttribute(
-              "style",
-              "display:inline-block; margin-top:3px; padding:1px 10px; border:1px solid #000; font-weight:bold;"
-            );
-            badge.textContent = `Mã đề: ${meta.examCode}`;
-            rightCell.appendChild(br);
-            rightCell.appendChild(badge);
-          }
-        }
+  } else {
+    // Synchronize Direct header left school prefix & right administrative info (title, subject + grade, duration, exam code)
+    const headerTable = examContainer.querySelector("table.header-table");
+    if (headerTable) {
+      const firstRow = headerTable.querySelector("tr");
+      const cells = firstRow
+        ? Array.from(firstRow.children).filter((c) => c.closest("table") === headerTable)
+        : [];
+      const leftCell = cells[0] as HTMLElement | undefined;
+      if (leftCell) {
+        leftCell.innerHTML = leftCell.innerHTML.replace(
+          /TRƯỜNG\s+(?:TIỂU\s+HỌC|THCS|THPT)/gi,
+          escapeHtml(meta.schoolPrefix)
+        );
+      }
+      const rightCell = cells.length >= 2 ? (cells[cells.length - 1] as HTMLElement) : undefined;
+      if (rightCell) {
+        rightCell.innerHTML = `<b>${escapeHtml(meta.examTitle)}</b><br /><b>${escapeHtml(meta.subjectGradeLine)}</b><br /><i>Thời gian làm bài: ${meta.duration} phút</i>${
+          meta.examCode
+            ? `<br /><span class="direct-exam-code" style="display:inline-block; margin-top:3px; padding:1px 10px; border:1px solid #000; font-weight:bold;">Mã đề: ${escapeHtml(meta.examCode)}</span>`
+            : ""
+        }`;
       }
     }
   }
@@ -630,51 +653,46 @@ function transformExamToDirect(
     listEl.replaceWith(tbl);
   }
 
-  // Restore any 2-column .omr-matching-table back to 3-column matching table
-  const omrMatchingTables = Array.from(
-    examContainer.querySelectorAll("table.omr-matching-table")
+  // Always normalize ALL matching tables to strict 2-column (Cột A 50% | Cột B 50%) — NEVER add a 3rd column
+  const allExamTablesForMatching = Array.from(
+    examContainer.querySelectorAll("table")
   );
-  for (const tbl of omrMatchingTables) {
-    const existingColgroup = tbl.querySelector("colgroup");
-    if (existingColgroup) {
-      existingColgroup.innerHTML =
-        `<col style="width:40%;" /><col style="width:40%;" /><col style="width:20%;" />`;
+  for (const tbl of allExamTablesForMatching) {
+    if (!isMatchingTable(tbl) && !tbl.classList.contains("omr-matching-table")) {
+      continue;
     }
     const rows = Array.from(tbl.querySelectorAll("tr")).filter(
       (tr) => tr.closest("table") === tbl
     );
-    rows.forEach((tr, idx) => {
-      if (idx === 0) {
-        const th = doc.createElement("th");
-        th.setAttribute(
-          "style",
-          "width:20%; border:1px solid black; padding:5px; text-align:center; font-weight:bold;"
-        );
-        th.textContent = "Ghép nối";
-        tr.appendChild(th);
-        Array.from(tr.children).forEach((c, ci) => {
-          if (ci < 2) (c as HTMLElement).style.width = "40%";
-        });
-      } else {
-        const td = doc.createElement("td");
-        td.setAttribute(
-          "style",
-          "width:20%; border:1px solid black; padding:5px; text-align:center;"
-        );
-        td.innerHTML = "&nbsp;";
-        tr.appendChild(td);
-        Array.from(tr.children).forEach((c, ci) => {
-          if (ci < 2) (c as HTMLElement).style.width = "40%";
-        });
+    rows.forEach((tr) => {
+      while (tr.children.length > 2) {
+        tr.lastElementChild?.remove();
       }
+      Array.from(tr.children).forEach((c) => {
+        (c as HTMLElement).style.width = "50%";
+      });
     });
-    tbl.classList.remove("omr-matching-table");
+    let colgroup = tbl.querySelector("colgroup");
+    if (!colgroup) {
+      colgroup = doc.createElement("colgroup");
+      tbl.insertBefore(colgroup, tbl.firstChild);
+    }
+    colgroup.innerHTML = `<col style="width:50%;" /><col style="width:50%;" />`;
+    tbl.style.tableLayout = "fixed";
+    tbl.style.width = "100%";
+    tbl.classList.add("omr-matching-table");
+  }
+
+  // Deduplicate Part I student answer grids so at most ONE grid exists in examContainer
+  const existingStudentGrids = Array.from(
+    examContainer.querySelectorAll("table")
+  ).filter((t) => isStudentOrKeyMcqGridTable(t));
+  if (existingStudentGrids.length > 1) {
+    existingStudentGrids.slice(1).forEach((dup) => dup.remove());
   }
 
   // If switching back from OMR-only HTML that lacked a Part I student answer grid, insert one
-  const hasStudentGrid = Array.from(examContainer.querySelectorAll("table")).some((t) =>
-    isStudentOrKeyMcqGridTable(t)
-  );
+  const hasStudentGrid = existingStudentGrids.length > 0;
   if (!hasStudentGrid) {
     let part1Heading: Element | null = null;
     let part1IsMcq = false;
@@ -1148,7 +1166,7 @@ function highlightMatchingQuestionNodes(
           const rightLetter = pairMap.get(leftNum);
           const color = colorByLeft.get(leftNum);
           if (color && rightLetter) {
-            highlightElementContent(cellA, color, doc, `[→ ${rightLetter}]`);
+            highlightElementContent(cellA, color, doc);
           }
         }
       }
@@ -1345,9 +1363,232 @@ export function applyExamAnswerFormat(
       .map((s) => s.outerHTML)
       .join("\n");
 
-    return `${headStyles}${examContainer.innerHTML}${keyContainer.innerHTML}`;
+    return sanitizeVietnameseHtml(
+      `${headStyles}${examContainer.innerHTML}${keyContainer.innerHTML}`
+    );
   } catch (err) {
     console.error("applyExamAnswerFormat error:", err);
     return rawHtml;
   }
 }
+
+/**
+ * Browser-side helper that synchronizes `questionConfig` and `essayScoreDistribution`
+ * directly from a saved/existing Specs HTML table (+ optional Official Exam HTML)
+ * so loading a saved exam never retains stale default config (e.g. phantom Điền khuyết
+ * or mismatched essay score distribution).
+ */
+export function deriveQuestionConfigFromSpecsHtml(
+  specsHtml: string,
+  examHtml?: string,
+  fallbackConfig?: QuestionConfig,
+  fallbackEssayDist?: { biet: number[]; hieu: number[]; van_dung: number[] }
+): {
+  questionConfig: QuestionConfig;
+  essayScoreDistribution: { biet: number[]; hieu: number[]; van_dung: number[] };
+} | null {
+  if (!specsHtml || typeof DOMParser === "undefined") return null;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(specsHtml, "text/html");
+    const table = doc.querySelector("table");
+    if (!table) return null;
+
+    const DATA_TYPE_MAP: Record<string, QuestionTypeKey> = {
+      type1: "type1",
+      mcq: "type1",
+      type2: "type2",
+      true_false: "type2",
+      type3: "type3",
+      matching: "type3",
+      type4: "type4",
+      fill_blank: "type4",
+      essay: "essay",
+    };
+
+    // 1. Detect active question types in order from thead row 2
+    const detectedTypes: QuestionTypeKey[] = [];
+    const headerRows = Array.from(table.querySelectorAll("thead tr"));
+    const rowsToInspect =
+      headerRows.length >= 2
+        ? headerRows
+        : Array.from(table.querySelectorAll("tr")).slice(0, 3);
+
+    for (const tr of rowsToInspect) {
+      const cells = Array.from(tr.children);
+      for (const cell of cells) {
+        const attr = (cell.getAttribute("data-question-type") || "")
+          .trim()
+          .toLowerCase();
+        const mapped = DATA_TYPE_MAP[attr];
+        if (mapped && !detectedTypes.includes(mapped)) {
+          detectedTypes.push(mapped);
+        }
+      }
+    }
+
+    if (detectedTypes.length === 0 && rowsToInspect.length >= 2) {
+      const row2Cells = Array.from(rowsToInspect[1].children);
+      for (const cell of row2Cells) {
+        const colspan = parseInt(cell.getAttribute("colspan") || "1", 10);
+        const txt = (cell.textContent || "").trim();
+        if (colspan === 3 || /dạng\s+[ivx]+/i.test(txt)) {
+          const inferred = inferQuestionTypeFromLabel(txt);
+          if (inferred && !detectedTypes.includes(inferred)) {
+            detectedTypes.push(inferred);
+          }
+        }
+      }
+    }
+
+    if (detectedTypes.length === 0) return null;
+
+    // 2. Parse explicit essay scores from examHtml (if available)
+    const examEssayScores = new Map<number, number>();
+    if (examHtml) {
+      const examDoc = parser.parseFromString(examHtml, "text/html");
+      const blocks = Array.from(
+        examDoc.body.querySelectorAll("p, h1, h2, h3, h4, div, li")
+      );
+      for (const el of blocks) {
+        const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+        if (/^HƯỚNG\s*DẪN\s*CHẤM/i.test(txt) && txt.length < 180) break;
+        const qm = txt.match(/^Câu\s*(\d+)\s*[\.\:\(]/i);
+        if (!qm) continue;
+        const sm = txt.match(/\(\s*(\d+(?:[.,]\d+)?)\s*(?:điểm|đ)\s*\)/i);
+        if (sm) {
+          const val = parseFloat(sm[1].replace(",", "."));
+          if (Number.isFinite(val) && val > 0 && val <= 10) {
+            examEssayScores.set(parseInt(qm[1], 10), Math.round(val * 100) / 100);
+          }
+        }
+      }
+    }
+
+    // 3. Build 2D occupancy grid for tbody rows so rowspan is respected
+    const tbodyRows = Array.from(table.querySelectorAll("tbody tr")).filter(
+      (tr) => {
+        if (tr.closest("table") !== table) return false;
+        const t = (tr.textContent || "").toLowerCase();
+        return (
+          !t.includes("tổng số câu") &&
+          !t.includes("tổng điểm") &&
+          !t.includes("tỉ lệ %") &&
+          !t.includes("tỷ lệ %")
+        );
+      }
+    );
+    if (tbodyRows.length === 0) return null;
+
+    const totalSlotCols = detectedTypes.length * 3;
+    const grid: Array<Array<Element | null>> = Array.from(
+      { length: tbodyRows.length },
+      () => []
+    );
+
+    tbodyRows.forEach((tr, r) => {
+      let col = 0;
+      for (const cell of Array.from(tr.children)) {
+        while (grid[r][col]) col++;
+        const cs = Math.max(1, parseInt(cell.getAttribute("colspan") || "1", 10) || 1);
+        const rs = Math.max(1, parseInt(cell.getAttribute("rowspan") || "1", 10) || 1);
+        for (let dr = 0; dr < rs && r + dr < tbodyRows.length; dr++) {
+          for (let dc = 0; dc < cs; dc++) {
+            grid[r + dr][col + dc] = dr === 0 && dc === 0 ? cell : null;
+          }
+        }
+        col += cs;
+      }
+    });
+
+    const derivedConfig: QuestionConfig = {
+      type1: { biet: 0, hieu: 0, van_dung: 0 },
+      type2: { biet: 0, hieu: 0, van_dung: 0 },
+      type3: { biet: 0, hieu: 0, van_dung: 0 },
+      type4: { biet: 0, hieu: 0, van_dung: 0 },
+      essay: { biet: 0, hieu: 0, van_dung: 0 },
+    };
+    const essayTokensByLevel: Record<
+      "biet" | "hieu" | "van_dung",
+      Array<{ num: number; score: number | null }>
+    > = {
+      biet: [],
+      hieu: [],
+      van_dung: [],
+    };
+
+    let totalFound = 0;
+    for (let r = 0; r < tbodyRows.length; r++) {
+      const rowCells = grid[r];
+      const slotStartCol = Math.max(4, rowCells.length - totalSlotCols);
+      for (let ti = 0; ti < detectedTypes.length; ti++) {
+        const typeKey = detectedTypes[ti];
+        for (let li = 0; li < 3; li++) {
+          const levelKey = LEVEL_ORDER[li].level;
+          const cell = rowCells[slotStartCol + ti * 3 + li];
+          if (!cell) continue;
+          const txt = (cell.textContent || "").replace(/\u00a0/g, " ").trim();
+          if (!txt || txt === "-" || txt === "0") continue;
+          const tokens =
+            txt.match(/(?:C|Câu\s*)\d+\*?(?:\s*\([^)]*\))?/gi) ||
+            (/^\d+$/.test(txt)
+              ? Array.from({ length: parseInt(txt, 10) }, (_, i) => `Q${i + 1}`)
+              : []);
+          for (const tok of tokens) {
+            derivedConfig[typeKey][levelKey] += 1;
+            totalFound += 1;
+            if (typeKey === "essay") {
+              const nm = tok.match(/\d+/);
+              const num = nm ? parseInt(nm[0], 10) : 0;
+              const sm = tok.match(/(\d+(?:[.,]\d+)?)\s*(?:đ|điểm)/i);
+              const parsedScore = sm
+                ? parseFloat(sm[1].replace(",", "."))
+                : num > 0 && examEssayScores.has(num)
+                  ? examEssayScores.get(num)!
+                  : null;
+              essayTokensByLevel[levelKey].push({ num, score: parsedScore });
+            }
+          }
+        }
+      }
+    }
+
+    if (totalFound === 0) return null;
+
+    const derivedEssayDist: { biet: number[]; hieu: number[]; van_dung: number[] } = {
+      biet: [],
+      hieu: [],
+      van_dung: [],
+    };
+    (["biet", "hieu", "van_dung"] as const).forEach((lvl) => {
+      const list = essayTokensByLevel[lvl].sort((a, b) => a.num - b.num);
+      const fb = fallbackEssayDist?.[lvl] || [];
+      derivedEssayDist[lvl] = list.map((item, idx) => {
+        if (item.num > 0 && examEssayScores.has(item.num)) {
+          return examEssayScores.get(item.num)!;
+        }
+        if (typeof item.score === "number" && item.score > 0) {
+          return item.score;
+        }
+        return typeof fb[idx] === "number" && fb[idx] > 0 ? fb[idx] : 1.0;
+      });
+    });
+
+    return {
+      questionConfig: derivedConfig,
+      essayScoreDistribution: derivedEssayDist,
+    };
+  } catch {
+    return fallbackConfig
+      ? {
+          questionConfig: fallbackConfig,
+          essayScoreDistribution: fallbackEssayDist || {
+            biet: [],
+            hieu: [],
+            van_dung: [],
+          },
+        }
+      : null;
+  }
+}
+

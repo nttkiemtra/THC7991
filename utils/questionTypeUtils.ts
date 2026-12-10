@@ -217,11 +217,11 @@ export function formatActiveQuestionSummary(
 export function inferQuestionTypeFromLabel(label: string): QuestionTypeKey | null {
   const text = (label || "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!text) return null;
-  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn|\(\s*tn\s*\)/i.test(text)) return "type1";
   if (/đúng\s*\/?\s*sai|\(\s*đs\s*\)/i.test(text)) return "type2";
   if (/ghép\s*nối|\(\s*gn\s*\)/i.test(text)) return "type3";
   if (/điền\s*khuyết|\(\s*đk\s*\)/i.test(text)) return "type4";
   if (/tự\s*luận|\(\s*tl\s*\)/i.test(text)) return "essay";
+  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn|\(\s*tn\s*\)/i.test(text)) return "type1";
   return null;
 }
 

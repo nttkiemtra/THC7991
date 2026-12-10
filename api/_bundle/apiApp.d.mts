@@ -16,5 +16,6 @@ export declare function handleBatchExtractQuestions(req: any, res: any): Promise
 export declare function handleGenerateMatrix(req: any, res: any): Promise<any>;
 export declare function handleGenerateSpecs(req: any, res: any): Promise<any>;
 export declare function handleGenerateExam(req: any, res: any): Promise<any>;
+export declare function handleGenerateBackupExam(req: any, res: any): Promise<any>;
 export declare function registerApiRoutes(app: Express): void;
 export declare function createApiApp(): Express;

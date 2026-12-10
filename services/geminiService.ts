@@ -55,33 +55,18 @@ interface GeminiResponseMeta {
 
 export const DEFAULT_AI_MODE: AIModeId = "smart-auto";
 
-const VALID_MODELS_CACHE_KEY = "examcraft_valid_models_v2";
+const VALID_MODELS_CACHE_KEY = "examcraft_valid_models_v3";
 const VALID_MODELS_TTL_MS = 15 * 60 * 1000;
 
 const DEFAULT_FALLBACK_CATALOG: ValidModelCatalog = {
-  flash: [
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-3-flash-preview",
-  ],
-  flashLite: [
-    "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
-  ],
-  pro: ["gemini-4-neon", "gemini-2.5-pro", "gemini-3.1-pro-preview"],
+  flash: ["gemini-4-hydrogen", "gemini-3.8-flash"],
+  flashLite: ["gemini-3.5-flash-lite"],
+  pro: ["gemini-4-neon"],
   all: [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
     "gemini-4-neon",
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-3-flash-preview",
-    "gemini-3.1-pro-preview",
   ],
   source: "fallback",
   discoveredAt: 0,
@@ -91,16 +76,8 @@ export function formatModelDisplayName(modelId: string): string {
   const known: Record<string, string> = {
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-neon": "Gemini 4 Neon",
-    "gemini-4-carbon": "Gemini 4 Carbon",
-    "gemini-4-argon": "Gemini 4 Argon",
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
-    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
-    "gemini-3-flash-preview": "Gemini 3 Flash",
-    "gemini-2.5-flash": "Gemini 2.5 Flash",
-    "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
-    "gemini-2.5-pro": "Gemini 2.5 Pro",
-    "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
   };
   if (known[modelId]) return known[modelId];
   return modelId
@@ -920,3 +897,88 @@ export const generateStep3Exam = async (
     throw new Error("Lỗi API Gemini. Chi tiết: " + (error.message || error));
   }
 };
+
+export interface BackupExamGenerationResult {
+  html: string;
+  updatedSpecsHtml?: string;
+}
+
+export const generateStep3BackupExam = async (
+  specsContent: string,
+  officialExamHtml: string,
+  data: InputData,
+  aiMode?: string
+): Promise<BackupExamGenerationResult> => {
+  try {
+    const normalizedMode = normalizeAIMode(aiMode);
+    let payloadData: any = data;
+    if (data.referenceFiles && data.referenceFiles.length > 0) {
+      const processedFiles = await Promise.all(
+        data.referenceFiles.map(async (f) => {
+          const lower = (f.name || "").toLowerCase();
+          if (lower.endsWith(".docx") || lower.endsWith(".doc")) {
+            const docxText = await extractTextFromDocx(f);
+            return { name: f.name, type: f.type, docxText };
+          }
+          return f;
+        })
+      );
+      payloadData = { ...data, referenceFiles: processedFiles };
+    }
+
+    // Strip redundant style blocks before transmission while keeping HTML structure for server compact extractor
+    const compactOfficialHtml = (officialExamHtml || "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .trim();
+
+    const result = await postGeminiEndpoint<
+      { html: string; updatedSpecsHtml?: string } & GeminiResponseMeta
+    >(
+      "/api/gemini/backup-exam",
+      {
+        specsContent,
+        officialExamHtml: compactOfficialHtml,
+        data: payloadData,
+        aiMode: normalizedMode,
+        modelName: normalizedMode,
+        trueFalseDistributionRule: EXAM_TRUE_FALSE_SYSTEM_RULE,
+      },
+      "exam",
+      normalizedMode
+    );
+    if (typeof result?.html !== "string" || !result.html.trim()) {
+      throw new Error(
+        "Không nhận được nội dung Đề dự phòng từ máy chủ AI. Vui lòng thử lại."
+      );
+    }
+    const tfValidation = postValidateTrueFalseExamHtml(result.html);
+    if (!tfValidation.valid) {
+      const detail = tfValidation.invalidQuestions
+        .map(
+          (q) =>
+            `Câu ${q.questionNumber} (${q.dungCount} Đúng - ${q.saiCount} Sai)`
+        )
+        .join(", ");
+      throw new Error(
+        `Lỗi: Hậu kiểm phần Đúng/Sai của Đề dự phòng không hợp lệ tại ${detail}. Mỗi câu Đúng/Sai bắt buộc phải có ít nhất 1 ý Đúng và 1 ý Sai (không được 4 Đúng hoặc 4 Sai). Vui lòng bấm tạo lại Đề dự phòng.`
+      );
+    }
+    return {
+      html: result.html,
+      updatedSpecsHtml:
+        typeof result.updatedSpecsHtml === "string" && result.updatedSpecsHtml.trim()
+          ? result.updatedSpecsHtml
+          : undefined,
+    };
+  } catch (error: any) {
+    if (
+      error.message &&
+      (error.message.startsWith("Lỗi:") || error.message.includes("Lỗi: "))
+    ) {
+      throw error;
+    }
+    throw new Error("Lỗi API Gemini. Chi tiết: " + (error.message || error));
+  }
+};
+

@@ -2,7 +2,7 @@
 import express from "express";
 
 // server/gemini.ts
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type as Type2 } from "@google/genai";
 
 // constants.ts
 var SYSTEM_INSTRUCTION = `
@@ -76,6 +76,10 @@ Example in Exam:
 C\xE2u 13. (NB - B\xE0i 3) (1.0 \u0111i\u1EC3m) ...
 
 3. Do NOT invent extra questions beyond the exact counts specified in the Matrix and Specification table.
+4. TRUE/FALSE DISTRIBUTION RULE (MANDATORY \u2014 ZERO EXCEPTIONS):
+   - Every True/False question (4 propositions: a, b, c, d) MUST contain AT LEAST 1 "\u0110\xFAng" (True) AND AT LEAST 1 "Sai" (False) proposition.
+   - ONLY these ratios are permitted: (2 \u0110\xFAng - 2 Sai), (3 \u0110\xFAng - 1 Sai), or (1 \u0110\xFAng - 3 Sai).
+   - STRICTLY FORBIDDEN: generating a question with all 4 "\u0110\xFAng" (4 \u0110\xFAng - 0 Sai) or all 4 "Sai" (0 \u0110\xFAng - 4 Sai).
 
 \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
 SCRATCH / INFORMATICS RULES
@@ -408,11 +412,11 @@ function formatActiveQuestionSummary(activeTypes, countsByType) {
 function inferQuestionTypeFromLabel(label) {
   const text = (label || "").replace(/\s+/g, " ").trim().toLowerCase();
   if (!text) return null;
-  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn|\(\s*tn\s*\)/i.test(text)) return "type1";
   if (/đúng\s*\/?\s*sai|\(\s*đs\s*\)/i.test(text)) return "type2";
   if (/ghép\s*nối|\(\s*gn\s*\)/i.test(text)) return "type3";
   if (/điền\s*khuyết|\(\s*đk\s*\)/i.test(text)) return "type4";
   if (/tự\s*luận|\(\s*tl\s*\)/i.test(text)) return "essay";
+  if (/trắc\s*nghiệm|nhiều\s*lựa\s*chọn|\(\s*tn\s*\)/i.test(text)) return "type1";
   return null;
 }
 function getMatrixColWidths(activeCount) {
@@ -463,6 +467,249 @@ function getSpecsColWidths(activeCount) {
     `${specW}%`,
     ...Array(slotCount).fill(`${slotW}%`)
   ];
+}
+
+// utils/textSanitizer.ts
+function normalizeGradeLabel(grade) {
+  const raw = String(grade ?? "").replace(/\s+/g, " ").trim();
+  if (!raw) {
+    return {
+      raw: "",
+      shortNum: "",
+      display: "",
+      lopUpper: "",
+      khoiUpper: ""
+    };
+  }
+  const numMatch = raw.match(/\b(1[0-2]|[1-9])\b/);
+  if (numMatch) {
+    const num = numMatch[1];
+    return {
+      raw,
+      shortNum: num,
+      display: `L\u1EDBp ${num}`,
+      lopUpper: `L\u1EDAP ${num}`,
+      khoiUpper: `KH\u1ED0I ${num}`
+    };
+  }
+  const upper = raw.toUpperCase();
+  return {
+    raw,
+    shortNum: raw,
+    display: raw,
+    lopUpper: upper,
+    khoiUpper: upper
+  };
+}
+function getSchoolLevelPrefix(grade) {
+  const info = normalizeGradeLabel(grade);
+  const n = parseInt(info.shortNum, 10);
+  if (Number.isFinite(n)) {
+    if (n >= 1 && n <= 5) return "TR\u01AF\u1EDCNG TI\u1EC2U H\u1ECCC";
+    if (n >= 6 && n <= 9) return "TR\u01AF\u1EDCNG THCS";
+    if (n >= 10 && n <= 12) return "TR\u01AF\u1EDCNG THPT";
+  }
+  return "TR\u01AF\u1EDCNG THCS";
+}
+function formatExamTitleHeading(examType) {
+  const raw = sanitizeVietnameseText(String(examType ?? ""), { trim: true });
+  if (!raw) return "B\xC0I KI\u1EC2M TRA \u0110\u1ECANH K\u1EF2";
+  let stripped = raw.replace(/^(?:BÀI\s+KIỂM\s+TRA|KIỂM\s+TRA)\s*[:–-]?\s*/i, "").replace(/^(?:BÀI\s+KIỂM\s+TRA|KIỂM\s+TRA)\s*[:–-]?\s*/i, "").trim();
+  if (!stripped) {
+    return "B\xC0I KI\u1EC2M TRA \u0110\u1ECANH K\u1EF2";
+  }
+  stripped = stripped.replace(/(?<=^|[^\p{L}\p{N}_])(KIỂM\s+TRA)\s+\1(?=$|[^\p{L}\p{N}_])/giu, "$1").trim();
+  return `B\xC0I KI\u1EC2M TRA ${stripped.toUpperCase()}`;
+}
+function formatSubjectGradeLine(subject, grade) {
+  const cleanSubject = sanitizeVietnameseText(String(subject ?? ""), { trim: true });
+  const subjectUpper = (cleanSubject || "TIN H\u1ECCC").toUpperCase();
+  const gradeInfo = normalizeGradeLabel(grade);
+  return gradeInfo.lopUpper ? `M\xD4N: ${subjectUpper} - ${gradeInfo.lopUpper}` : `M\xD4N: ${subjectUpper}`;
+}
+var VI_VALID_REDUPLICATIVES = /* @__PURE__ */ new Set([
+  "xanh",
+  "nho",
+  "nh\u1ECF",
+  "nh\u1EB9",
+  "nh\xE8",
+  "khe",
+  "t\u1EEB",
+  "\u0111\u1EC1u",
+  "d\u1EA7n",
+  "l\u1EA7n",
+  "ng\xE0y",
+  "ng\u01B0\u1EDDi",
+  "nh\xE0",
+  "n\u01A1i",
+  "\u0111\u1EDDi",
+  "t\u1EA7ng",
+  "l\u1EDBp",
+  "ch\u1EA7m",
+  "ch\u1EADm",
+  "v\u1EEBa",
+  "tr\xF2n",
+  "vu\xF4ng",
+  "cao",
+  "th\u1EA5p",
+  "xa",
+  "g\u1EA7n",
+  "s\xE1t",
+  "l\xE2u",
+  "lu\xF4n",
+  "th\u01B0\u1EDDng",
+  "song",
+  "tr\xF9ng",
+  "\u0111i\u1EC7p",
+  "nhanh",
+  "s\u1EDBm",
+  "t\u1ED1i",
+  "chi\u1EC1u",
+  "s\xE1ng",
+  "\u0111\xEAm",
+  "t\u1EEBng",
+  "kh\xE1c",
+  "khang",
+  "l\xE2ng",
+  "im",
+  "l\u01A1",
+  "l\u1EB7ng",
+  "h\u1EB1ng",
+  "m\xE3i",
+  "ho\xE0i",
+  "kh\xEDt",
+  "s\u1EA1ch",
+  "\xE0o",
+  "\u1EA7m",
+  "r\u1EA7m",
+  "x\xE0o",
+  "t\u1EC9"
+]);
+var COMPOUND_SECOND_SYLLABLE_STUTTERS = /* @__PURE__ */ new Map([
+  ["nhanh", /* @__PURE__ */ new Set(["ch\xF3ng", "nh\u1EA1y", "h\u01A1n", "nh\u1EA5t"])],
+  ["t\u1EEB", /* @__PURE__ */ new Set(["kh\xF3a", "kho\xE1", "\u0111i\u1EC3n", "ng\u1EEF", "v\u1EF1ng", "lo\u1EA1i"])],
+  ["ng\u01B0\u1EDDi", /* @__PURE__ */ new Set(["d\xF9ng", "h\u1ECDc", "ch\u01A1i", "l\xE0m", "xem", "\u0111\u1ECDc", "vi\u1EBFt", "qu\u1EA3n"])],
+  ["ng\xE0y", /* @__PURE__ */ new Set(["th\xE1ng", "c\xE0ng", "nay", "x\u01B0a", "h\u1ED9i"])],
+  ["l\u1EA7n", /* @__PURE__ */ new Set(["l\u01B0\u1EE3t", "\u0111\u1EA7u", "cu\u1ED1i", "sau", "tr\u01B0\u1EDBc", "n\u1EEFa"])],
+  ["cao", /* @__PURE__ */ new Set(["c\u1EA5p", "h\u01A1n", "nh\u1EA5t", "\u0111i\u1EC3m", "tr\xE0o", "t\u1EA7ng"])],
+  ["th\u1EA5p", /* @__PURE__ */ new Set(["h\u01A1n", "nh\u1EA5t", "k\xE9m", "tho\xE1ng"])],
+  ["nh\u1ECF", /* @__PURE__ */ new Set(["g\u1ECDn", "nh\u1EAFn", "nh\u1EA5t", "h\u01A1n", "x\xEDu", "l\u1EBB"])],
+  ["xa", /* @__PURE__ */ new Set(["x\xF4i", "v\u1EDDi", "h\u01A1n", "nh\u1EA5t"])],
+  ["g\u1EA7n", /* @__PURE__ */ new Set(["g\u0169i", "nh\u1EA5t", "h\u01A1n", "\u0111\xE2y", "xa"])],
+  ["kh\xE1c", /* @__PURE__ */ new Set(["nhau", "bi\u1EC7t", "l\u1EA1", "th\u01B0\u1EDDng"])]
+]);
+function sanitizePlainSegment(segment, trim) {
+  if (!segment) return segment;
+  let text = segment.normalize("NFC");
+  text = text.replace(/\u00a0/g, " ").replace(/[\u200B-\u200D\uFEFF]/g, "");
+  const hadLeadingWs = /^[ \t]/.test(text);
+  const hadTrailingWs = /[ \t]$/.test(text);
+  text = text.replace(/\r\n/g, "\n").replace(/[ \t]{2,}/g, " ");
+  text = text.replace(/\n{3,}/g, "\n\n");
+  text = text.replace(/\(\s+/g, "(").replace(/\s+\)/g, ")");
+  text = text.replace(/([\p{L}\p{N})\]])\s+([,;?!])/gu, "$1$2");
+  text = text.replace(/([\p{L}\p{N})\]])\s+:(?=\s|$)/gu, "$1:");
+  text = text.replace(/([\p{L})\]])\s+\.(?!\.)/gu, "$1.");
+  text = text.replace(/,{2,}/g, ",").replace(/;{2,}/g, ";").replace(/:{2,}/g, ":");
+  text = text.replace(/(?<!\.)\.\.(?!\.)/g, ".");
+  text = text.replace(new RegExp(",(\\p{L})", "gu"), ", $1");
+  text = text.replace(new RegExp("(?<!&[a-zA-Z0-9#]{1,12});(\\p{L})", "gu"), "; $1");
+  text = text.replace(new RegExp(":(\\p{L})", "gu"), (match, nextChar, offset, full) => {
+    const before = full.slice(Math.max(0, offset - 6), offset).toLowerCase();
+    if (/https?$/.test(before) || /ftp$/.test(before)) return match;
+    return `: ${nextChar}`;
+  });
+  const multiWordDupRe = /(?<=^|[^\p{L}\p{N}_])([\p{L}\p{N}_-]+(?:\s+[\p{L}\p{N}_-]+){1,4})\s+\1(?=$|[^\p{L}\p{N}_])/giu;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = text.replace(multiWordDupRe, "$1");
+    if (next === text) break;
+    text = next;
+  }
+  const singleWordDupRe = /(?<=^|[^\p{L}\p{N}_])([\p{L}]{1,20})\s+\1(?=$|[^\p{L}\p{N}_])/giu;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = text.replace(
+      singleWordDupRe,
+      (fullMatch, w1, offset, fullStr) => {
+        if (w1.length === 1 && w1 === w1.toUpperCase()) {
+          return fullMatch;
+        }
+        const lower = w1.toLowerCase();
+        const afterStr = fullStr.slice(offset + fullMatch.length);
+        const nextWordMatch = afterStr.match(/^\s+([\p{L}]{1,20})(?=$|[^\p{L}\p{N}_])/u);
+        const nextLower = (nextWordMatch?.[1] || "").toLowerCase();
+        if (VI_VALID_REDUPLICATIVES.has(lower)) {
+          const compoundFollowers = COMPOUND_SECOND_SYLLABLE_STUTTERS.get(lower);
+          if (compoundFollowers && nextLower && compoundFollowers.has(nextLower)) {
+            return w1;
+          }
+          return fullMatch;
+        }
+        return w1;
+      }
+    );
+    if (next === text) break;
+    text = next;
+  }
+  text = text.replace(/[ \t]{2,}/g, " ");
+  if (trim) {
+    return text.trim();
+  }
+  let trimmed = text.trim();
+  if (!trimmed) {
+    return hadLeadingWs || hadTrailingWs ? " " : "";
+  }
+  if (hadLeadingWs && !/^\n/.test(text)) {
+    trimmed = " " + trimmed;
+  }
+  if (hadTrailingWs && !/\n$/.test(text)) {
+    trimmed = trimmed + " ";
+  }
+  return trimmed;
+}
+function sanitizeVietnameseText(rawText, options) {
+  if (!rawText || typeof rawText !== "string") return rawText || "";
+  const trim = Boolean(options?.trim);
+  const protectedTokens = [];
+  const withTokens = rawText.replace(
+    /(\[SCRATCH\][\s\S]*?\[\/SCRATCH\]|```[\s\S]*?```|__SCRATCH_PNG_TOKEN_\d+__)/gi,
+    (m) => {
+      const idx = protectedTokens.length;
+      protectedTokens.push(m);
+      return `@@PROTECTED_SEG_${idx}@@`;
+    }
+  );
+  const parts = withTokens.split(/(@@PROTECTED_SEG_\d+@@)/g);
+  const cleaned = parts.map((part) => {
+    const tokenMatch = part.match(/^@@PROTECTED_SEG_(\d+)@@$/);
+    if (tokenMatch) {
+      return protectedTokens[parseInt(tokenMatch[1], 10)] || "";
+    }
+    return sanitizePlainSegment(part, false);
+  }).join("");
+  return trim ? cleaned.trim() : cleaned;
+}
+function sanitizeVietnameseHtml(rawHtml) {
+  if (!rawHtml || typeof rawHtml !== "string") return rawHtml || "";
+  const protectedBlocks = [];
+  let tokenized = rawHtml.replace(
+    /(<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>|<svg[\s\S]*?<\/svg>|\[SCRATCH\][\s\S]*?\[\/SCRATCH\]|```[\s\S]*?```|&(?:#?\w+);)/gi,
+    (m) => {
+      const idx = protectedBlocks.length;
+      protectedBlocks.push(m);
+      return `@@HTML_PROTECTED_${idx}@@`;
+    }
+  );
+  const segments = tokenized.split(/(<[^>]+>|@@HTML_PROTECTED_\d+@@)/g);
+  const result = segments.map((seg) => {
+    if (!seg) return "";
+    if (seg.startsWith("<")) return seg;
+    const protMatch = seg.match(/^@@HTML_PROTECTED_(\d+)@@$/);
+    if (protMatch) {
+      return protectedBlocks[parseInt(protMatch[1], 10)] || "";
+    }
+    return sanitizePlainSegment(seg, false);
+  }).join("");
+  return result;
 }
 
 // server/matrixSync.ts
@@ -896,6 +1143,51 @@ function syncMatrixSummaryParagraph($, table, summaryText) {
   const summaryHtml = `<p class="matrix-question-summary" style="text-align:right; font-family:'Times New Roman', serif; font-size:9.5pt; line-height:1.1; color:#000000; margin:4pt 0 0 0;"><strong>T\u1ED5ng s\u1ED1 c\xE2u:</strong> ${summaryText}</p>`;
   table.after(summaryHtml);
 }
+function syncNonTableDocumentHeaders($, data) {
+  const gradeInfo = normalizeGradeLabel(data.grade);
+  const canonicalTitle = formatExamTitleHeading(data.examType);
+  const canonicalSubjectGrade = formatSubjectGradeLine(data.subject, data.grade);
+  $("h1, h2, h3, h4, p, div").each((_, el) => {
+    const $el = $(el);
+    if ($el.closest("table").length > 0) return;
+    if ($el.find("table").length > 0) return;
+    const tag = el.tagName?.toLowerCase();
+    if ((tag === "div" || tag === "p") && $el.children("h1, h2, h3, h4, p, div").length > 0) {
+      return;
+    }
+    const rawHtml = $el.html() || "";
+    if (!rawHtml.trim()) return;
+    let updated = rawHtml;
+    if (gradeInfo.lopUpper) {
+      updated = updated.replace(/(?<![\p{L}\p{N}])LỚP\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.lopUpper);
+      updated = updated.replace(/(?<![\p{L}\p{N}])Lớp\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.display);
+      updated = updated.replace(/(?<![\p{L}\p{N}])KHỐI\s+(?:1[0-2]|[1-9])(?![\p{L}\p{N}])/gu, gradeInfo.khoiUpper);
+    }
+    if (/BÀI\s+KIỂM\s+TRA|KIỂM\s+TRA\s+KIỂM\s+TRA/i.test(updated)) {
+      updated = updated.replace(
+        /(?:BÀI\s+)?(?:KIỂM\s+TRA\s+)+[^\n<]{0,60}/gi,
+        (m) => {
+          if (/MA\s+TRẬN|BẢNG\s+ĐẶC\s+TẢ|HƯỚNG\s+DẪN/i.test(m)) {
+            return m.replace(/KIỂM\s+TRA\s+KIỂM\s+TRA/gi, "KI\u1EC2M TRA");
+          }
+          if (/^BÀI\s+KIỂM\s+TRA/i.test(m)) {
+            return canonicalTitle;
+          }
+          return m.replace(/KIỂM\s+TRA\s+KIỂM\s+TRA/gi, "KI\u1EC2M TRA");
+        }
+      );
+    }
+    if (/MÔN\s*:/i.test($el.text())) {
+      updated = updated.replace(
+        /MÔN\s*:\s*[^<\n]+/gi,
+        canonicalSubjectGrade
+      );
+    }
+    if (updated !== rawHtml) {
+      $el.html(updated);
+    }
+  });
+}
 function reconcileMatrixHtml(matrixHtml, data, selectedLessonIdsList) {
   const activeTypes = getEffectiveActiveTypes(data.questionConfig);
   const activeTypeKeys = new Set(activeTypes.map((t) => t.key));
@@ -1066,7 +1358,7 @@ function reconcileMatrixHtml(matrixHtml, data, selectedLessonIdsList) {
       let rowHieu = 0;
       let rowVd = 0;
       let rowPoints = rowEssayPoints[r];
-      const leadingCellsHtml = itemIdx === 0 ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td><td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-weight:bold; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:middle; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`;
+      const leadingCellsHtml = itemIdx === 0 ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td><td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-weight:bold; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>` : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td>`;
       const slotCellsHtmlParts = [];
       for (const activeT of activeTypes) {
         for (const lvl of LEVEL_ORDER) {
@@ -1163,7 +1455,8 @@ function reconcileMatrixHtml(matrixHtml, data, selectedLessonIdsList) {
   );
   const dynamicSummaryText = formatActiveQuestionSummary(activeTypes, actualCountsByType);
   syncMatrixSummaryParagraph($, table, dynamicSummaryText);
-  return $.html();
+  syncNonTableDocumentHeaders($, data);
+  return sanitizeVietnameseHtml($.html());
 }
 function buildFallbackSpecHtmlForLesson(lessonName, data) {
   const targetKey = normalizeMatchKey(lessonName);
@@ -1252,7 +1545,7 @@ function reconcileSpecsHtml(specsHtml, matrixHtml, data) {
   topicGroups.forEach((group, groupIdx) => {
     const groupSpan = group.items.length;
     group.items.forEach((row, itemIdx) => {
-      const leadingCellsHtml = itemIdx === 0 ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td><td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; font-weight:bold; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>` : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:left; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.1; font-size:9.5pt;">${row.specHtml}</td>`;
+      const leadingCellsHtml = itemIdx === 0 ? `<td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 1.5pt; border:${BORDER_CSS}; text-align:center; vertical-align:middle; white-space:nowrap; word-break:normal; font-size:9.5pt;">${groupIdx + 1}</td><td${groupSpan > 1 ? ` rowspan="${groupSpan}"` : ""} style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; font-weight:bold; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(group.topicName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.0; font-size:9.5pt;">${row.specHtml}</td>` : `<td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; font-size:9.5pt;">${escapeHtmlText(row.lessonName)}</td><td style="padding:2pt 3pt; border:${BORDER_CSS}; text-align:justify; vertical-align:top; word-break:normal; overflow-wrap:break-word; white-space:normal; line-height:1.0; font-size:9.5pt;">${row.specHtml}</td>`;
       const slotCellsHtmlParts = [];
       for (const activeT of activeTypes) {
         for (const lvl of LEVEL_ORDER) {
@@ -1304,7 +1597,126 @@ function reconcileSpecsHtml(specsHtml, matrixHtml, data) {
   sTable.html(
     `${buildColgroupHtml(getSpecsColWidths(activeTypes.length))}${buildSpecsHeaderHtml(activeTypes)}<tbody>${bodyRowsHtml.join("")}${footerRow1}${footerRow2}${footerRow3}</tbody>`
   );
-  return $s.html();
+  syncNonTableDocumentHeaders($s, data);
+  return sanitizeVietnameseHtml($s.html());
+}
+function mergeBackupSpecUpdatesIntoSpecsHtml(specsHtml, updates) {
+  if (!specsHtml || !specsHtml.trim() || !Array.isArray(updates) || updates.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+  const $ = cheerio.load(specsHtml);
+  const table = $("table").first();
+  if (table.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+  const grid = parseTableTo2DGrid($, table);
+  const bodyRows = [];
+  for (const gRow of grid) {
+    if (gRow.isHeader || gRow.isFooter) continue;
+    const lessonCell = gRow.cells[2];
+    const specCell = gRow.cells[3];
+    if (!lessonCell?.el || !specCell?.el) continue;
+    const lessonText = $(lessonCell.el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (lessonText) {
+      bodyRows.push({ lessonName: lessonText, specEl: specCell.el });
+    }
+  }
+  if (bodyRows.length === 0) {
+    return { updatedSpecsHtml: specsHtml, didUpdate: false };
+  }
+  const stripPrefixForMatch = (s) => normalizeMatchKey(s).replace(/^(?:bài|chủ\s*đề)\s*\d+[a-z]?\s*[\.\:\-–]?\s*/i, "");
+  const findTargetRow = (targetLesson) => {
+    const targetKey = normalizeMatchKey(targetLesson);
+    const targetShort = stripPrefixForMatch(targetLesson);
+    if (!targetKey) return null;
+    for (const r of bodyRows) {
+      if (normalizeMatchKey(r.lessonName) === targetKey) return r;
+    }
+    for (const r of bodyRows) {
+      const rk = normalizeMatchKey(r.lessonName);
+      if (rk.includes(targetKey) || targetKey.includes(rk)) return r;
+    }
+    if (targetShort) {
+      for (const r of bodyRows) {
+        const rs = stripPrefixForMatch(r.lessonName);
+        if (rs && (rs === targetShort || rs.includes(targetShort) || targetShort.includes(rs))) {
+          return r;
+        }
+      }
+    }
+    return null;
+  };
+  const isAlreadyCovered = (existingPlain, addition) => {
+    const existNorm = normalizeMatchKey(existingPlain);
+    const addNorm = normalizeMatchKey(addition);
+    if (!addNorm) return true;
+    if (existNorm.includes(addNorm)) return true;
+    const addWords = addNorm.split(" ").filter((w) => w.length >= 2);
+    if (addWords.length >= 4) {
+      const hitCount = addWords.filter((w) => existNorm.includes(w)).length;
+      if (hitCount / addWords.length >= 0.85) return true;
+    }
+    return false;
+  };
+  const appendToLevelSection = (cellHtml, level, addition) => {
+    const cleanAddition = sanitizeVietnameseText(addition, { trim: true }).replace(/^(?:Nhận\s*biết|Thông\s*hiểu|Vận\s*dụng(?:\s*cao)?|Biết|Hiểu)\s*[:：]\s*/i, "").replace(/[;\s]+$/, "").trim();
+    if (!cleanAddition) return { nextHtml: cellHtml, changed: false };
+    const plainCell = cheerio.load(`<div>${cellHtml}</div>`)("div").text();
+    if (isAlreadyCovered(plainCell, cleanAddition)) {
+      return { nextHtml: cellHtml, changed: false };
+    }
+    const labelDisplay = level === "biet" ? "Bi\u1EBFt" : level === "hieu" ? "Hi\u1EC3u" : "V\u1EADn d\u1EE5ng";
+    const escapedAddition = escapeHtmlText(cleanAddition);
+    const nextMarkerLookahead = level === "biet" ? "(?=<br\\s*\\/?>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Th\xF4ng\\s*hi\u1EC3u|Hi\u1EC3u|V\u1EADn\\s*d\u1EE5ng)|<(?:p|div)[^>]*>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:Th\xF4ng\\s*hi\u1EC3u|Hi\u1EC3u|V\u1EADn\\s*d\u1EE5ng)|$)" : level === "hieu" ? "(?=<br\\s*\\/?>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:V\u1EADn\\s*d\u1EE5ng)|<(?:p|div)[^>]*>\\s*(?:<(?:strong|b)[^>]*>\\s*)?(?:V\u1EADn\\s*d\u1EE5ng)|$)" : "$";
+    const sectionRegex = new RegExp(
+      `((?:<(?:strong|b)[^>]*>\\s*)?(?:${level === "biet" ? "Nh\u1EADn\\s*bi\u1EBFt|Bi\u1EBFt" : level === "hieu" ? "Th\xF4ng\\s*hi\u1EC3u|Hi\u1EC3u" : "V\u1EADn\\s*d\u1EE5ng(?:\\s*cao)?"})\\s*[:\uFF1A]?\\s*(?:<\\/(?:strong|b)>\\s*)?[:\uFF1A]?\\s*)([\\s\\S]*?)${nextMarkerLookahead}`,
+      "i"
+    );
+    if (sectionRegex.test(cellHtml)) {
+      const nextHtml = cellHtml.replace(sectionRegex, (_m, head, body) => {
+        const cleanBody = String(body || "").replace(/(?:<br\s*\/?>|\s|;|\.)+$/i, "").trim();
+        const sep = cleanBody ? "; " : "";
+        return `${head}${cleanBody}${sep}${escapedAddition}.`;
+      });
+      return { nextHtml, changed: nextHtml !== cellHtml };
+    }
+    const prefix = cellHtml.trim() ? "<br/>" : "";
+    return {
+      nextHtml: `${cellHtml.trim()}${prefix}<strong>${labelDisplay}:</strong> ${escapedAddition}.`,
+      changed: true
+    };
+  };
+  let didUpdate = false;
+  for (const upd of updates) {
+    if (!upd?.lessonName) continue;
+    const target = findTargetRow(upd.lessonName);
+    if (!target) continue;
+    let curHtml = $(target.specEl).html() || "";
+    let rowChanged = false;
+    if (upd.bietAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "biet", upd.bietAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+    if (upd.hieuAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "hieu", upd.hieuAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+    if (upd.vanDungAddition?.trim()) {
+      const r = appendToLevelSection(curHtml, "van_dung", upd.vanDungAddition);
+      curHtml = r.nextHtml;
+      rowChanged = rowChanged || r.changed;
+    }
+    if (rowChanged) {
+      $(target.specEl).html(curHtml);
+      didUpdate = true;
+    }
+  }
+  return {
+    updatedSpecsHtml: didUpdate ? sanitizeVietnameseHtml($.html()) : specsHtml,
+    didUpdate
+  };
 }
 function extractLevelRequirementFromSpecCell(rawText, level) {
   const normalized = rawText.replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
@@ -1321,17 +1733,103 @@ function extractLevelRequirementFromSpecCell(rawText, level) {
   }
   return normalized;
 }
-function extractSpecsManifest(specsHtml, data) {
+var DATA_QUESTION_TYPE_TO_KEY = {
+  multiple_choice: "type1",
+  true_false: "type2",
+  matching: "type3",
+  fill_blank: "type4",
+  essay: "essay"
+};
+function extractEssayScoresFromExamHtml(examHtml) {
+  const result = /* @__PURE__ */ new Map();
+  if (!examHtml || !examHtml.trim()) return result;
+  const $ = cheerio.load(examHtml);
+  $("style, script, noscript").remove();
+  const blocks = $("body").find("p, h1, h2, h3, h4, div, li").toArray();
+  for (const el of blocks) {
+    const txt = $(el).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    if (!txt) continue;
+    if (/^HƯỚNG\s*DẪN\s*CHẤM/i.test(txt) && txt.length < 180) break;
+    const qMatch = txt.match(/^Câu\s*(\d+)\s*[\.\:\(]/i);
+    if (!qMatch) continue;
+    const qNum = parseInt(qMatch[1], 10);
+    if (!Number.isFinite(qNum) || qNum <= 0) continue;
+    const scoreMatch = txt.match(/\(\s*(\d+(?:[.,]\d+)?)\s*(?:điểm|đ)\s*\)/i);
+    if (scoreMatch) {
+      const val = parseFloat(scoreMatch[1].replace(",", "."));
+      if (Number.isFinite(val) && val > 0 && val <= 10) {
+        result.set(qNum, Math.round(val * 100) / 100);
+      }
+    }
+  }
+  return result;
+}
+function detectSpecsActualTypes($, table, fallbackActiveTypes) {
+  const headerTypeAttrs = [];
+  table.find("thead tr").each((_ri, tr) => {
+    $(tr).children("th[data-question-type], td[data-question-type]").each((_ci, cell) => {
+      const attr = ($(cell).attr("data-question-type") || "").trim().toLowerCase();
+      const mapped = DATA_QUESTION_TYPE_TO_KEY[attr];
+      if (mapped && !headerTypeAttrs.includes(mapped)) {
+        headerTypeAttrs.push(mapped);
+      }
+    });
+  });
+  if (headerTypeAttrs.length > 0) {
+    return headerTypeAttrs;
+  }
+  return detectIncomingTableTypeMapping($, table, "specs", fallbackActiveTypes);
+}
+function resolveSpecsGroundTruth(specsHtml, data, officialExamHtml) {
+  const fallbackConfig = data.questionConfig;
+  const fallbackEssayDist = data.essayScoreDistribution || {
+    biet: [],
+    hieu: [],
+    van_dung: []
+  };
   const $ = cheerio.load(specsHtml || "");
   const table = $("table").first();
-  if (table.length === 0) return [];
-  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
-  const specRows = parseSpecsStructuredRows($, table, activeTypes);
+  if (table.length === 0) {
+    return {
+      questionConfig: fallbackConfig,
+      essayScoreDistribution: fallbackEssayDist,
+      activeTypes: getEffectiveActiveTypes(fallbackConfig),
+      manifest: [],
+      derivedFromSpecsTable: false
+    };
+  }
+  const fallbackActiveTypes = getEffectiveActiveTypes(fallbackConfig);
+  const detectedTypeKeys = detectSpecsActualTypes($, table, fallbackActiveTypes);
+  const specRows = parseSpecsStructuredRows($, table, fallbackActiveTypes);
+  const officialEssayScores = extractEssayScoresFromExamHtml(officialExamHtml);
+  const derivedConfig = {
+    type1: { biet: 0, hieu: 0, van_dung: 0 },
+    type2: { biet: 0, hieu: 0, van_dung: 0 },
+    type3: { biet: 0, hieu: 0, van_dung: 0 },
+    type4: { biet: 0, hieu: 0, van_dung: 0 },
+    essay: { biet: 0, hieu: 0, van_dung: 0 }
+  };
+  const derivedEssayDist = {
+    biet: [],
+    hieu: [],
+    van_dung: []
+  };
   const entries = [];
-  for (const activeT of activeTypes) {
+  const typeLoopOrder = QUESTION_TYPE_ORDER.filter(
+    (k) => detectedTypeKeys.includes(k)
+  );
+  for (const k of QUESTION_TYPE_ORDER) {
+    if (typeLoopOrder.includes(k)) continue;
+    const hasTokens = specRows.some(
+      (r) => LEVEL_ORDER.some((lvl) => (r.slotCodes[k][lvl.level] || []).length > 0)
+    );
+    if (hasTokens) typeLoopOrder.push(k);
+  }
+  const explicitScoreFlags = /* @__PURE__ */ new WeakMap();
+  for (const typeKey of typeLoopOrder) {
     for (const lvl of LEVEL_ORDER) {
       for (const sRow of specRows) {
-        const tokens = sRow.slotCodes[activeT.key][lvl.level] || [];
+        const tokens = sRow.slotCodes[typeKey][lvl.level] || [];
         if (tokens.length === 0) continue;
         const specPlainText = cheerio.load(`<div>${sRow.specHtml}</div>`)("div").text().replace(/\s+/g, " ").trim();
         const specRequirement = extractLevelRequirementFromSpecCell(
@@ -1341,18 +1839,31 @@ function extractSpecsManifest(specsHtml, data) {
         tokens.forEach((tok) => {
           const numMatch = tok.match(/\d+/);
           const num = numMatch ? parseInt(numMatch[0], 10) : 0;
-          const scoreMatch = tok.match(/(\d+(?:\.\d+)?)\s*đ/i);
+          const scoreMatch = tok.match(/(\d+(?:[.,]\d+)?)\s*(?:đ|điểm)/i);
           let score = 0.25;
-          if (activeT.key === "type1") score = 0.25;
-          else if (activeT.key === "type2" || activeT.key === "type3" || activeT.key === "type4") {
+          let hasExplicitScore = false;
+          if (typeKey === "type1") {
+            score = 0.25;
+            hasExplicitScore = true;
+          } else if (typeKey === "type2" || typeKey === "type3" || typeKey === "type4") {
             score = 1;
-          } else if (activeT.key === "essay") {
-            score = scoreMatch ? parseFloat(scoreMatch[1]) : 1;
+            hasExplicitScore = true;
+          } else if (typeKey === "essay") {
+            if (scoreMatch) {
+              score = parseFloat(scoreMatch[1].replace(",", "."));
+              hasExplicitScore = true;
+            } else if (num > 0 && officialEssayScores.has(num)) {
+              score = officialEssayScores.get(num);
+              hasExplicitScore = true;
+            } else {
+              score = 1;
+            }
           }
-          entries.push({
+          derivedConfig[typeKey][lvl.level] += 1;
+          const entry = {
             num,
             code: tok,
-            type: activeT.key,
+            type: typeKey,
             level: lvl.level,
             levelCode: lvl.levelCode,
             levelLabel: lvl.levelLabel,
@@ -1360,419 +1871,1769 @@ function extractSpecsManifest(specsHtml, data) {
             topicName: sRow.topicName,
             score,
             specRequirement
-          });
+          };
+          explicitScoreFlags.set(entry, hasExplicitScore);
+          entries.push(entry);
         });
       }
     }
   }
+  if (entries.length === 0) {
+    return {
+      questionConfig: fallbackConfig,
+      essayScoreDistribution: fallbackEssayDist,
+      activeTypes: fallbackActiveTypes,
+      manifest: [],
+      derivedFromSpecsTable: false
+    };
+  }
   if (entries.every((e) => e.num > 0)) {
     entries.sort((a, b) => a.num - b.num);
   }
-  const essayDist = data.essayScoreDistribution;
-  if (essayDist) {
-    const idxMap = {
+  entries.forEach((entry, idx) => {
+    entry.num = idx + 1;
+  });
+  const fallbackIdxMap = {
+    biet: 0,
+    hieu: 0,
+    van_dung: 0
+  };
+  for (const entry of entries) {
+    if (entry.type !== "essay") continue;
+    const officialOverride = officialEssayScores.get(entry.num);
+    if (typeof officialOverride === "number" && officialOverride > 0) {
+      entry.score = officialOverride;
+    } else if (!explicitScoreFlags.get(entry)) {
+      const arr = fallbackEssayDist[entry.level] || [];
+      const i = fallbackIdxMap[entry.level];
+      if (typeof arr[i] === "number" && arr[i] > 0) {
+        entry.score = arr[i];
+      }
+    }
+    fallbackIdxMap[entry.level]++;
+    derivedEssayDist[entry.level].push(entry.score);
+  }
+  const derivedActiveTypes = getActiveQuestionTypes(derivedConfig);
+  return {
+    questionConfig: derivedConfig,
+    essayScoreDistribution: derivedEssayDist,
+    activeTypes: derivedActiveTypes.length > 0 ? derivedActiveTypes : fallbackActiveTypes,
+    manifest: entries,
+    derivedFromSpecsTable: true
+  };
+}
+function buildCompactSpecsForExamPrompt(specsHtml, data, officialExamHtml) {
+  const $ = cheerio.load(specsHtml || "");
+  const table = $("table").first();
+  if (table.length === 0) return [];
+  const groundTruth = resolveSpecsGroundTruth(specsHtml, data, officialExamHtml);
+  const activeTypes = groundTruth.activeTypes;
+  const specRows = parseSpecsStructuredRows($, table, activeTypes);
+  const manifest = groundTruth.manifest;
+  const typeShortMap = {};
+  activeTypes.forEach((t) => {
+    typeShortMap[t.key] = `${t.phanLabel} (${t.shortName})`;
+  });
+  const reqByLesson = /* @__PURE__ */ new Map();
+  specRows.forEach((sRow) => {
+    const plainReq = cheerio.load(`<div>${sRow.specHtml}</div>`)("div").text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+    const key = normalizeMatchKey(sRow.lessonName);
+    if (plainReq && !reqByLesson.has(key)) {
+      reqByLesson.set(key, plainReq);
+    }
+  });
+  const fallbackReqByLesson = /* @__PURE__ */ new Map();
+  (data.chapters || []).forEach((ch) => {
+    (ch.lessons || []).forEach((l) => {
+      const obj = l.objectives;
+      if (obj) {
+        const parts = [];
+        if (obj.biet?.trim()) parts.push(`Bi\u1EBFt: ${obj.biet.trim()}`);
+        if (obj.hieu?.trim()) parts.push(`Hi\u1EC3u: ${obj.hieu.trim()}`);
+        if (obj.van_dung?.trim()) parts.push(`V\u1EADn d\u1EE5ng: ${obj.van_dung.trim()}`);
+        if (parts.length > 0) {
+          fallbackReqByLesson.set(normalizeMatchKey(l.name), parts.join(" | "));
+        }
+      }
+    });
+  });
+  const grouped = /* @__PURE__ */ new Map();
+  for (const m of manifest) {
+    const key = normalizeMatchKey(m.lessonName);
+    let item = grouped.get(key);
+    if (!item) {
+      const reqText = reqByLesson.get(key) || fallbackReqByLesson.get(key) || m.specRequirement || "";
+      item = {
+        tenBai: m.lessonName,
+        yeuCauCanDat: reqText,
+        danhSachCauHoiCanTao: []
+      };
+      grouped.set(key, item);
+    }
+    item.danhSachCauHoiCanTao.push({
+      cau: m.num,
+      dang: typeShortMap[m.type] || m.type,
+      mucDo: m.levelCode,
+      diem: m.score
+    });
+  }
+  return Array.from(grouped.values());
+}
+function buildCompactMatrixForSpecsPrompt(matrixHtml, data) {
+  const $ = cheerio.load(matrixHtml || "");
+  const table = $("table").first();
+  if (table.length === 0) return [];
+  const activeTypes = getEffectiveActiveTypes(data.questionConfig);
+  const mRows = parseMatrixStructuredRows($, table, activeTypes);
+  return mRows.map((row) => {
+    const phanBoCauHoi = {};
+    for (const activeT of activeTypes) {
+      const levelMap = {};
+      for (const lvl of LEVEL_ORDER) {
+        const codes = row.slotCodes[activeT.key][lvl.level];
+        if (codes && codes.length > 0) {
+          levelMap[lvl.levelCode] = codes;
+        }
+      }
+      if (Object.keys(levelMap).length > 0) {
+        phanBoCauHoi[activeT.shortName] = levelMap;
+      }
+    }
+    return {
+      chuDe: row.topicName,
+      tenBai: row.lessonName,
+      phanBoCauHoi
+    };
+  });
+}
+function extractOfficialQuestionsStructured(officialExamHtml) {
+  if (!officialExamHtml || !officialExamHtml.trim()) {
+    return { allQuestions: [], essayQuestions: [] };
+  }
+  const $ = cheerio.load(officialExamHtml);
+  $("style, script, noscript, svg").remove();
+  const rawChildren = $("body").children().toArray();
+  const blocks = [];
+  const collectBlocks = (nodes) => {
+    for (const el of nodes) {
+      const tag = el.tagName?.toLowerCase?.() || "";
+      if (!tag) continue;
+      if (tag === "div" && !$(el).hasClass("exam-header-block") && !$(el).hasClass("omr-tf-list")) {
+        const inner = $(el).children().toArray();
+        if (inner.length > 0) {
+          collectBlocks(inner);
+          continue;
+        }
+      }
+      blocks.push(el);
+    }
+  };
+  collectBlocks(rawChildren);
+  const allQuestions = [];
+  let currentSection = "other";
+  let currentQ = null;
+  const flushQ = () => {
+    if (!currentQ) return;
+    const text = currentQ.parts.join("\n").replace(/\s+\n/g, "\n").trim();
+    if (text) {
+      allQuestions.push({
+        qNum: currentQ.qNum,
+        sectionType: currentQ.sectionType,
+        fullText: text
+      });
+    }
+    currentQ = null;
+  };
+  for (const el of blocks) {
+    const $el = $(el);
+    if ($el.hasClass("exam-header-block")) continue;
+    const tag = el.tagName?.toLowerCase?.() || "";
+    const rawText = $el.text().replace(/\u00a0/g, " ").replace(/[ \t]+/g, " ").trim();
+    if (!rawText) continue;
+    if (/^HƯỚNG\s*DẪN\s*CHẤM/i.test(rawText) && rawText.length < 180) {
+      break;
+    }
+    if (/^-+\s*HẾT\s*-+$/i.test(rawText)) {
+      break;
+    }
+    if (tag !== "table" && /^(?:PHẦN|Phần)\s*[IVXLC1-5]+\b/i.test(rawText) && rawText.length < 220) {
+      flushQ();
+      currentSection = inferQuestionTypeFromLabel(rawText) || "other";
+      continue;
+    }
+    if (tag === "table") {
+      const firstRowTxt = $el.find("tr").first().text().replace(/\s+/g, " ").trim();
+      const rowCount = $el.find("tr").length;
+      if ($el.hasClass("student-answer-grid") || rowCount <= 4 && /^Câu\b/i.test(firstRowTxt)) {
+        continue;
+      }
+      if (currentQ) {
+        const tableRows = [];
+        $el.find("tr").each((_ri, tr) => {
+          const cellTexts = $(tr).children("td, th").toArray().map((c) => $(c).text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim()).filter(Boolean);
+          if (cellTexts.length > 0) tableRows.push(cellTexts.join(" | "));
+        });
+        if (tableRows.length > 0) {
+          currentQ.parts.push(tableRows.join(" || "));
+        }
+      }
+      continue;
+    }
+    const qMatch = rawText.match(/^Câu\s*(\d+)\s*\*?(?=\s*[\.\:\(\-–]|\s+\S)/i);
+    if (qMatch) {
+      flushQ();
+      currentQ = {
+        qNum: parseInt(qMatch[1], 10),
+        sectionType: currentSection,
+        parts: [rawText]
+      };
+      continue;
+    }
+    if (currentQ) {
+      currentQ.parts.push(rawText);
+    }
+  }
+  flushQ();
+  const essayQuestions = allQuestions.filter((q) => q.sectionType === "essay");
+  return { allQuestions, essayQuestions };
+}
+function extractCompactExamSummaryForBackupPrompt(officialExamHtml, maxChars = 16e3) {
+  if (!officialExamHtml || !officialExamHtml.trim()) return "";
+  const extracted = extractOfficialQuestionsStructured(officialExamHtml);
+  if (extracted.allQuestions.length > 0) {
+    const nonEssayLines = extracted.allQuestions.filter((q) => q.sectionType !== "essay").map((q) => `[${q.sectionType.toUpperCase()} - C\xE2u ${q.qNum}] ${q.fullText.replace(/\n+/g, " | ")}`);
+    const essayLines = extracted.essayQuestions.map(
+      (q) => `[T\u1EF0 LU\u1EACN C\u1EA4M TR\xD9NG - C\xE2u ${q.qNum}] ${q.fullText.replace(/\n+/g, " | ")}`
+    );
+    const essayBlock = essayLines.length > 0 ? `
+=== C\xC1C C\xC2U T\u1EF0 LU\u1EACN \u0110\u1EC0 CH\xCDNH TH\u1EE8C (B\u1EAET BU\u1ED8C \u0110\u1ED4I HO\xC0N TO\xC0N 100%, C\u1EA4M L\u1EA4Y L\u1EA0I) ===
+${essayLines.join("\n")}` : "";
+    const budgetForNonEssay = Math.max(4e3, maxChars - essayBlock.length - 120);
+    let nonEssayJoined = nonEssayLines.join("\n");
+    if (nonEssayJoined.length > budgetForNonEssay) {
+      nonEssayJoined = nonEssayJoined.slice(0, budgetForNonEssay) + "\n... (r\xFAt g\u1ECDn b\u1EDBt c\xE2u tr\u1EAFc nghi\u1EC7m c\u0169)";
+    }
+    return `${nonEssayJoined}${essayBlock}`.trim();
+  }
+  const $ = cheerio.load(officialExamHtml);
+  $("style, script, noscript, svg").remove();
+  const bodyTxt = $("body").text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  const keyIdx = bodyTxt.search(/HƯỚNG\s*DẪN\s*CHẤM/i);
+  const sliced = keyIdx > 0 ? bodyTxt.slice(0, keyIdx) : bodyTxt;
+  return sliced.slice(0, maxChars).trim();
+}
+
+// server/examJsonRenderer.ts
+import { Type } from "@google/genai";
+function buildExamRenderBlueprint(groundTruth) {
+  const activeTypes = groundTruth.activeTypes;
+  const slotsByType = /* @__PURE__ */ new Map();
+  activeTypes.forEach((t) => slotsByType.set(t.key, []));
+  if (groundTruth.manifest.length > 0) {
+    const byTypeRaw = /* @__PURE__ */ new Map();
+    activeTypes.forEach((t) => byTypeRaw.set(t.key, []));
+    for (const entry of groundTruth.manifest) {
+      const bucket = byTypeRaw.get(entry.type);
+      if (bucket) bucket.push(entry);
+    }
+    let globalNum = 1;
+    for (const t of activeTypes) {
+      const entries = (byTypeRaw.get(t.key) || []).sort((a, b) => a.num - b.num);
+      const list = slotsByType.get(t.key);
+      for (const e of entries) {
+        list.push({
+          num: globalNum++,
+          type: t.key,
+          levelCode: e.levelCode,
+          levelLabel: e.levelLabel,
+          lessonName: e.lessonName,
+          score: e.score,
+          specRequirement: e.specRequirement
+        });
+      }
+    }
+  } else {
+    let globalNum = 1;
+    const essayCursor = {
       biet: 0,
       hieu: 0,
       van_dung: 0
     };
-    entries.forEach((entry) => {
-      if (entry.type === "essay") {
-        const arr = essayDist[entry.level] || [];
-        const i = idxMap[entry.level]++;
-        if (typeof arr[i] === "number" && arr[i] > 0) {
-          entry.score = arr[i];
+    for (const t of activeTypes) {
+      const list = slotsByType.get(t.key);
+      for (const lvl of LEVEL_ORDER) {
+        const count = lvl.level === "biet" ? t.biet : lvl.level === "hieu" ? t.hieu : t.van_dung;
+        for (let i = 0; i < count; i++) {
+          let score = t.pointsPerQuestion || 0.25;
+          if (t.key === "essay") {
+            const arr = groundTruth.essayScoreDistribution?.[lvl.level] || [];
+            const idx = essayCursor[lvl.level]++;
+            score = typeof arr[idx] === "number" && arr[idx] > 0 ? arr[idx] : Math.round(3 / Math.max(1, t.total) * 100) / 100;
+          }
+          list.push({
+            num: globalNum++,
+            type: t.key,
+            levelCode: lvl.levelCode,
+            levelLabel: lvl.levelLabel,
+            lessonName: "",
+            score
+          });
         }
       }
-    });
+    }
   }
-  return entries;
+  const allSlots = [];
+  for (const t of activeTypes) {
+    allSlots.push(...slotsByType.get(t.key) || []);
+  }
+  return {
+    activeTypes,
+    slotsByType,
+    allSlots,
+    totalQuestions: allSlots.length
+  };
 }
-function generateBalancedLetters(n) {
-  const letters = ["A", "B", "C", "D"];
-  if (n <= 0) return [];
-  const pool = [];
-  const offset = Math.floor(Math.random() * 4);
-  for (let i = 0; i < n; i++) {
-    pool.push(letters[(i + offset) % 4]);
+function buildExamResponseSchema(activeTypeKeys, isBackupMode = false) {
+  const properties = {};
+  const required = [];
+  if (activeTypeKeys.has("type1")) {
+    properties.mcqQuestions = {
+      type: Type.ARRAY,
+      description: "Danh s\xE1ch c\xE2u h\u1ECFi Tr\u1EAFc nghi\u1EC7m nhi\u1EC1u l\u1EF1a ch\u1ECDn (4 ph\u01B0\u01A1ng \xE1n A, B, C, D) theo \u0111\xFAng s\u1ED1 th\u1EE9 t\u1EF1 v\xE0 s\u1ED1 l\u01B0\u1EE3ng trong khung \u0111\u1EC1.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          questionNumber: {
+            type: Type.INTEGER,
+            description: "S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi li\xEAn t\u1EE5c (v\xED d\u1EE5: 1, 2, ...)"
+          },
+          stem: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung l\u1EDDi d\u1EABn c\xE2u h\u1ECFi (KH\xD4NG vi\u1EBFt 'C\xE2u X.' ho\u1EB7c '(NB - B\xE0i Y)' \u1EDF \u0111\u1EA7u). C\xF3 th\u1EC3 ch\u1EE9a kh\u1ED1i l\u1EC7nh [SCRATCH]...[/SCRATCH] n\u1EBFu c\u1EA7n."
+          },
+          scratchCode: {
+            type: Type.STRING,
+            description: "T\xF9y ch\u1ECDn: M\xE3 l\u1EC7nh Scratch 3.0 thu\u1EA7n t\xFAy (m\u1ED7i l\u1EC7nh 1 d\xF2ng, KH\xD4NG b\u1ECDc th\u1EBB HTML) n\u1EBFu c\xE2u h\u1ECFi c\u1EA7n hi\u1EC3n th\u1ECB kh\u1ED1i l\u1EC7nh Scratch minh h\u1ECDa."
+          },
+          optionA: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung ph\u01B0\u01A1ng \xE1n A (KH\xD4NG vi\u1EBFt ch\u1EEF 'A.' \u1EDF \u0111\u1EA7u)."
+          },
+          optionB: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung ph\u01B0\u01A1ng \xE1n B (KH\xD4NG vi\u1EBFt ch\u1EEF 'B.' \u1EDF \u0111\u1EA7u)."
+          },
+          optionC: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung ph\u01B0\u01A1ng \xE1n C (KH\xD4NG vi\u1EBFt ch\u1EEF 'C.' \u1EDF \u0111\u1EA7u)."
+          },
+          optionD: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung ph\u01B0\u01A1ng \xE1n D (KH\xD4NG vi\u1EBFt ch\u1EEF 'D.' \u1EDF \u0111\u1EA7u)."
+          },
+          correctOption: {
+            type: Type.STRING,
+            enum: ["A", "B", "C", "D"],
+            description: "Ch\u1EEF c\xE1i \u0111\xE1p \xE1n \u0111\xFAng duy nh\u1EA5t: A, B, C ho\u1EB7c D."
+          }
+        },
+        required: [
+          "questionNumber",
+          "stem",
+          "optionA",
+          "optionB",
+          "optionC",
+          "optionD",
+          "correctOption"
+        ]
+      }
+    };
+    required.push("mcqQuestions");
   }
+  if (activeTypeKeys.has("type2")) {
+    properties.trueFalseQuestions = {
+      type: Type.ARRAY,
+      description: "Danh s\xE1ch c\xE2u h\u1ECFi \u0110\xFAng/Sai. M\u1ED7i c\xE2u g\u1ED3m \u0111\xFAng 4 m\u1EC7nh \u0111\u1EC1 a, b, c, d v\xE0 B\u1EAET BU\u1ED8C c\xF3 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 isTrue=true v\xE0 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 isTrue=false (t\u1EF7 l\u1EC7 2\u0110-2S, 3\u0110-1S ho\u1EB7c 1\u0110-3S; TUY\u1EC6T \u0110\u1ED0I C\u1EA4M 4 \u0110\xFAng ho\u1EB7c 4 Sai).",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          questionNumber: {
+            type: Type.INTEGER,
+            description: "S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi li\xEAn t\u1EE5c theo khung \u0111\u1EC1."
+          },
+          stem: {
+            type: Type.STRING,
+            description: "Ng\u1EEF c\u1EA3nh / l\u1EDDi d\u1EABn c\xE2u h\u1ECFi \u0110\xFAng/Sai (KH\xD4NG vi\u1EBFt 'C\xE2u X.' ho\u1EB7c '(NB - B\xE0i Y)' \u1EDF \u0111\u1EA7u)."
+          },
+          scratchCode: {
+            type: Type.STRING,
+            description: "T\xF9y ch\u1ECDn: M\xE3 l\u1EC7nh Scratch 3.0 thu\u1EA7n t\xFAy n\u1EBFu l\u1EDDi d\u1EABn c\xE2u h\u1ECFi \u0110\xFAng/Sai s\u1EED d\u1EE5ng ch\u01B0\u01A1ng tr\xECnh Scratch."
+          },
+          statements: {
+            type: Type.ARRAY,
+            description: "\u0110\xFAng 4 m\u1EC7nh \u0111\u1EC1 a, b, c, d (B\u1EAET BU\u1ED8C c\xF3 t\u1EEB 1 \u0111\u1EBFn 3 m\u1EC7nh \u0111\u1EC1 isTrue=true).",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: {
+                  type: Type.STRING,
+                  enum: ["a", "b", "c", "d"],
+                  description: "K\xFD hi\u1EC7u m\u1EC7nh \u0111\u1EC1: a, b, c ho\u1EB7c d."
+                },
+                text: {
+                  type: Type.STRING,
+                  description: "N\u1ED9i dung m\u1EC7nh \u0111\u1EC1 (KH\xD4NG vi\u1EBFt 'a)' \u1EDF \u0111\u1EA7u)."
+                },
+                isTrue: {
+                  type: Type.BOOLEAN,
+                  description: "true n\u1EBFu m\u1EC7nh \u0111\u1EC1 \u0110\xFAng, false n\u1EBFu m\u1EC7nh \u0111\u1EC1 Sai."
+                }
+              },
+              required: ["label", "text", "isTrue"]
+            }
+          }
+        },
+        required: ["questionNumber", "stem", "statements"]
+      }
+    };
+    required.push("trueFalseQuestions");
+  }
+  if (activeTypeKeys.has("type3")) {
+    properties.matchingQuestions = {
+      type: Type.ARRAY,
+      description: "Danh s\xE1ch c\xE2u h\u1ECFi Gh\xE9p n\u1ED1i. M\u1ED7i c\xE2u g\u1ED3m \u0111\xFAng 4 m\u1EE5c \u1EDF C\u1ED9t A (1..4), 4 m\u1EE5c \u1EDF C\u1ED9t B (A..D) v\xE0 \u0111\xFAng 4 c\u1EB7p gh\xE9p n\u1ED1i ch\xEDnh x\xE1c.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          questionNumber: {
+            type: Type.INTEGER,
+            description: "S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi li\xEAn t\u1EE5c theo khung \u0111\u1EC1."
+          },
+          stem: {
+            type: Type.STRING,
+            description: "L\u1EDDi d\u1EABn y\xEAu c\u1EA7u gh\xE9p n\u1ED1i (KH\xD4NG vi\u1EBFt 'C\xE2u X.' ho\u1EB7c '(NB - B\xE0i Y)' \u1EDF \u0111\u1EA7u)."
+          },
+          columnAHeader: {
+            type: Type.STRING,
+            description: "Ti\xEAu \u0111\u1EC1 C\u1ED9t A (v\xED d\u1EE5: 'C\u1ED9t A' ho\u1EB7c 'C\u1ED9t A (Kh\xE1i ni\u1EC7m)')."
+          },
+          columnBHeader: {
+            type: Type.STRING,
+            description: "Ti\xEAu \u0111\u1EC1 C\u1ED9t B (v\xED d\u1EE5: 'C\u1ED9t B' ho\u1EB7c 'C\u1ED9t B (Ch\u1EE9c n\u0103ng)')."
+          },
+          columnA: {
+            type: Type.ARRAY,
+            description: "\u0110\xFAng 4 m\u1EE5c C\u1ED9t A \u0111\xE1nh s\u1ED1 1, 2, 3, 4.",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                index: { type: Type.INTEGER, description: "S\u1ED1 th\u1EE9 t\u1EF1 1, 2, 3 ho\u1EB7c 4." },
+                text: {
+                  type: Type.STRING,
+                  description: "N\u1ED9i dung m\u1EE5c \u1EDF C\u1ED9t A (KH\xD4NG vi\u1EBFt '1.' \u1EDF \u0111\u1EA7u)."
+                }
+              },
+              required: ["index", "text"]
+            }
+          },
+          columnB: {
+            type: Type.ARRAY,
+            description: "\u0110\xFAng 4 m\u1EE5c C\u1ED9t B \u0111\xE1nh ch\u1EEF A, B, C, D (\u0111\xE3 x\xE1o tr\u1ED9n so v\u1EDBi C\u1ED9t A).",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: {
+                  type: Type.STRING,
+                  enum: ["A", "B", "C", "D"],
+                  description: "Ch\u1EEF c\xE1i A, B, C ho\u1EB7c D."
+                },
+                text: {
+                  type: Type.STRING,
+                  description: "N\u1ED9i dung m\u1EE5c \u1EDF C\u1ED9t B (KH\xD4NG vi\u1EBFt 'A.' \u1EDF \u0111\u1EA7u)."
+                }
+              },
+              required: ["label", "text"]
+            }
+          },
+          correctPairs: {
+            type: Type.ARRAY,
+            description: "\u0110\xFAng 4 c\u1EB7p gh\xE9p n\u1ED1i t\u01B0\u01A1ng \u1EE9ng 1-1 gi\u1EEFa C\u1ED9t A (1..4) v\xE0 C\u1ED9t B (A..D).",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                leftIndex: { type: Type.INTEGER, description: "S\u1ED1 th\u1EE9 t\u1EF1 b\xEAn C\u1ED9t A (1..4)." },
+                rightLabel: {
+                  type: Type.STRING,
+                  enum: ["A", "B", "C", "D"],
+                  description: "Ch\u1EEF c\xE1i \u0111\xE1p \xE1n t\u01B0\u01A1ng \u1EE9ng b\xEAn C\u1ED9t B (A..D)."
+                }
+              },
+              required: ["leftIndex", "rightLabel"]
+            }
+          }
+        },
+        required: [
+          "questionNumber",
+          "stem",
+          "columnA",
+          "columnB",
+          "correctPairs"
+        ]
+      }
+    };
+    required.push("matchingQuestions");
+  }
+  if (activeTypeKeys.has("type4")) {
+    properties.fillBlankQuestions = {
+      type: Type.ARRAY,
+      description: "Danh s\xE1ch c\xE2u h\u1ECFi \u0110i\u1EC1n khuy\u1EBFt (ch\u1EC9 sinh khi Ma tr\u1EADn/\u0110\u1EB7c t\u1EA3 c\xF3 c\xE2u \u0110i\u1EC1n khuy\u1EBFt).",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          questionNumber: {
+            type: Type.INTEGER,
+            description: "S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi li\xEAn t\u1EE5c theo khung \u0111\u1EC1."
+          },
+          stem: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung c\xE2u h\u1ECFi \u0110i\u1EC1n khuy\u1EBFt c\xF3 ch\u1ED7 tr\u1ED1ng '.............' r\xF5 r\xE0ng (KH\xD4NG vi\u1EBFt 'C\xE2u X.' \u1EDF \u0111\u1EA7u)."
+          },
+          scratchCode: {
+            type: Type.STRING,
+            description: "T\xF9y ch\u1ECDn: M\xE3 l\u1EC7nh Scratch 3.0 thu\u1EA7n t\xFAy n\u1EBFu c\u1EA7n."
+          },
+          answer: {
+            type: Type.STRING,
+            description: "T\u1EEB kh\xF3a / \u0111\xE1p \xE1n \u0111i\u1EC1n v\xE0o ch\u1ED7 tr\u1ED1ng ch\xEDnh x\xE1c."
+          }
+        },
+        required: ["questionNumber", "stem", "answer"]
+      }
+    };
+    required.push("fillBlankQuestions");
+  }
+  if (activeTypeKeys.has("essay")) {
+    properties.essayQuestions = {
+      type: Type.ARRAY,
+      description: "Danh s\xE1ch c\xE2u h\u1ECFi T\u1EF1 lu\u1EADn k\xE8m bi\u1EC3u \u0111i\u1EC3m ch\u1EA5m chi ti\u1EBFt chia \u0111\u1EBFn 0.25\u0111 ho\u1EB7c 0.5\u0111 sao cho t\u1ED5ng \u0111i\u1EC3m t\u1EEBng c\xE2u KH\u1EDAP CH\xCDNH X\xC1C \u0111i\u1EC3m \u0111\xE3 kh\xF3a trong khung \u0111\u1EC1.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          questionNumber: {
+            type: Type.INTEGER,
+            description: "S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi li\xEAn t\u1EE5c theo khung \u0111\u1EC1."
+          },
+          stem: {
+            type: Type.STRING,
+            description: "N\u1ED9i dung \u0111\u1EC1 b\xE0i c\xE2u T\u1EF1 lu\u1EADn (KH\xD4NG vi\u1EBFt 'C\xE2u X.', '(VD - B\xE0i Y)' hay '(x.x \u0111i\u1EC3m)' \u1EDF \u0111\u1EA7u v\xEC h\u1EC7 th\u1ED1ng s\u1EBD t\u1EF1 g\u1EAFn chu\u1EA9n x\xE1c)."
+          },
+          scratchCode: {
+            type: Type.STRING,
+            description: "T\xF9y ch\u1ECDn: M\xE3 l\u1EC7nh Scratch 3.0 thu\u1EA7n t\xFAy n\u1EBFu \u0111\u1EC1 b\xE0i T\u1EF1 lu\u1EADn cho s\u1EB5n \u0111o\u1EA1n l\u1EC7nh Scratch."
+          },
+          gradingRubric: {
+            type: Type.ARRAY,
+            description: "C\xE1c b\u01B0\u1EDBc/\xFD ch\u1EA5m \u0111i\u1EC3m chi ti\u1EBFt trong H\u01B0\u1EDBng d\u1EABn ch\u1EA5m T\u1EF1 lu\u1EADn (chia nh\u1ECF \u0111\u1EBFn 0.25 ho\u1EB7c 0.5 \u0111i\u1EC3m, t\u1ED5ng c\xE1c b\u01B0\u1EDBc b\u1EB1ng \u0111\xFAng \u0111i\u1EC3m c\u1EE7a c\xE2u).",
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                stepLabel: {
+                  type: Type.STRING,
+                  description: "T\xEAn \xFD ho\u1EB7c b\u01B0\u1EDBc gi\u1EA3i (v\xED d\u1EE5: '\xDD 1', 'B\u01B0\u1EDBc 1', 'a)')."
+                },
+                content: {
+                  type: Type.STRING,
+                  description: "N\u1ED9i dung \u0111\xE1p \xE1n chi ti\u1EBFt (c\xF3 th\u1EC3 ch\u1EE9a kh\u1ED1i l\u1EC7nh [SCRATCH]...[/SCRATCH] n\u1EBFu l\xE0 \u0111\xE1p \xE1n l\u1EADp tr\xECnh Scratch)."
+                },
+                points: {
+                  type: Type.NUMBER,
+                  description: "S\u1ED1 \u0111i\u1EC3m c\u1EE7a \xFD n\xE0y (v\xED d\u1EE5: 0.25, 0.5, 1.0)."
+                }
+              },
+              required: ["stepLabel", "content", "points"]
+            }
+          }
+        },
+        required: ["questionNumber", "stem", "gradingRubric"]
+      }
+    };
+    required.push("essayQuestions");
+  }
+  if (isBackupMode) {
+    properties.updatedSpecDescriptions = {
+      type: Type.ARRAY,
+      description: "T\xF9y ch\u1ECDn: Ch\u1EC9 \u0111i\u1EC1n cho nh\u1EEFng b\xE0i h\u1ECDc m\xE0 c\xE2u h\u1ECFi \u0110\u1EC1 d\u1EF1 ph\xF2ng khai th\xE1c m\u1ED9t kh\xEDa c\u1EA1nh Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t (YCC\u0110) m\u1EDBi h\u1EE3p l\u1EC7 c\u1EE7a GDPT 2018 nh\u01B0ng ch\u01B0a \u0111\u01B0\u1EE3c ghi r\xF5 trong B\u1EA3ng \u0111\u1EB7c t\u1EA3 hi\u1EC7n t\u1EA1i. H\u1EC7 th\u1ED1ng s\u1EBD t\u1EF1 \u0111\u1ED9ng gh\xE9p b\u1ED5 sung v\xE0o \xF4 'M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra, \u0111\xE1nh gi\xE1' c\u1EE7a B\u1EA3ng \u0111\u1EB7c t\u1EA3.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          lessonName: {
+            type: Type.STRING,
+            description: "T\xEAn b\xE0i h\u1ECDc t\u01B0\u01A1ng \u1EE9ng trong B\u1EA3ng \u0111\u1EB7c t\u1EA3 (kh\u1EDBp ch\xEDnh x\xE1c t\xEAn b\xE0i)."
+          },
+          bietAddition: {
+            type: Type.STRING,
+            description: "B\u1ED5 sung ng\u1EAFn g\u1ECDn YCC\u0110 m\u1EE9c Bi\u1EBFt (n\u1EBFu c\xF3 \u0111i\u1EC3m m\u1EDBi)."
+          },
+          hieuAddition: {
+            type: Type.STRING,
+            description: "B\u1ED5 sung ng\u1EAFn g\u1ECDn YCC\u0110 m\u1EE9c Hi\u1EC3u (n\u1EBFu c\xF3 \u0111i\u1EC3m m\u1EDBi)."
+          },
+          vanDungAddition: {
+            type: Type.STRING,
+            description: "B\u1ED5 sung ng\u1EAFn g\u1ECDn YCC\u0110 m\u1EE9c V\u1EADn d\u1EE5ng (n\u1EBFu c\xF3 \u0111i\u1EC3m m\u1EDBi)."
+          }
+        },
+        required: ["lessonName"]
+      }
+    };
+  }
+  return {
+    type: Type.OBJECT,
+    properties,
+    required
+  };
+}
+function validateStructuredExamJson(parsed, blueprint) {
+  const issues = [];
+  const invalidTfQuestions = [];
+  if (!parsed || typeof parsed !== "object") {
+    return {
+      valid: false,
+      invalidTfQuestions: [],
+      issues: [
+        {
+          type: blueprint.activeTypes[0]?.key || "type1",
+          message: "AI kh\xF4ng tr\u1EA3 v\u1EC1 d\u1EEF li\u1EC7u JSON h\u1EE3p l\u1EC7."
+        }
+      ]
+    };
+  }
+  for (const t of blueprint.activeTypes) {
+    const slots = blueprint.slotsByType.get(t.key) || [];
+    if (t.key === "type1") {
+      const items = Array.isArray(parsed.mcqQuestions) ? parsed.mcqQuestions : [];
+      if (items.length < slots.length) {
+        issues.push({
+          type: "type1",
+          message: `Ph\u1EA7n Tr\u1EAFc nghi\u1EC7m thi\u1EBFu c\xE2u h\u1ECFi (nh\u1EADn \u0111\u01B0\u1EE3c ${items.length}/${slots.length} c\xE2u).`
+        });
+      }
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const opt = String(q.correctOption || "").trim().toUpperCase();
+        if (!["A", "B", "C", "D"].includes(opt)) {
+          issues.push({
+            type: "type1",
+            qNum: slot.num,
+            message: `C\xE2u ${slot.num} c\xF3 \u0111\xE1p \xE1n \u0111\xFAng kh\xF4ng h\u1EE3p l\u1EC7 (${q.correctOption}).`
+          });
+        }
+        if (!q.stem?.trim() || !q.optionA?.trim() || !q.optionB?.trim() || !q.optionC?.trim() || !q.optionD?.trim()) {
+          issues.push({
+            type: "type1",
+            qNum: slot.num,
+            message: `C\xE2u ${slot.num} b\u1ECB thi\u1EBFu l\u1EDDi d\u1EABn ho\u1EB7c ph\u01B0\u01A1ng \xE1n A/B/C/D.`
+          });
+        }
+      });
+    } else if (t.key === "type2") {
+      const items = Array.isArray(parsed.trueFalseQuestions) ? parsed.trueFalseQuestions : [];
+      if (items.length < slots.length) {
+        issues.push({
+          type: "type2",
+          message: `Ph\u1EA7n \u0110\xFAng/Sai thi\u1EBFu c\xE2u h\u1ECFi (nh\u1EADn \u0111\u01B0\u1EE3c ${items.length}/${slots.length} c\xE2u).`
+        });
+      }
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const stmts = Array.isArray(q.statements) ? q.statements.slice(0, 4) : [];
+        if (stmts.length < 4) {
+          issues.push({
+            type: "type2",
+            qNum: slot.num,
+            message: `C\xE2u ${slot.num} (\u0110\xFAng/Sai) kh\xF4ng \u0111\u1EE7 4 m\u1EC7nh \u0111\u1EC1 a, b, c, d.`
+          });
+          return;
+        }
+        const dungCount = stmts.filter((s) => Boolean(s?.isTrue)).length;
+        const saiCount = stmts.length - dungCount;
+        if (dungCount === 0 || saiCount === 0) {
+          invalidTfQuestions.push({ qNum: slot.num, dungCount, saiCount });
+          issues.push({
+            type: "type2",
+            qNum: slot.num,
+            message: `C\xE2u ${slot.num} vi ph\u1EA1m t\u1EF7 l\u1EC7 \u0110\xFAng/Sai (${dungCount} \u0110\xFAng - ${saiCount} Sai).`
+          });
+        }
+      });
+    } else if (t.key === "type3") {
+      const items = Array.isArray(parsed.matchingQuestions) ? parsed.matchingQuestions : [];
+      if (items.length < slots.length) {
+        issues.push({
+          type: "type3",
+          message: `Ph\u1EA7n Gh\xE9p n\u1ED1i thi\u1EBFu c\xE2u h\u1ECFi (nh\u1EADn \u0111\u01B0\u1EE3c ${items.length}/${slots.length} c\xE2u).`
+        });
+      }
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const colA = Array.isArray(q.columnA) ? q.columnA : [];
+        const colB = Array.isArray(q.columnB) ? q.columnB : [];
+        if (colA.length < 4 || colB.length < 4) {
+          issues.push({
+            type: "type3",
+            qNum: slot.num,
+            message: `C\xE2u ${slot.num} (Gh\xE9p n\u1ED1i) c\u1EA7n \u0111\u1EE7 4 m\u1EE5c \u1EDF C\u1ED9t A v\xE0 4 m\u1EE5c \u1EDF C\u1ED9t B.`
+          });
+        }
+      });
+    } else if (t.key === "type4") {
+      const items = Array.isArray(parsed.fillBlankQuestions) ? parsed.fillBlankQuestions : [];
+      if (items.length < slots.length) {
+        issues.push({
+          type: "type4",
+          message: `Ph\u1EA7n \u0110i\u1EC1n khuy\u1EBFt thi\u1EBFu c\xE2u h\u1ECFi (nh\u1EADn \u0111\u01B0\u1EE3c ${items.length}/${slots.length} c\xE2u).`
+        });
+      }
+    } else if (t.key === "essay") {
+      const items = Array.isArray(parsed.essayQuestions) ? parsed.essayQuestions : [];
+      if (items.length < slots.length) {
+        issues.push({
+          type: "essay",
+          message: `Ph\u1EA7n T\u1EF1 lu\u1EADn thi\u1EBFu c\xE2u h\u1ECFi (nh\u1EADn \u0111\u01B0\u1EE3c ${items.length}/${slots.length} c\xE2u).`
+        });
+      }
+    }
+  }
+  return {
+    valid: issues.length === 0,
+    invalidTfQuestions,
+    issues
+  };
+}
+function escapeHtmlBasic(str) {
+  return (str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function formatScratchTagBlock(rawScratch) {
+  const cleaned = (rawScratch || "").replace(/^\s*\[SCRATCH\]\s*/i, "").replace(/\s*\[\/SCRATCH\]\s*$/i, "").replace(/\r\n/g, "\n").trim();
+  if (!cleaned) return "";
+  return `[SCRATCH]
+${escapeHtmlBasic(cleaned)}
+[/SCRATCH]`;
+}
+function formatSafeRichText(raw) {
+  if (!raw) return "";
+  const input = sanitizeVietnameseText(String(raw).replace(/\r\n/g, "\n"), { trim: true });
+  if (!input) return "";
+  const scratchPlaceholders = [];
+  const withScratchTokens = input.replace(
+    /\[SCRATCH\]([\s\S]*?)\[\/SCRATCH\]/gi,
+    (_m, inner) => {
+      const idx = scratchPlaceholders.length;
+      scratchPlaceholders.push(formatScratchTagBlock(inner));
+      return `@@SCRATCH_TOKEN_${idx}@@`;
+    }
+  );
+  const safeTagPlaceholders = [];
+  const withSafeTags = withScratchTokens.replace(
+    /<(\/?)(b|strong|i|em|u|sub|sup|code|br)\s*\/?>/gi,
+    (_m, slash, tagName) => {
+      const idx = safeTagPlaceholders.length;
+      const lower = tagName.toLowerCase();
+      safeTagPlaceholders.push(
+        lower === "br" ? "<br>" : `<${slash ? "/" : ""}${lower}>`
+      );
+      return `@@SAFE_TAG_${idx}@@`;
+    }
+  );
+  let escaped = escapeHtmlBasic(withSafeTags);
+  escaped = escaped.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+  escaped = escaped.replace(/\n/g, "<br>");
+  escaped = escaped.replace(/@@SAFE_TAG_(\d+)@@/g, (_m, i) => {
+    return safeTagPlaceholders[parseInt(i, 10)] || "";
+  });
+  escaped = escaped.replace(/@@SCRATCH_TOKEN_(\d+)@@/g, (_m, i) => {
+    return scratchPlaceholders[parseInt(i, 10)] || "";
+  });
+  return escaped;
+}
+function stripLeadingQuestionPrefix(stem) {
+  return (stem || "").trim().replace(
+    /^(?:<b>|<strong>)?\s*Câu\s*\d+\s*\*?\s*[\.\:\-–]?\s*(?:<\/b>|<\/strong>)?\s*/i,
+    ""
+  ).replace(
+    /^\(\s*(?:NB|TH|VD|VDC|Nhận\s*biết|Thông\s*hiểu|Vận\s*dụng(?:\s*cao)?|Biết|Hiểu)(?:\s*[-–—:,]\s*[^()]{1,80})?\s*\)\s*/i,
+    ""
+  ).replace(/^\(\s*\d+(?:[.,]\d+)?\s*(?:điểm|đ)\s*\)\s*/i, "").trim();
+}
+function stripLeadingOptionPrefix(text, expectedLetter) {
+  const cleaned = (text || "").trim();
+  if (expectedLetter) {
+    const re = new RegExp(
+      `^(?:<b>|<strong>)?\\s*${expectedLetter}\\s*[\\.\\)\\:]\\s*(?:<\\/b>|<\\/strong>)?\\s*`,
+      "i"
+    );
+    return cleaned.replace(re, "").trim();
+  }
+  return cleaned.replace(/^(?:<b>|<strong>)?\s*[A-D]\s*[\.\)\:]\s*(?:<\/b>|<\/strong>)?\s*/i, "").trim();
+}
+function stripLeadingSubPrefix(text) {
+  return (text || "").trim().replace(/^(?:<b>|<strong>)?\s*[a-d]\s*[\)\.\:]\s*(?:<\/b>|<\/strong>)?\s*/i, "").trim();
+}
+function stripLeadingIndexPrefix(text) {
+  return (text || "").trim().replace(/^(?:<b>|<strong>)?\s*\d+\s*[\.\)\:\-–]\s*(?:<\/b>|<\/strong>)?\s*/i, "").trim();
+}
+function shortenLessonTag(lessonName) {
+  const clean = (lessonName || "").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const baiMatch = clean.match(/^(Bài\s+\d+[a-z]?)/i);
+  if (baiMatch) return baiMatch[1];
+  const cdMatch = clean.match(/^(Chủ\s*đề\s+\d+[a-z]?)/i);
+  if (cdMatch) return cdMatch[1];
+  return clean.length > 35 ? clean.slice(0, 35).trim() : clean;
+}
+function formatQuestionMetaTag(slot) {
+  const shortLesson = shortenLessonTag(slot.lessonName);
+  return shortLesson ? `(${slot.levelCode} - ${shortLesson})` : `(${slot.levelCode})`;
+}
+function formatScoreVi(score) {
+  const rounded = Math.round(score * 100) / 100;
+  if (Number.isInteger(rounded)) return `${rounded}.0`;
+  return String(rounded);
+}
+var OPTION_LOCK_REGEX = /cả\s*[abc]|tất\s*cả|phương\s*án\s*trên|đáp\s*án\s*trên|ý\s*trên|câu\s*trên|không\s*có\s*(?:phương\s*án|đáp\s*án)|hai\s*(?:phương\s*án|đáp\s*án)|[ab]\s*và\s*[bc]/i;
+function balanceMcqOptions(items) {
+  const n = items.length;
+  if (n < 4) return;
+  const baseTarget = Math.floor(n / 4);
+  const rem = n % 4;
+  const targetCounts = [0, 1, 2, 3].map((i) => baseTarget + (i < rem ? 1 : 0));
+  const isLocked = items.map(
+    (item) => item.options.some((opt) => OPTION_LOCK_REGEX.test(opt))
+  );
+  const assigned = items.map(
+    (item, idx) => isLocked[idx] ? item.correctIdx : null
+  );
+  const remaining = [...targetCounts];
+  assigned.forEach((v) => {
+    if (v !== null && remaining[v] > 0) remaining[v]--;
+  });
+  const pool = [];
+  for (let l = 0; l < 4; l++) {
+    for (let k = 0; k < remaining[l]; k++) pool.push(l);
+  }
+  while (pool.length < assigned.filter((x) => x === null).length) {
+    pool.push(pool.length % 4);
+  }
+  let seed = n * 2654435761;
+  for (const item of items) {
+    for (let i = 0; i < Math.min(20, item.stem.length); i++) {
+      seed = seed * 31 + item.stem.charCodeAt(i) >>> 0;
+    }
+  }
+  const nextRand = () => {
+    seed = seed * 1664525 + 1013904223 >>> 0;
+    return seed / 4294967295;
+  };
   for (let i = pool.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(nextRand() * (i + 1));
     [pool[i], pool[j]] = [pool[j], pool[i]];
   }
-  if (n >= 4) {
-    for (let pass = 0; pass < 3; pass++) {
-      for (let i = 2; i < pool.length; i++) {
-        if (pool[i] === pool[i - 1] && pool[i] === pool[i - 2]) {
-          const swapIdx = pool.findIndex(
-            (ch, idx) => ch !== pool[i] && idx !== i && (idx === 0 || pool[idx - 1] !== pool[i]) && (idx === pool.length - 1 || pool[idx + 1] !== pool[i])
-          );
-          if (swapIdx !== -1) {
-            [pool[i], pool[swapIdx]] = [pool[swapIdx], pool[i]];
-          }
-        }
-      }
+  for (let i = 0; i < n; i++) {
+    if (assigned[i] !== null) continue;
+    let pickIdx = 0;
+    if (i >= 2 && assigned[i - 1] !== null && assigned[i - 1] === assigned[i - 2]) {
+      const alt = pool.findIndex((v) => v !== assigned[i - 1]);
+      if (alt !== -1) pickIdx = alt;
     }
+    const chosen = pool.splice(pickIdx, 1)[0] ?? i % 4;
+    assigned[i] = chosen;
   }
-  return pool;
+  for (let i = 0; i < n; i++) {
+    if (isLocked[i]) continue;
+    const desired = assigned[i];
+    if (desired === null || desired === items[i].correctIdx) continue;
+    const cur = items[i].correctIdx;
+    const tmp = items[i].options[cur];
+    items[i].options[cur] = items[i].options[desired];
+    items[i].options[desired] = tmp;
+    items[i].correctIdx = desired;
+  }
 }
-function isOrderSensitiveMcq(options) {
-  const joined = Object.values(options).join(" ").toLowerCase();
-  return /cả\s*(a|b|c|2|hai|3|ba|4|bốn|phương án|đáp án)/i.test(joined) || /tất cả\s*(các|đều|đáp án|phương án|ý trên)/i.test(joined) || /a\s*(,|và)\s*b/i.test(joined) || /b\s*(,|và)\s*c/i.test(joined) || /a\s*(,|và)\s*c/i.test(joined) || /không có đáp án nào/i.test(joined) || /câu [a-d] đúng/i.test(joined);
-}
-function normalizeExamHeaderHtml($, examType) {
-  const headerTable = $("table.header-table").first();
-  if (headerTable.length === 0) return;
-  const firstRow = headerTable.find("tr").first();
-  const tds = firstRow.children("td, th");
-  if (tds.length < 2) return;
-  const leftTd = $(tds[0]);
-  const rightTd = $(tds[1]);
-  const leftText = leftTd.text();
-  if (/\.{3,}/.test(leftText) || /TRƯỜNG|Họ và tên/i.test(leftText)) {
-    const schoolMatch = leftText.match(/TRƯỜNG\s+([^\n\rL]+)/i);
-    const rawSchool = schoolMatch ? schoolMatch[1].replace(/\.+/g, "").trim() : "";
-    const schoolValue = rawSchool && !/^THCS$/i.test(rawSchool) && !/^THPT$/i.test(rawSchool) ? "" : "";
-    const leftHtml = `
-      <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TR\u01AF\u1EDCNG THCS</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">${schoolValue || "&nbsp;"}</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">L\u1EDBp:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">H\u1ECD v\xE0 t\xEAn:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0; text-align:left !important;">&nbsp;</td>
-        </tr>
-      </table>`;
-    leftTd.html(leftHtml);
-    leftTd.attr("style", "width:45%; border:none !important; padding:2px 10px 2px 0; vertical-align:top;");
+function normalizeEssayRubricPoints(rubric, lockedScore) {
+  const safeSteps = Array.isArray(rubric) && rubric.length > 0 ? rubric.map((r, idx) => ({
+    stepLabel: (r?.stepLabel || `\xDD ${idx + 1}`).trim(),
+    content: (r?.content || "").trim(),
+    points: typeof r?.points === "number" && Number.isFinite(r.points) && r.points > 0 ? Math.round(r.points * 100) / 100 : 0.25
+  })) : [
+    {
+      stepLabel: "\u0110\xE1p \xE1n chu\u1EA9n",
+      content: "H\u1ECDc sinh tr\xECnh b\xE0y \u0111\u1EA7y \u0111\u1EE7, ch\xEDnh x\xE1c theo y\xEAu c\u1EA7u \u0111\u1EC1 b\xE0i.",
+      points: lockedScore
+    }
+  ];
+  const currentSum = Math.round(safeSteps.reduce((acc, s) => acc + s.points, 0) * 100) / 100;
+  if (Math.abs(currentSum - lockedScore) < 5e-3) {
+    return safeSteps;
   }
-  let rightHtml = rightTd.html() || "";
-  if (/\.{3,}/.test(rightHtml)) {
-    const label = examType ? examType.toUpperCase() : "\u0110\u1ECANH K\u1EF2";
-    rightHtml = rightHtml.replace(/BÀI KIỂM TRA\s*\.{3,}/gi, `B\xC0I KI\u1EC2M TRA ${label}`);
-    rightHtml = rightHtml.replace(/\.{4,}/g, label);
-    rightTd.html(rightHtml);
-  }
-  rightTd.attr("style", "width:55%; border:none !important; padding:2px 0 2px 10px; vertical-align:top; text-align:center !important;");
-}
-function rebalancePart1McqHtml($, expectedPart1Count) {
-  if (expectedPart1Count <= 0) return;
-  const fullHtml = $.html();
-  const keyMarkerIdx = fullHtml.search(/HƯỚNG DẪN CHẤM/i);
-  if (keyMarkerIdx === -1) return;
-  const allTables = $("table").toArray();
-  let answerKeyTable = null;
-  const answerLettersByQ = /* @__PURE__ */ new Map();
-  const answerCellsByQ = /* @__PURE__ */ new Map();
-  for (const tbl of allTables) {
-    const tblHtml = $.html(tbl);
-    const tblIdx = fullHtml.indexOf(tblHtml);
-    if (tblIdx === -1 || tblIdx < keyMarkerIdx) continue;
-    const rows = $(tbl).find("tr").toArray();
-    let matchedInThisTable = false;
-    for (let r = 0; r < rows.length - 1; r++) {
-      const topCells = $(rows[r]).children("td, th").toArray();
-      const botCells = $(rows[r + 1]).children("td, th").toArray();
-      if (topCells.length !== botCells.length || topCells.length < 2) continue;
-      let pairMatches = 0;
-      for (let c = 0; c < topCells.length; c++) {
-        const qTxt = $(topCells[c]).text().trim().replace(/^(?:Câu|C)\s*/i, "");
-        const aTxt = $(botCells[c]).text().trim().toUpperCase();
-        if (/^\d+$/.test(qTxt) && /^[A-D]$/.test(aTxt)) {
-          const qNum = parseInt(qTxt, 10);
-          if (qNum >= 1 && qNum <= expectedPart1Count + 2) {
-            answerLettersByQ.set(qNum, aTxt);
-            answerCellsByQ.set(qNum, botCells[c]);
-            pairMatches++;
-          }
-        }
+  const quarterUnits = Math.max(safeSteps.length, Math.round(lockedScore * 4));
+  const rawUnits = safeSteps.map(
+    (s) => currentSum > 0 ? s.points / currentSum * quarterUnits : quarterUnits / safeSteps.length
+  );
+  const floored = rawUnits.map((u) => Math.max(1, Math.floor(u)));
+  let assignedUnits = floored.reduce((a, b) => a + b, 0);
+  if (Math.round(lockedScore * 4) < safeSteps.length) {
+    let running = 0;
+    return safeSteps.map((s, idx) => {
+      if (idx === safeSteps.length - 1) {
+        return {
+          ...s,
+          points: Math.max(0.05, Math.round((lockedScore - running) * 100) / 100)
+        };
       }
-      if (pairMatches >= 2) {
-        matchedInThisTable = true;
-      }
-    }
-    if (matchedInThisTable) {
-      answerKeyTable = tbl;
-    }
-  }
-  if (!answerKeyTable || answerLettersByQ.size === 0) return;
-  const qNums = Array.from(answerLettersByQ.keys()).filter((n) => n >= 1 && n <= expectedPart1Count).sort((a, b) => a - b);
-  if (qNums.length < 4) return;
-  const targetPool = generateBalancedLetters(qNums.length);
-  const bodyChildren = $("body").children().toArray();
-  const rootNodes = bodyChildren.length > 0 ? bodyChildren : $.root().children().toArray();
-  const blockNodes = [];
-  let reachedKey = false;
-  const walk = (el) => {
-    if (reachedKey) return;
-    const tag = el.tagName?.toLowerCase();
-    if (!tag) return;
-    const text = $(el).text().trim();
-    if (/^HƯỚNG DẪN CHẤM/i.test(text) && ["h1", "h2", "h3", "h4", "p", "div"].includes(tag)) {
-      reachedKey = true;
-      return;
-    }
-    if (tag === "p" || tag === "li") {
-      blockNodes.push(el);
-      return;
-    }
-    const children = $(el).children().toArray();
-    if (tag === "div" && children.length === 0) {
-      blockNodes.push(el);
-      return;
-    }
-    if (tag === "div" && /^(?:Câu|C)\s*\d+/i.test(text) && !$(el).find("div, p, table").length) {
-      blockNodes.push(el);
-      return;
-    }
-    for (const ch of children) {
-      walk(ch);
-      if (reachedKey) break;
-    }
-  };
-  rootNodes.forEach(walk);
-  let currentQ = null;
-  const optionNodesByQ = /* @__PURE__ */ new Map();
-  for (const node of blockNodes) {
-    const txt = $(node).text().replace(/\u00a0/g, " ").trim();
-    const qMatch = txt.match(/^(?:Câu|C)\s*(\d+)(?:\s*[\.\:\(]|\s*$)/i);
-    if (qMatch) {
-      const qn = parseInt(qMatch[1], 10);
-      currentQ = qn <= expectedPart1Count ? qn : null;
-      continue;
-    }
-    if (currentQ !== null && currentQ <= expectedPart1Count) {
-      const singleOpt = txt.match(/^([A-D])\s*[\.\)]\s+([\s\S]+)$/);
-      if (singleOpt) {
-        const letter = singleOpt[1];
-        const strippedScratch = singleOpt[2].replace(
-          /\[SCRATCH\][\s\S]*?\[\/SCRATCH\]/gi,
-          " "
-        );
-        const hasOtherInline = /\s+[B-D]\s*[\.\)]\s+/.test(strippedScratch);
-        if (!hasOtherInline) {
-          const map = optionNodesByQ.get(currentQ) || {};
-          if (!map[letter]) {
-            map[letter] = node;
-            optionNodesByQ.set(currentQ, map);
-          }
-        }
-      }
-    }
-  }
-  const extractOptionBodyHtml = (el, letter) => {
-    const rawHtml = ($(el).html() || "").trim();
-    const cleaned = rawHtml.replace(
-      new RegExp(`^(?:<(?:b|strong|span)[^>]*>\\s*)*${letter}\\s*[\\.\\)]\\s*(?:<\\/(?:b|strong|span)>\\s*)*`, "i"),
-      ""
-    );
-    return cleaned.trim();
-  };
-  qNums.forEach((qNum, idx) => {
-    const currentAns = answerLettersByQ.get(qNum);
-    const targetAns = targetPool[idx];
-    const optMap = optionNodesByQ.get(qNum);
-    if (!currentAns || !targetAns || !optMap) return;
-    if (!optMap.A || !optMap.B || !optMap.C || !optMap.D) return;
-    if (currentAns === targetAns) return;
-    const optionTexts = {
-      A: $(optMap.A).text(),
-      B: $(optMap.B).text(),
-      C: $(optMap.C).text(),
-      D: $(optMap.D).text()
-    };
-    if (isOrderSensitiveMcq(optionTexts)) {
-      return;
-    }
-    const bodies = {
-      A: extractOptionBodyHtml(optMap.A, "A"),
-      B: extractOptionBodyHtml(optMap.B, "B"),
-      C: extractOptionBodyHtml(optMap.C, "C"),
-      D: extractOptionBodyHtml(optMap.D, "D")
-    };
-    const others = ["A", "B", "C", "D"].filter(
-      (l) => l !== currentAns && l !== targetAns
-    );
-    const newBodies = { ...bodies };
-    newBodies[targetAns] = bodies[currentAns];
-    newBodies[currentAns] = bodies[targetAns];
-    if (others.length === 2 && Math.random() > 0.5) {
-      newBodies[others[0]] = bodies[others[1]];
-      newBodies[others[1]] = bodies[others[0]];
-    }
-    ["A", "B", "C", "D"].forEach((letter) => {
-      $(optMap[letter]).html(`<b>${letter}.</b> ${newBodies[letter]}`);
+      const p = currentSum > 0 ? Math.round(s.points / currentSum * lockedScore * 100) / 100 : Math.round(lockedScore / safeSteps.length * 100) / 100;
+      running = Math.round((running + p) * 100) / 100;
+      return { ...s, points: p };
     });
-    const keyCell = answerCellsByQ.get(qNum);
-    if (keyCell) {
-      $(keyCell).text(targetAns);
+  }
+  const targetUnits = Math.round(lockedScore * 4);
+  const remainders = rawUnits.map((u, idx) => ({ idx, rem: u - floored[idx] })).sort((a, b) => b.rem - a.rem);
+  while (assignedUnits < targetUnits) {
+    for (const r of remainders) {
+      if (assignedUnits >= targetUnits) break;
+      floored[r.idx] += 1;
+      assignedUnits += 1;
     }
-  });
+  }
+  while (assignedUnits > targetUnits) {
+    const rev = [...remainders].reverse();
+    let changed = false;
+    for (const r of rev) {
+      if (assignedUnits <= targetUnits) break;
+      if (floored[r.idx] > 1) {
+        floored[r.idx] -= 1;
+        assignedUnits -= 1;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return safeSteps.map((s, idx) => ({
+    ...s,
+    points: Math.round(floored[idx] / 4 * 100) / 100
+  }));
 }
-function syncExamLevelTagsAndStudentGrid($, manifest, data) {
-  const warnings = [];
-  if (manifest.length === 0) return warnings;
-  const manifestByNum = /* @__PURE__ */ new Map();
-  manifest.forEach((m) => manifestByNum.set(m.num, m));
-  const type1Count = data.questionConfig.type1.biet + data.questionConfig.type1.hieu + data.questionConfig.type1.van_dung;
-  if (type1Count > 0 && data.examFormat !== "omr-sheet") {
-    const tables = $("table").toArray();
-    for (const tbl of tables) {
-      const $tbl = $(tbl);
-      const rows = $tbl.find("tr").toArray();
-      if (rows.length !== 2) continue;
-      const r0Text = $(rows[0]).text();
-      const r1Text = $(rows[1]).text();
-      if (/câu/i.test(r0Text) && /đáp án/i.test(r1Text)) {
-        const currentCols = $(rows[0]).children("td, th").length - 1;
-        if (currentCols > 0 && currentCols !== type1Count) {
-          const headers = Array.from(
-            { length: type1Count },
-            (_, i) => `<th style="border:1px solid black; padding:4px; text-align:center;">${i + 1}</th>`
-          ).join("");
-          const blanks = Array.from(
-            { length: type1Count },
-            () => `<td style="border:1px solid black; padding:8px; text-align:center;">&nbsp;</td>`
-          ).join("");
-          $tbl.html(
-            `<tbody><tr><th style="border:1px solid black; padding:4px; text-align:center;">C\xE2u</th>${headers}</tr><tr><td style="border:1px solid black; padding:8px; text-align:center; font-weight:bold;">\u0110\xE1p \xE1n</td>${blanks}</tr></tbody>`
+function buildMcqHorizontalGridTableHtml(entries, isKeyTable) {
+  const MAX_COLS = 10;
+  const rowsHtml = [];
+  for (let i = 0; i < entries.length; i += MAX_COLS) {
+    const chunk = entries.slice(i, i + MAX_COLS);
+    const padCount = entries.length > MAX_COLS && chunk.length < MAX_COLS ? MAX_COLS - chunk.length : 0;
+    const headerCells = chunk.map(
+      (e) => `<th style="border:1px solid #000000; padding:4px 2px; text-align:center; font-weight:bold;">${e.qNum}</th>`
+    ).join("");
+    const padHeaderCells = Array.from(
+      { length: padCount },
+      () => `<th style="border:1px solid #000000; padding:4px 2px; text-align:center;">&nbsp;</th>`
+    ).join("");
+    const valueCells = chunk.map(
+      (e) => `<td style="border:1px solid #000000; padding:4px 2px; text-align:center;${isKeyTable ? " font-weight:bold;" : ""}">${e.answerText || "&nbsp;"}</td>`
+    ).join("");
+    const padValueCells = Array.from(
+      { length: padCount },
+      () => `<td style="border:1px solid #000000; padding:4px 2px; text-align:center;">&nbsp;</td>`
+    ).join("");
+    rowsHtml.push(
+      `<tr><th style="border:1px solid #000000; padding:4px 6px; text-align:center; font-weight:bold; white-space:nowrap; width:1%; min-width:72px;">C\xE2u</th>${headerCells}${padHeaderCells}</tr>`
+    );
+    rowsHtml.push(
+      `<tr><td style="border:1px solid #000000; padding:4px 6px; text-align:center; font-weight:bold; white-space:nowrap; width:1%; min-width:72px;">\u0110\xE1p \xE1n</td>${valueCells}${padValueCells}</tr>`
+    );
+  }
+  return `<table${isKeyTable ? "" : ' class="student-answer-grid"'} border="1" cellspacing="0" cellpadding="4" style="width:100%; border-collapse:collapse; border:1px solid #000000; margin:6pt 0 10pt 0; table-layout:auto;"><tbody>${rowsHtml.join("")}</tbody></table>`;
+}
+function buildRangeText(slots) {
+  if (slots.length === 0) return "";
+  const first = slots[0].num;
+  const last = slots[slots.length - 1].num;
+  return first === last ? `C\xE2u ${first}` : `t\u1EEB c\xE2u ${first} \u0111\u1EBFn c\xE2u ${last}`;
+}
+function renderHeaderHtml(data) {
+  const isOmrSheet = data.examFormat === "omr-sheet";
+  const schoolPrefix = escapeHtmlBasic(getSchoolLevelPrefix(data.grade));
+  const examTitleLabel = escapeHtmlBasic(formatExamTitleHeading(data.examType));
+  const subjectGradeLine = escapeHtmlBasic(
+    formatSubjectGradeLine(data.subject, data.grade)
+  );
+  const duration = Number(data.duration) || 45;
+  const examCode = (data.examCode || "").trim();
+  if (isOmrSheet) {
+    const codeBoxCell = examCode ? `<td class="omr-exam-code-cell" style="width:22%; border:1.5px solid #000000 !important; text-align:center !important; vertical-align:middle !important; padding:6px 10px !important; font-weight:bold !important;">M\xE3 \u0111\u1EC1: ${escapeHtmlBasic(examCode)}</td>` : "";
+    return `
+<div class="exam-header-block" style="text-align: center;">
+  <table class="omr-header-table header-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:4px;">
+    <tbody>
+      <tr>
+        <td style="width:45%; border:none !important; text-align:center !important; vertical-align:top; padding:2px;">
+          <b>${schoolPrefix} ........................</b><br>
+          <i>N\u0103m h\u1ECDc 20.... - 20....</i>
+        </td>
+        <td style="width:55%; border:none !important; text-align:center !important; vertical-align:top; padding:2px;">
+          <b>${examTitleLabel}</b><br>
+          <b>${subjectGradeLine}</b><br>
+          <i>Th\u1EDDi gian l\xE0m b\xE0i: ${duration} ph\xFAt (kh\xF4ng k\u1EC3 th\u1EDDi gian ph\xE1t \u0111\u1EC1)</i>
+        </td>
+      </tr>
+    </tbody>
+  </table>
+  <table class="omr-candidate-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-top:6px; margin-bottom:8px;">
+    <tbody>
+      <tr>
+        <td style="border:none !important; text-align:left !important; vertical-align:middle; padding:4px 2px;">
+          <b>H\u1ECD v\xE0 t\xEAn th\xED sinh:</b> ................................................... &nbsp;&nbsp; <b>S\u1ED1 b\xE1o danh:</b> ......................
+        </td>
+        ${codeBoxCell}
+      </tr>
+    </tbody>
+  </table>
+  <h2 style="text-align: center; font-weight: bold; margin: 10px 0 8px 0; text-transform: uppercase;"><b>\u0110\u1EC0 B\xC0I</b></h2>
+</div>`;
+  }
+  return `
+<div class="exam-header-block" style="text-align: center;">
+  <table class="header-table" border="0" cellpadding="0" cellspacing="0" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:6px;">
+    <tbody>
+      <tr>
+        <td style="width:45%; border:none !important; vertical-align:top; padding:2px 8px 2px 0; text-align:left !important;">
+          <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse; margin-bottom:0;">
+            <tbody>
+              <tr>
+                <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">${schoolPrefix}</td>
+                <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000000 !important; padding:2px 0;">&nbsp;</td>
+              </tr>
+              <tr>
+                <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">L\u1EDBp:</td>
+                <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000000 !important; padding:2px 0;">&nbsp;</td>
+              </tr>
+              <tr>
+                <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">H\u1ECD v\xE0 t\xEAn:</td>
+                <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000000 !important; padding:2px 0;">&nbsp;</td>
+              </tr>
+            </tbody>
+          </table>
+        </td>
+        <td style="width:55%; border:none !important; text-align:center !important; vertical-align:top; padding:2px;">
+          <b>${examTitleLabel}</b><br>
+          <b>${subjectGradeLine}</b><br>
+          <i>Th\u1EDDi gian l\xE0m b\xE0i: ${duration} ph\xFAt</i>${examCode ? `<br><span class="direct-exam-code" style="display:inline-block; margin-top:3px; padding:1px 8px; border:1px solid #000000; font-weight:bold;">M\xE3 \u0111\u1EC1: ${escapeHtmlBasic(examCode)}</span>` : ""}
+        </td>
+      </tr>
+    </tbody>
+  </table>
+  <table border="1" cellspacing="0" cellpadding="5" style="width:100%; border-collapse:collapse; border:1px solid #000000; margin:6px 0 10px 0;">
+    <tbody>
+      <tr>
+        <td style="width:30%; height:72px; border:1px solid #000000; padding:5px; text-align:center !important; vertical-align:top;"><b>\u0110i\u1EC3m</b></td>
+        <td style="width:70%; height:72px; border:1px solid #000000; padding:5px; text-align:left !important; vertical-align:top;"><b>L\u1EDDi nh\u1EADn x\xE9t c\u1EE7a th\u1EA7y (c\xF4) gi\xE1o:</b></td>
+      </tr>
+    </tbody>
+  </table>
+  <h2 style="text-align: center; font-weight: bold; margin: 12px 0 8px 0; text-transform: uppercase;"><b>\u0110\u1EC0 B\xC0I</b></h2>
+</div>`;
+}
+function appendScratchIfNeeded(stemHtml, scratchCode) {
+  const sc = (scratchCode || "").trim();
+  if (!sc) return stemHtml;
+  if (/\[SCRATCH\]/i.test(stemHtml)) return stemHtml;
+  return `${stemHtml}<p style="margin:4pt 0;">${formatScratchTagBlock(sc)}</p>`;
+}
+function renderExamFromJson(parsed, blueprint, data) {
+  const isOmrSheet = data.examFormat === "omr-sheet";
+  const examPartsHtml = [];
+  const keyPartsHtml = [];
+  for (const typeInfo of blueprint.activeTypes) {
+    const slots = blueprint.slotsByType.get(typeInfo.key) || [];
+    if (slots.length === 0) continue;
+    const rangeTxt = buildRangeText(slots);
+    if (typeInfo.key === "type1") {
+      const rawMcqs = Array.isArray(parsed.mcqQuestions) ? parsed.mcqQuestions : [];
+      const normalizedMcqs = slots.map((slot, idx) => {
+        const raw = rawMcqs[idx] || {};
+        const letter = String(raw.correctOption || "A").trim().toUpperCase();
+        const correctIdx = Math.max(0, ["A", "B", "C", "D"].indexOf(letter));
+        return {
+          slot,
+          stem: stripLeadingQuestionPrefix(raw.stem || ""),
+          scratchCode: (raw.scratchCode || "").trim(),
+          options: [
+            stripLeadingOptionPrefix(raw.optionA || "", "A"),
+            stripLeadingOptionPrefix(raw.optionB || "", "B"),
+            stripLeadingOptionPrefix(raw.optionC || "", "C"),
+            stripLeadingOptionPrefix(raw.optionD || "", "D")
+          ],
+          correctIdx
+        };
+      });
+      balanceMcqOptions(normalizedMcqs);
+      const totalPts = formatScoreVi(slots.reduce((s, x) => s + x.score, 0));
+      const sectionBlocks = [];
+      sectionBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. TR\u1EAEC NGHI\u1EC6M NHI\u1EC0U L\u1EF0A CH\u1ECCN (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      sectionBlocks.push(
+        `<p style="margin:0 0 6pt 0;"><i>Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}. M\u1ED7i c\xE2u h\u1ECFi th\xED sinh ch\u1EC9 ch\u1ECDn m\u1ED9t ph\u01B0\u01A1ng \xE1n.</i></p>`
+      );
+      if (!isOmrSheet) {
+        sectionBlocks.push(
+          buildMcqHorizontalGridTableHtml(
+            normalizedMcqs.map((m) => ({ qNum: m.slot.num, answerText: "" })),
+            false
+          )
+        );
+      }
+      const LETTERS = ["A", "B", "C", "D"];
+      for (const item of normalizedMcqs) {
+        const metaTag = formatQuestionMetaTag(item.slot);
+        const stemParagraph = `<p style="margin:6pt 0 2pt 0;"><b>C\xE2u ${item.slot.num}.</b> ${escapeHtmlBasic(metaTag)} ${formatSafeRichText(item.stem)}</p>`;
+        sectionBlocks.push(appendScratchIfNeeded(stemParagraph, item.scratchCode));
+        LETTERS.forEach((ltr, oi) => {
+          sectionBlocks.push(
+            `<p style="margin:1pt 0 1pt 14pt;"><b>${ltr}.</b> ${formatSafeRichText(item.options[oi])}</p>`
+          );
+        });
+      }
+      examPartsHtml.push(sectionBlocks.join("\n"));
+      const keyBlocks = [];
+      keyBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. TR\u1EAEC NGHI\u1EC6M NHI\u1EC0U L\u1EF0A CH\u1ECCN (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      keyBlocks.push(
+        `<p style="margin:0 0 4pt 0;"><i>M\u1ED7i c\xE2u tr\u1EA3 l\u1EDDi \u0111\xFAng \u0111\u01B0\u1EE3c 0.25 \u0111i\u1EC3m.</i></p>`
+      );
+      keyBlocks.push(
+        buildMcqHorizontalGridTableHtml(
+          normalizedMcqs.map((m) => ({
+            qNum: m.slot.num,
+            answerText: LETTERS[m.correctIdx] || "A"
+          })),
+          true
+        )
+      );
+      keyPartsHtml.push(keyBlocks.join("\n"));
+    } else if (typeInfo.key === "type2") {
+      const rawTfs = Array.isArray(parsed.trueFalseQuestions) ? parsed.trueFalseQuestions : [];
+      const totalPts = formatScoreVi(slots.reduce((s, x) => s + x.score, 0));
+      const tfLabels = ["a", "b", "c", "d"];
+      const sectionBlocks = [];
+      sectionBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. \u0110\xDANG/SAI (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      sectionBlocks.push(
+        `<p style="margin:0 0 6pt 0;"><i>${isOmrSheet ? `Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}. Trong m\u1ED7i \xFD a), b), c), d) \u1EDF m\u1ED7i c\xE2u, th\xED sinh ch\u1ECDn \u0110\xFAng ho\u1EB7c Sai v\xE0 t\xF4 v\xE0o Phi\u1EBFu tr\u1EA3 l\u1EDDi tr\u1EAFc nghi\u1EC7m.` : `Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}. Trong m\u1ED7i \xFD a), b), c), d) \u1EDF m\u1ED7i c\xE2u, th\xED sinh \u0111\xE1nh d\u1EA5u X v\xE0o c\u1ED9t \u0110\xFAng (\u0110) ho\u1EB7c Sai (S).`}</i></p>`
+      );
+      const keyBlocks = [];
+      keyBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. \u0110\xDANG/SAI (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      keyBlocks.push(
+        `<p style="margin:0 0 4pt 0;"><i>\u0110i\u1EC3m t\u1ED1i \u0111a c\u1EE7a 01 c\xE2u h\u1ECFi l\xE0 1.0 \u0111i\u1EC3m (\u0111\xFAng 1 \xFD: 0.1\u0111; \u0111\xFAng 2 \xFD: 0.25\u0111; \u0111\xFAng 3 \xFD: 0.5\u0111; \u0111\xFAng 4 \xFD: 1.0\u0111).</i></p>`
+      );
+      slots.forEach((slot, idx) => {
+        const raw = rawTfs[idx] || {};
+        const metaTag = formatQuestionMetaTag(slot);
+        const stemClean = stripLeadingQuestionPrefix(raw.stem || "");
+        const stemParagraph = `<p style="margin:6pt 0 3pt 0;"><b>C\xE2u ${slot.num}.</b> ${escapeHtmlBasic(metaTag)} ${formatSafeRichText(stemClean)}</p>`;
+        sectionBlocks.push(appendScratchIfNeeded(stemParagraph, raw.scratchCode));
+        const stmts = tfLabels.map((lbl, si) => {
+          const found = (Array.isArray(raw.statements) ? raw.statements.find(
+            (s) => String(s?.label || "").trim().toLowerCase() === lbl
+          ) : void 0) || raw.statements?.[si];
+          return {
+            label: lbl,
+            text: stripLeadingSubPrefix(found?.text || ""),
+            isTrue: Boolean(found?.isTrue)
+          };
+        });
+        if (isOmrSheet) {
+          const itemPs = stmts.map(
+            (st) => `<p class="omr-tf-item" style="margin:2pt 0 2pt 16pt; text-align:justify;"><b>${st.label})</b> ${formatSafeRichText(st.text)}</p>`
+          ).join("\n");
+          sectionBlocks.push(`<div class="omr-tf-list" style="margin:2pt 0 6pt 0;">
+${itemPs}
+</div>`);
+        } else {
+          const rows = stmts.map(
+            (st) => `<tr>
+                <td style="width:78%; border:1px solid #000000; padding:5px; text-align:justify;"><b>${st.label})</b> ${formatSafeRichText(st.text)}</td>
+                <td style="width:11%; border:1px solid #000000; padding:5px; text-align:center;">&nbsp;</td>
+                <td style="width:11%; border:1px solid #000000; padding:5px; text-align:center;">&nbsp;</td>
+              </tr>`
+          ).join("\n");
+          sectionBlocks.push(
+            `<table border="1" cellspacing="0" cellpadding="5" style="width:100%; border-collapse:collapse; border:1px solid #000000; margin:4pt 0 8pt 0;">
+              <thead>
+                <tr>
+                  <th style="width:78%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">L\u1EC7nh h\u1ECFi</th>
+                  <th style="width:11%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">\u0110</th>
+                  <th style="width:11%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">S</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>`
           );
         }
-        break;
-      }
-    }
-  }
-  const foundQuestionNums = /* @__PURE__ */ new Set();
-  let reachedKey = false;
-  const nodesToCheck = $("p, div, h3, h4, li").toArray();
-  for (const el of nodesToCheck) {
-    if (reachedKey) break;
-    const $el = $(el);
-    if (el.tagName.toLowerCase() === "div" && $el.children("p, div").length > 0) {
-      continue;
-    }
-    const text = $el.text().trim();
-    if (/^HƯỚNG DẪN CHẤM/i.test(text)) {
-      reachedKey = true;
-      break;
-    }
-    const qMatch = text.match(/^(?:Câu|C)\s*(\d+)(?:\s*[\.\:\(]|\s*$)/i);
-    if (!qMatch) continue;
-    const qNum = parseInt(qMatch[1], 10);
-    foundQuestionNums.add(qNum);
-    const specEntry = manifestByNum.get(qNum);
-    if (!specEntry) continue;
-    const lessonShortMatch = specEntry.lessonName.match(/(Bài\s*\d+[a-z]?|Chủ đề\s*\d+[a-z]?)/i);
-    const shortLesson = lessonShortMatch ? lessonShortMatch[1] : specEntry.lessonName.slice(0, 35);
-    const html = $el.html() || "";
-    const tagRegex = /\(\s*(NB|TH|VD|VDC)(?:\s*[-–]\s*([^)]+))?\s*\)/i;
-    if (tagRegex.test(html)) {
-      const updated = html.replace(tagRegex, (_m, _lvl, existingLesson) => {
-        const cleanLesson = shortLesson || (existingLesson ? existingLesson.trim() : "");
-        return cleanLesson ? `(${specEntry.levelCode} - ${cleanLesson})` : `(${specEntry.levelCode})`;
+        keyBlocks.push(`<p style="margin:6pt 0 2pt 0;"><b>C\xE2u ${slot.num}:</b></p>`);
+        const keyRows = stmts.map(
+          (st) => `<tr>
+              <td style="width:50%; border:1px solid #000000; padding:4px; text-align:center;"><b>${st.label})</b></td>
+              <td style="width:25%; border:1px solid #000000; padding:4px; text-align:center; font-weight:bold;">${st.isTrue ? "X" : "&nbsp;"}</td>
+              <td style="width:25%; border:1px solid #000000; padding:4px; text-align:center; font-weight:bold;">${!st.isTrue ? "X" : "&nbsp;"}</td>
+            </tr>`
+        ).join("\n");
+        keyBlocks.push(
+          `<table border="1" cellspacing="0" cellpadding="4" style="width:60%; border-collapse:collapse; border:1px solid #000000; margin:2pt 0 8pt 0;">
+            <thead>
+              <tr>
+                <th style="width:50%; border:1px solid #000000; padding:4px; text-align:center; font-weight:bold;">Ph\u01B0\u01A1ng \xE1n</th>
+                <th style="width:25%; border:1px solid #000000; padding:4px; text-align:center; font-weight:bold;">\u0110\xFAng</th>
+                <th style="width:25%; border:1px solid #000000; padding:4px; text-align:center; font-weight:bold;">Sai</th>
+              </tr>
+            </thead>
+            <tbody>${keyRows}</tbody>
+          </table>`
+        );
       });
-      $el.html(updated);
-    }
-  }
-  if (foundQuestionNums.size > 0 && foundQuestionNums.size !== manifest.length) {
-    warnings.push(
-      `S\u1ED1 l\u01B0\u1EE3ng c\xE2u h\u1ECFi nh\u1EADn di\u1EC7n \u0111\u01B0\u1EE3c trong \u0111\u1EC1 (${foundQuestionNums.size}) kh\xE1c v\u1EDBi Ma tr\u1EADn (${manifest.length}).`
-    );
-  }
-  return warnings;
-}
-function normalizeExamSectionRomanNumerals($, config) {
-  const activeTypes = getActiveQuestionTypes(config);
-  if (activeTypes.length === 0) return;
-  const activeByKey = /* @__PURE__ */ new Map();
-  activeTypes.forEach((t) => activeByKey.set(t.key, t));
-  const candidates = $("h1, h2, h3, h4, p, div, strong, b, span").toArray();
-  for (const el of candidates) {
-    const $el = $(el);
-    const tag = el.tagName?.toLowerCase();
-    if ((tag === "div" || tag === "p") && $el.children("h1, h2, h3, h4, p, div, table").length > 0) {
-      continue;
-    }
-    const txt = $el.text().replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
-    if (!txt || txt.length > 160) continue;
-    const secMatch = txt.match(/^(PHẦN|Phần)\s+([IVX]+)\b([\s\.\:\-–]+)?(.*)$/i);
-    if (!secMatch) continue;
-    const restText = secMatch[4] || "";
-    const inferredType = inferQuestionTypeFromLabel(restText || txt);
-    if (!inferredType) continue;
-    const activeInfo = activeByKey.get(inferredType);
-    if (!activeInfo) {
-      if (tag !== "strong" && tag !== "b" && tag !== "span") {
-        let nextEl = $el.next();
-        let hasBody = false;
-        while (nextEl.length > 0) {
-          const nTxt = nextEl.text().trim();
-          if (/^(PHẦN|Phần|HƯỚNG DẪN CHẤM)/i.test(nTxt)) break;
-          if (/^(?:Câu|C)\s*\d+/i.test(nTxt) || nextEl.is("table") || nextEl.find("table").length > 0) {
-            hasBody = true;
-            break;
+      examPartsHtml.push(sectionBlocks.join("\n"));
+      keyPartsHtml.push(keyBlocks.join("\n"));
+    } else if (typeInfo.key === "type3") {
+      const rawMatches = Array.isArray(parsed.matchingQuestions) ? parsed.matchingQuestions : [];
+      const totalPts = formatScoreVi(slots.reduce((s, x) => s + x.score, 0));
+      const sectionBlocks = [];
+      sectionBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. GH\xC9P N\u1ED0I (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      sectionBlocks.push(
+        `<p style="margin:0 0 6pt 0;"><i>Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}. Gh\xE9p m\u1ED7i n\u1ED9i dung \u1EDF C\u1ED9t A v\u1EDBi m\u1ED9t n\u1ED9i dung t\u01B0\u01A1ng \u1EE9ng \u1EDF C\u1ED9t B.</i></p>`
+      );
+      const keyBlocks = [];
+      keyBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. GH\xC9P N\u1ED0I (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      keyBlocks.push(
+        `<p style="margin:0 0 4pt 0;"><i>M\u1ED7i c\u1EB7p gh\xE9p \u0111\xFAng \u0111\u01B0\u1EE3c 0.25 \u0111i\u1EC3m (\u0111\xFAng c\u1EA3 4 c\u1EB7p \u0111\u01B0\u1EE3c 1.0 \u0111i\u1EC3m).</i></p>`
+      );
+      const LETTERS = ["A", "B", "C", "D"];
+      slots.forEach((slot, idx) => {
+        const raw = rawMatches[idx] || {};
+        const metaTag = formatQuestionMetaTag(slot);
+        const stemClean = stripLeadingQuestionPrefix(raw.stem || "");
+        sectionBlocks.push(
+          `<p style="margin:6pt 0 3pt 0;"><b>C\xE2u ${slot.num}.</b> ${escapeHtmlBasic(metaTag)} ${formatSafeRichText(stemClean)}</p>`
+        );
+        const colAHeader = escapeHtmlBasic(
+          sanitizeVietnameseText(raw.columnAHeader || "C\u1ED9t A", { trim: true })
+        );
+        const colBHeader = escapeHtmlBasic(
+          sanitizeVietnameseText(raw.columnBHeader || "C\u1ED9t B", { trim: true })
+        );
+        const colA = [1, 2, 3, 4].map((numIdx, i) => {
+          const found = (Array.isArray(raw.columnA) ? raw.columnA.find((c) => Number(c?.index) === numIdx) : void 0) || raw.columnA?.[i];
+          return {
+            index: numIdx,
+            text: stripLeadingIndexPrefix(found?.text || "")
+          };
+        });
+        const rawColB = LETTERS.map((ltr, i) => {
+          const found = (Array.isArray(raw.columnB) ? raw.columnB.find(
+            (c) => String(c?.label || "").trim().toUpperCase() === ltr
+          ) : void 0) || raw.columnB?.[i];
+          return {
+            label: ltr,
+            text: stripLeadingOptionPrefix(found?.text || "", ltr)
+          };
+        });
+        const rawPairMap = /* @__PURE__ */ new Map();
+        const usedRight = /* @__PURE__ */ new Set();
+        if (Array.isArray(raw.correctPairs)) {
+          for (const p of raw.correctPairs) {
+            const left = Number(p?.leftIndex);
+            const right = String(p?.rightLabel || "").trim().toUpperCase();
+            if (left >= 1 && left <= 4 && LETTERS.includes(right) && !rawPairMap.has(left) && !usedRight.has(right)) {
+              rawPairMap.set(left, right);
+              usedRight.add(right);
+            }
           }
-          nextEl = nextEl.next();
         }
-        if (!hasBody) {
-          $el.remove();
+        const unusedRight = LETTERS.filter((l) => !usedRight.has(l));
+        for (const left of [1, 2, 3, 4]) {
+          if (!rawPairMap.has(left)) {
+            rawPairMap.set(left, unusedRight.shift() || LETTERS[left - 1]);
+          }
         }
-      }
-      continue;
-    }
-    if (secMatch[2].toUpperCase() === activeInfo.roman) continue;
-    const rawHtml = $el.html() || "";
-    const updatedHtml = rawHtml.replace(
-      /(PHẦN|Phần)(\s+)[IVX]+\b/i,
-      (_m, word, ws) => `${word}${ws}${activeInfo.roman}`
-    );
-    if (updatedHtml !== rawHtml) {
-      $el.html(updatedHtml);
+        const targetColBIdxForRow = [0, 1, 2, 3].map((ri) => {
+          const ltr = rawPairMap.get(ri + 1) || LETTERS[ri];
+          return Math.max(0, LETTERS.indexOf(ltr));
+        });
+        const allPerms4 = [];
+        const genPerms4 = (cur, usedMask) => {
+          if (cur.length === 4) {
+            allPerms4.push(cur);
+            return;
+          }
+          for (let v = 0; v < 4; v++) {
+            if (!(usedMask & 1 << v)) {
+              genPerms4([...cur, v], usedMask | 1 << v);
+            }
+          }
+        };
+        genPerms4([], 0);
+        const zeroMatchPerms = allPerms4.filter(
+          (p) => p.every((oldBIdx, rowIdx) => oldBIdx !== targetColBIdxForRow[rowIdx])
+        );
+        const validPerms = zeroMatchPerms.length > 0 ? zeroMatchPerms : allPerms4.filter(
+          (p) => p.reduce(
+            (cnt, oldBIdx, rowIdx) => cnt + (oldBIdx === targetColBIdxForRow[rowIdx] ? 1 : 0),
+            0
+          ) <= 1
+        );
+        let mSeed = slot.num * 2654435761 + stemClean.length * 97;
+        for (let ci = 0; ci < Math.min(16, stemClean.length); ci++) {
+          mSeed = mSeed * 31 + stemClean.charCodeAt(ci) >>> 0;
+        }
+        const chosenPerm = validPerms[mSeed % validPerms.length] || [1, 2, 3, 0];
+        const colB = [0, 1, 2, 3].map((ri) => ({
+          label: LETTERS[ri],
+          text: rawColB[chosenPerm[ri]]?.text || ""
+        }));
+        const pairMap = /* @__PURE__ */ new Map();
+        for (let ri = 0; ri < 4; ri++) {
+          const oldBIdx = targetColBIdxForRow[ri];
+          const newPos = chosenPerm.indexOf(oldBIdx);
+          pairMap.set(ri + 1, LETTERS[newPos >= 0 ? newPos : ri]);
+        }
+        const bodyRows = [0, 1, 2, 3].map((ri) => {
+          const a = colA[ri];
+          const b = colB[ri];
+          return `<tr>
+              <td style="width:50%; border:1px solid #000000; padding:5px; vertical-align:top; text-align:justify;"><b>${a.index}.</b> ${formatSafeRichText(a.text)}</td>
+              <td style="width:50%; border:1px solid #000000; padding:5px; vertical-align:top; text-align:justify;"><b>${b.label}.</b> ${formatSafeRichText(b.text)}</td>
+            </tr>`;
+        }).join("\n");
+        sectionBlocks.push(
+          `<table class="omr-matching-table" border="1" cellspacing="0" cellpadding="5" style="width:100%; border-collapse:collapse; border:1px solid #000000; table-layout:fixed; margin:4pt 0 8pt 0;">
+            <colgroup>
+              <col style="width:50%;" />
+              <col style="width:50%;" />
+            </colgroup>
+            <thead>
+              <tr>
+                <th style="width:50%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">${colAHeader}</th>
+                <th style="width:50%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">${colBHeader}</th>
+              </tr>
+            </thead>
+            <tbody>${bodyRows}</tbody>
+          </table>`
+        );
+        const pairLine = [1, 2, 3, 4].map((left) => `${left} - ${pairMap.get(left)}`).join("; ");
+        keyBlocks.push(
+          `<p style="margin:3pt 0;"><b>C\xE2u ${slot.num}:</b> ${pairLine}</p>`
+        );
+      });
+      examPartsHtml.push(sectionBlocks.join("\n"));
+      keyPartsHtml.push(keyBlocks.join("\n"));
+    } else if (typeInfo.key === "type4") {
+      const rawFbs = Array.isArray(parsed.fillBlankQuestions) ? parsed.fillBlankQuestions : [];
+      const totalPts = formatScoreVi(slots.reduce((s, x) => s + x.score, 0));
+      const sectionBlocks = [];
+      sectionBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. \u0110I\u1EC0N KHUY\u1EBET (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      sectionBlocks.push(
+        `<p style="margin:0 0 6pt 0;"><i>Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}. \u0110i\u1EC1n t\u1EEB ho\u1EB7c c\u1EE5m t\u1EEB th\xEDch h\u1EE3p v\xE0o ch\u1ED7 tr\u1ED1ng.</i></p>`
+      );
+      const keyBlocks = [];
+      keyBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. \u0110I\u1EC0N KHUY\u1EBET (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      slots.forEach((slot, idx) => {
+        const raw = rawFbs[idx] || {};
+        const metaTag = formatQuestionMetaTag(slot);
+        const stemClean = stripLeadingQuestionPrefix(raw.stem || "");
+        const stemParagraph = `<p style="margin:6pt 0 3pt 0;"><b>C\xE2u ${slot.num}.</b> ${escapeHtmlBasic(metaTag)} ${formatSafeRichText(stemClean)}</p>`;
+        sectionBlocks.push(appendScratchIfNeeded(stemParagraph, raw.scratchCode));
+        keyBlocks.push(
+          `<p style="margin:3pt 0;"><b>C\xE2u ${slot.num}:</b> ${formatSafeRichText(raw.answer || "")} (${formatScoreVi(slot.score)} \u0111i\u1EC3m)</p>`
+        );
+      });
+      examPartsHtml.push(sectionBlocks.join("\n"));
+      keyPartsHtml.push(keyBlocks.join("\n"));
+    } else if (typeInfo.key === "essay") {
+      const rawEssays = Array.isArray(parsed.essayQuestions) ? parsed.essayQuestions : [];
+      const totalPts = formatScoreVi(slots.reduce((s, x) => s + x.score, 0));
+      const sectionBlocks = [];
+      sectionBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. T\u1EF0 LU\u1EACN (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      sectionBlocks.push(
+        `<p style="margin:0 0 6pt 0;"><i>Th\xED sinh tr\u1EA3 l\u1EDDi ${rangeTxt}.</i></p>`
+      );
+      const keyBlocks = [];
+      keyBlocks.push(
+        `<p style="margin:10pt 0 4pt 0;"><b>${typeInfo.phanLabel}. T\u1EF0 LU\u1EACN (${totalPts} \u0111i\u1EC3m)</b></p>`
+      );
+      slots.forEach((slot, idx) => {
+        const raw = rawEssays[idx] || {};
+        const metaTag = formatQuestionMetaTag(slot);
+        const lockedPtsStr = formatScoreVi(slot.score);
+        const stemClean = stripLeadingQuestionPrefix(raw.stem || "");
+        const stemParagraph = `<p style="margin:6pt 0 4pt 0;"><b>C\xE2u ${slot.num}.</b> ${escapeHtmlBasic(metaTag)} <b>(${lockedPtsStr} \u0111i\u1EC3m)</b> ${formatSafeRichText(stemClean)}</p>`;
+        sectionBlocks.push(appendScratchIfNeeded(stemParagraph, raw.scratchCode));
+        const normalizedRubric = normalizeEssayRubricPoints(
+          raw.gradingRubric || [],
+          slot.score
+        );
+        keyBlocks.push(
+          `<p style="margin:6pt 0 3pt 0;"><b>C\xE2u ${slot.num} (${lockedPtsStr} \u0111i\u1EC3m):</b></p>`
+        );
+        const rubricRows = normalizedRubric.map(
+          (step) => `<tr>
+              <td style="width:18%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">${escapeHtmlBasic(sanitizeVietnameseText(step.stepLabel, { trim: true }))}</td>
+              <td style="width:68%; border:1px solid #000000; padding:5px; text-align:justify;">${formatSafeRichText(step.content)}</td>
+              <td style="width:14%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">${formatScoreVi(step.points)}</td>
+            </tr>`
+        ).join("\n");
+        keyBlocks.push(
+          `<table border="1" cellspacing="0" cellpadding="5" style="width:100%; border-collapse:collapse; border:1px solid #000000; margin:2pt 0 10pt 0;">
+            <thead>
+              <tr>
+                <th style="width:18%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">\xDD/B\u01B0\u1EDBc gi\u1EA3i</th>
+                <th style="width:68%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">N\u1ED9i dung tr\u1EA3 l\u1EDDi chi ti\u1EBFt</th>
+                <th style="width:14%; border:1px solid #000000; padding:5px; text-align:center; font-weight:bold;">\u0110i\u1EC3m</th>
+              </tr>
+            </thead>
+            <tbody>${rubricRows}</tbody>
+          </table>`
+        );
+      });
+      examPartsHtml.push(sectionBlocks.join("\n"));
+      keyPartsHtml.push(keyBlocks.join("\n"));
     }
   }
+  const grandTotalPts = formatScoreVi(
+    blueprint.allSlots.reduce((sum, s) => sum + s.score, 0)
+  );
+  return sanitizeVietnameseHtml(`<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<style>
+  body { font-family: 'Times New Roman', serif; font-size: 14pt; line-height: 1.15; color: #000000; }
+  p { text-align: justify; margin-top: 0pt; margin-bottom: 4pt; line-height: 1.15; }
+  .exam-header-block, .exam-header-block p, .exam-header-block td, .exam-header-block th { text-align: center !important; }
+  .header-table td:not(.omr-exam-code-cell), .header-table p, .header-fill-table td, .omr-header-table td, .omr-candidate-table td:not(.omr-exam-code-cell) { border: none !important; padding: 2px; text-align: left !important; vertical-align: top; }
+  .omr-exam-code-cell { border: 1.5px solid #000000 !important; text-align: center !important; padding: 6px 10px !important; font-weight: bold !important; }
+  .header-dotted-cell { border: none !important; border-bottom: 1pt dotted #000000 !important; }
+  h1, h2, h3, h4, .exam-title { text-align: center !important; font-weight: bold !important; margin: 12px 0 8px 0; text-transform: uppercase; }
+  table { width: 100%; border-collapse: collapse !important; margin-bottom: 10px; border: 1px solid #000000 !important; margin-left: auto; margin-right: auto; }
+  td, th { border: 1px solid #000000 !important; padding: 5px; vertical-align: top; text-align: justify; }
+  thead th, thead td { text-align: center !important; vertical-align: middle !important; font-weight: bold; }
+</style>
+</head>
+<body>
+${renderHeaderHtml(data)}
+${examPartsHtml.join("\n")}
+<p style="text-align:center; font-style:italic; margin:12pt 0 16pt 0;">----- H\u1EBET -----</p>
+<h2 style="text-align: center; font-weight: bold; margin: 16px 0 8px 0; text-transform: uppercase;">H\u01AF\u1EDANG D\u1EAAN CH\u1EA4M V\xC0 THANG \u0110I\u1EC2M</h2>
+${keyPartsHtml.join("\n")}
+<p style="text-align:right; font-weight:bold; margin-top:8pt;">T\u1ED5ng \u0111i\u1EC3m to\xE0n b\xE0i: ${grandTotalPts} \u0111i\u1EC3m</p>
+</body>
+</html>`);
 }
-function postProcessExamHtml(examHtml, specsHtml, data) {
-  const $ = cheerio.load(examHtml || "");
-  const type1Count = (data.questionConfig?.type1?.biet || 0) + (data.questionConfig?.type1?.hieu || 0) + (data.questionConfig?.type1?.van_dung || 0);
-  if (data.examFormat !== "omr-sheet") {
-    normalizeExamHeaderHtml($, data.examType);
+var VI_STOP_WORDS = /* @__PURE__ */ new Set([
+  "c\xE2u",
+  "h\u1ECFi",
+  "h\xE3y",
+  "em",
+  "cho",
+  "bi\u1EBFt",
+  "sau",
+  "\u0111\xE2y",
+  "n\xE0o",
+  "l\xE0",
+  "c\u1EE7a",
+  "v\xE0",
+  "c\xE1c",
+  "trong",
+  "m\u1ED9t",
+  "nh\u1EEFng",
+  "\u0111\u01B0\u1EE3c",
+  "v\u1EDBi",
+  "khi",
+  "\u0111\u1EC3",
+  "c\xF3",
+  "kh\xF4ng",
+  "ph\u01B0\u01A1ng",
+  "\xE1n",
+  "\u0111\xE1p",
+  "ch\u1ECDn",
+  "\u0111\xFAng",
+  "sai",
+  "v\xE0o",
+  "t\u1EEB",
+  "\u0111\u1EBFn",
+  "theo",
+  "tr\xEAn",
+  "d\u01B0\u1EDBi",
+  "nh\u01B0",
+  "v\u1EC1",
+  "t\u1EA1i",
+  "b\u1EB1ng",
+  "n\u1EBFu",
+  "th\xEC",
+  "ho\u1EB7c",
+  "hay",
+  "c\xF2n",
+  "nh\u01B0ng",
+  "m\xE0",
+  "\u0111\xE3",
+  "\u0111ang",
+  "s\u1EBD",
+  "r\u1EA5t",
+  "h\u01A1n",
+  "nh\u1EA5t",
+  "n\xE0y",
+  "\u0111\xF3",
+  "kia",
+  "g\xEC",
+  "sao",
+  "nhi\u1EC1u",
+  "\xEDt",
+  "c\u1ED9t",
+  "l\u1EC7nh",
+  "b\xE0i",
+  "\u0111i\u1EC3m",
+  "nb",
+  "th",
+  "vd",
+  "vdc",
+  "m\u1EC7nh",
+  "\u0111\u1EC1",
+  "gh\xE9p",
+  "n\u1ED1i",
+  "t\u01B0\u01A1ng",
+  "\u1EE9ng",
+  "tr\u1EA3",
+  "l\u1EDDi",
+  "vi\u1EBFt",
+  "ch\u01B0\u01A1ng",
+  "tr\xECnh",
+  "scratch",
+  "ph\u1EA7n",
+  "d\u1EA1ng",
+  "th\u1EF1c",
+  "hi\u1EC7n",
+  "s\u1EED",
+  "d\u1EE5ng",
+  "d\xF9ng",
+  "gi\xE1",
+  "tr\u1ECB",
+  "k\u1EBFt",
+  "qu\u1EA3"
+]);
+function normalizeTextToContentTokens(raw) {
+  const cleaned = (raw || "").toLowerCase().replace(/\[\/?scratch\]/gi, " ").replace(/\b(?:câu|bài)\s*\d+\b/gi, " ").replace(/\(\s*(?:nb|th|vd|vdc)[^)]*\)/gi, " ").replace(/\(\s*\d+(?:[.,]\d+)?\s*(?:điểm|đ)\s*\)/gi, " ").replace(/[^a-zà-ỹ0-9\s]/gi, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  return cleaned.split(" ").filter((w) => w.length >= 2 && !VI_STOP_WORDS.has(w));
+}
+function computeTextSimilarityScore(textA, textB) {
+  const tokensA = normalizeTextToContentTokens(textA);
+  const tokensB = normalizeTextToContentTokens(textB);
+  if (tokensA.length === 0 || tokensB.length === 0) return 0;
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  let intersectWords = 0;
+  for (const w of setA) {
+    if (setB.has(w)) intersectWords++;
   }
-  rebalancePart1McqHtml($, type1Count);
-  normalizeExamSectionRomanNumerals($, data.questionConfig);
-  const manifest = extractSpecsManifest(specsHtml, data);
-  const warnings = syncExamLevelTagsAndStudentGrid($, manifest, data);
+  const unionWords = setA.size + setB.size - intersectWords;
+  const jaccard = unionWords > 0 ? intersectWords / unionWords : 0;
+  const bigramsA = /* @__PURE__ */ new Set();
+  for (let i = 0; i + 1 < tokensA.length; i++) {
+    bigramsA.add(`${tokensA[i]} ${tokensA[i + 1]}`);
+  }
+  const bigramsB = /* @__PURE__ */ new Set();
+  for (let i = 0; i + 1 < tokensB.length; i++) {
+    bigramsB.add(`${tokensB[i]} ${tokensB[i + 1]}`);
+  }
+  let intersectBi = 0;
+  for (const bg of bigramsA) {
+    if (bigramsB.has(bg)) intersectBi++;
+  }
+  const diceBigram = bigramsA.size + bigramsB.size > 0 ? 2 * intersectBi / (bigramsA.size + bigramsB.size) : 0;
+  const minSetSize = Math.min(setA.size, setB.size);
+  const overlapCoeff = minSetSize >= 5 ? intersectWords / minSetSize : jaccard;
+  return Math.max(
+    jaccard,
+    diceBigram,
+    0.5 * jaccard + 0.5 * overlapCoeff
+  );
+}
+function validateBackupExamDistinctness(parsed, blueprint, officialExamHtml) {
+  if (!parsed || !officialExamHtml?.trim()) {
+    return {
+      passed: true,
+      totalChecked: 0,
+      distinctCount: 0,
+      distinctPercent: 100,
+      meets70PercentRule: true,
+      allEssaysDistinct: true,
+      overlappingQuestions: [],
+      overlappingEssays: []
+    };
+  }
+  const official = extractOfficialQuestionsStructured(officialExamHtml);
+  if (official.allQuestions.length === 0) {
+    return {
+      passed: true,
+      totalChecked: 0,
+      distinctCount: 0,
+      distinctPercent: 100,
+      meets70PercentRule: true,
+      allEssaysDistinct: true,
+      overlappingQuestions: [],
+      overlappingEssays: []
+    };
+  }
+  const officialEssays = official.essayQuestions.length > 0 ? official.essayQuestions : official.allQuestions;
+  const overlappingQuestions = [];
+  const overlappingEssays = [];
+  let totalChecked = 0;
+  const checkAgainstOfficial = (backupQNum, type, backupFullText, backupStemOnly) => {
+    totalChecked++;
+    const threshold = type === "essay" ? 0.3 : type === "type1" ? 0.45 : 0.42;
+    const pool = type === "essay" ? officialEssays : official.allQuestions;
+    let bestSim = 0;
+    let bestMatch = pool[0];
+    for (const off of pool) {
+      const simFull = computeTextSimilarityScore(backupFullText, off.fullText);
+      const simStem = backupStemOnly && backupStemOnly.length >= 15 ? computeTextSimilarityScore(backupStemOnly, off.fullText) : 0;
+      const sim = Math.max(simFull, simStem);
+      if (sim > bestSim) {
+        bestSim = sim;
+        bestMatch = off;
+      }
+    }
+    if (bestMatch && bestSim >= threshold) {
+      const item = {
+        backupQNum,
+        type,
+        matchedOfficialQNum: bestMatch.qNum,
+        similarity: Math.round(bestSim * 100) / 100,
+        backupPreview: backupFullText.replace(/\s+/g, " ").slice(0, 140),
+        officialPreview: bestMatch.fullText.replace(/\s+/g, " ").slice(0, 140)
+      };
+      overlappingQuestions.push(item);
+      if (type === "essay") {
+        overlappingEssays.push(item);
+      }
+    }
+  };
+  for (const typeInfo of blueprint.activeTypes) {
+    const slots = blueprint.slotsByType.get(typeInfo.key) || [];
+    if (typeInfo.key === "type1") {
+      const items = Array.isArray(parsed.mcqQuestions) ? parsed.mcqQuestions : [];
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const full = [
+          q.stem,
+          q.scratchCode || "",
+          q.optionA,
+          q.optionB,
+          q.optionC,
+          q.optionD
+        ].join(" ");
+        checkAgainstOfficial(
+          slot.num,
+          "type1",
+          full,
+          `${q.stem || ""} ${q.scratchCode || ""}`.trim()
+        );
+      });
+    } else if (typeInfo.key === "type2") {
+      const items = Array.isArray(parsed.trueFalseQuestions) ? parsed.trueFalseQuestions : [];
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const full = [
+          q.stem,
+          q.scratchCode || "",
+          ...Array.isArray(q.statements) ? q.statements.map((s) => s.text) : []
+        ].join(" ");
+        checkAgainstOfficial(slot.num, "type2", full);
+      });
+    } else if (typeInfo.key === "type3") {
+      const items = Array.isArray(parsed.matchingQuestions) ? parsed.matchingQuestions : [];
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        const full = [
+          q.stem,
+          ...Array.isArray(q.columnA) ? q.columnA.map((c) => c.text) : [],
+          ...Array.isArray(q.columnB) ? q.columnB.map((c) => c.text) : []
+        ].join(" ");
+        checkAgainstOfficial(slot.num, "type3", full);
+      });
+    } else if (typeInfo.key === "type4") {
+      const items = Array.isArray(parsed.fillBlankQuestions) ? parsed.fillBlankQuestions : [];
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        checkAgainstOfficial(
+          slot.num,
+          "type4",
+          `${q.stem || ""} ${q.scratchCode || ""} ${q.answer || ""}`
+        );
+      });
+    } else if (typeInfo.key === "essay") {
+      const items = Array.isArray(parsed.essayQuestions) ? parsed.essayQuestions : [];
+      slots.forEach((slot, idx) => {
+        const q = items[idx];
+        if (!q) return;
+        checkAgainstOfficial(
+          slot.num,
+          "essay",
+          `${q.stem || ""} ${q.scratchCode || ""}`.trim()
+        );
+      });
+    }
+  }
+  const distinctCount = Math.max(0, totalChecked - overlappingQuestions.length);
+  const distinctPercent = totalChecked > 0 ? Math.round(distinctCount / totalChecked * 100) : 100;
+  const meets70PercentRule = distinctPercent >= 70;
+  const allEssaysDistinct = overlappingEssays.length === 0;
   return {
-    html: $.html(),
-    warnings
+    passed: meets70PercentRule && allEssaysDistinct,
+    totalChecked,
+    distinctCount,
+    distinctPercent,
+    meets70PercentRule,
+    allEssaysDistinct,
+    overlappingQuestions,
+    overlappingEssays
   };
 }
 
 // server/gemini.ts
-var FLASH_PRIMARY_CHAIN = [
-  "gemini-2.5-flash",
-  "gemini-4-hydrogen",
-  "gemini-flash-latest",
-  "gemini-3.5-flash",
-  "gemini-3.1-flash-lite"
-];
-var PRO_PRIMARY_CHAIN = [
-  "gemini-2.5-pro",
-  "gemini-3.1-pro-preview",
-  "gemini-4-neon"
-];
-var FLASH_FALLBACK_CHAIN = [
-  "gemini-2.5-flash",
-  "gemini-4-hydrogen",
-  "gemini-3.5-flash",
-  "gemini-3.1-flash-lite",
-  "gemini-flash-latest"
-];
+var STATIC_FLASH_FALLBACK = ["gemini-4-hydrogen", "gemini-3.8-flash"];
+var STATIC_FLASH_LITE_FALLBACK = ["gemini-3.5-flash-lite"];
+var STATIC_PRO_FALLBACK = ["gemini-4-neon"];
+var MODEL_CACHE_TTL_MS = 15 * 60 * 1e3;
 var cachedAi = null;
-function getAI() {
+var cachedModelCatalog = null;
+function getRequiredApiKey() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     const err = new Error(
@@ -1781,9 +3642,14 @@ function getAI() {
     err.statusCode = 500;
     throw err;
   }
+  return apiKey;
+}
+function getAI() {
+  const apiKey = getRequiredApiKey();
   if (!cachedAi) {
     cachedAi = new GoogleGenAI({
       apiKey,
+      apiVersion: "v1beta",
       httpOptions: {
         headers: {
           "User-Agent": "aistudio-build"
@@ -1792,6 +3658,101 @@ function getAI() {
     });
   }
   return cachedAi;
+}
+function isDeprecatedOrNonTextModel(id) {
+  const lower = id.toLowerCase();
+  if (lower.endsWith("-latest") || lower.includes("gemini-1.") || lower.includes("gemini-2.") || lower.includes("gemini-3.1") || lower.includes("gemini-3-flash") || lower.includes("gemini-3-pro") || lower === "gemini-pro" || lower.startsWith("gemini-pro-") || lower.includes("gemma") || lower.includes("nano-banana") || lower.includes("customtools") || lower.includes("deep-research") || lower.includes("embedding") || lower.includes("tts") || lower.includes("image") || lower.includes("imagen") || lower.includes("veo") || lower.includes("omni") || lower.includes("genie") || lower.includes("lyria") || lower.includes("transcribe") || lower.includes("live") || lower.includes("robotics") || lower.includes("computer-use")) {
+    return true;
+  }
+  return false;
+}
+function rankByPreference(models, priorityOrder) {
+  const unique = Array.from(new Set(models));
+  return unique.sort((a, b) => {
+    const idxA = priorityOrder.indexOf(a);
+    const idxB = priorityOrder.indexOf(b);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+async function getValidModels(forceRefresh = false) {
+  const apiKey = getRequiredApiKey();
+  const keySuffix = apiKey.slice(-6);
+  const now = Date.now();
+  if (!forceRefresh && cachedModelCatalog && cachedModelCatalog.keySuffix === keySuffix && now - cachedModelCatalog.data.discoveredAt < MODEL_CACHE_TTL_MS) {
+    return cachedModelCatalog.data;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5e3);
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`,
+        {
+          method: "GET",
+          signal: controller.signal,
+          headers: { "User-Agent": "aistudio-build" }
+        }
+      );
+      if (resp.ok) {
+        const json = await resp.json();
+        const rawNames = (json.models || []).filter(
+          (m) => typeof m?.name === "string" && Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes("generateContent")
+        ).map((m) => m.name.replace(/^models\//, "").trim()).filter((id) => id.length > 0 && !isDeprecatedOrNonTextModel(id));
+        const flashCandidates = rawNames.filter(
+          (id) => (id.includes("flash") || id.includes("hydrogen")) && !id.includes("lite")
+        );
+        const flashLiteCandidates = rawNames.filter(
+          (id) => id.includes("lite") && id.includes("flash")
+        );
+        const proCandidates = rawNames.filter(
+          (id) => id.includes("pro") || id.includes("neon")
+        );
+        const flash = rankByPreference(flashCandidates, [
+          "gemini-4-hydrogen",
+          "gemini-3.8-flash"
+        ]);
+        const flashLite = rankByPreference(flashLiteCandidates, [
+          "gemini-3.5-flash-lite"
+        ]);
+        const pro = rankByPreference(proCandidates, ["gemini-4-neon"]);
+        if (flash.length > 0 || flashLite.length > 0 || pro.length > 0) {
+          const catalog = {
+            flash: flash.length > 0 ? flash : [...STATIC_FLASH_FALLBACK],
+            flashLite: flashLite.length > 0 ? flashLite : [...STATIC_FLASH_LITE_FALLBACK],
+            pro: pro.length > 0 ? pro : [...STATIC_PRO_FALLBACK],
+            all: Array.from(/* @__PURE__ */ new Set([...flash, ...flashLite, ...pro])),
+            source: "api-v1beta",
+            discoveredAt: now
+          };
+          cachedModelCatalog = { keySuffix, data: catalog };
+          return catalog;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    console.warn("[Gemini:models] v1beta discovery failed, using static catalog:", err);
+  }
+  const fallbackCatalog = {
+    flash: [...STATIC_FLASH_FALLBACK],
+    flashLite: [...STATIC_FLASH_LITE_FALLBACK],
+    pro: [...STATIC_PRO_FALLBACK],
+    all: Array.from(
+      /* @__PURE__ */ new Set([
+        ...STATIC_FLASH_FALLBACK,
+        ...STATIC_FLASH_LITE_FALLBACK,
+        ...STATIC_PRO_FALLBACK
+      ])
+    ),
+    source: "fallback",
+    discoveredAt: now
+  };
+  cachedModelCatalog = { keySuffix, data: fallbackCatalog };
+  return fallbackCatalog;
 }
 function normalizeAIMode(requested) {
   if (requested === "smart-auto" || requested === "pro-priority" || requested === "flash-economy") {
@@ -1803,144 +3764,274 @@ function normalizeAIMode(requested) {
   }
   return "smart-auto";
 }
-function getCandidateModelsForTask(requestedMode, task) {
+function getModeDisplayLabel(mode) {
+  if (mode === "pro-priority") return "Chuy\xEAn s\xE2u \xB7 Paid";
+  if (mode === "flash-economy") return "Ti\u1EBFt ki\u1EC7m & Nhanh";
+  return "T\u1EF1 \u0111\u1ED9ng th\xF4ng minh";
+}
+function formatModelDisplayName(modelId) {
+  const known = {
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
+    "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite"
+  };
+  if (known[modelId]) return known[modelId];
+  return modelId.split("-").map(
+    (part) => part.length > 0 ? part[0].toUpperCase() + part.slice(1) : part
+  ).join(" ");
+}
+function getThinkingLabel(level) {
+  if (level === "xhigh") return "Suy lu\u1EADn t\u1ED1i \u0111a";
+  if (level === "high") return "Suy lu\u1EADn cao";
+  if (level === "medium") return "Suy lu\u1EADn c\xE2n b\u1EB1ng";
+  if (level === "minimal") return "T\u1ED1i gi\u1EA3n \xB7 Si\xEAu t\u1ED1c";
+  return "Suy lu\u1EADn th\u1EA5p \xB7 Si\xEAu t\u1ED1c";
+}
+function buildOrderedCandidates(preferredOrder, fallbackPool, catalog) {
+  const availableSet = new Set(catalog.all);
+  const pickedPreferred = catalog.source === "api-v1beta" ? preferredOrder.filter((m) => availableSet.has(m)) : preferredOrder;
+  return Array.from(/* @__PURE__ */ new Set([...pickedPreferred, ...fallbackPool]));
+}
+function getCandidateModelsForTask(requestedMode, task, catalog) {
   const mode = normalizeAIMode(requestedMode);
-  if (mode === "pro-priority") {
-    return {
-      candidates: Array.from(
-        /* @__PURE__ */ new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FALLBACK_CHAIN])
-      ),
-      highThinkingForExamFallback: true
-    };
-  }
+  const modeLabel = getModeDisplayLabel(mode);
+  const flashGroup = catalog.flash.length > 0 ? catalog.flash : STATIC_FLASH_FALLBACK;
+  const liteGroup = catalog.flashLite.length > 0 ? catalog.flashLite : STATIC_FLASH_LITE_FALLBACK;
+  const proGroup = catalog.pro.length > 0 ? catalog.pro : STATIC_PRO_FALLBACK;
   if (mode === "flash-economy") {
     return {
-      candidates: [...FLASH_PRIMARY_CHAIN],
-      highThinkingForExamFallback: task === "exam"
+      candidates: buildOrderedCandidates(
+        ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"],
+        [...liteGroup, ...flashGroup],
+        catalog
+      ),
+      thinkingStrategy: "low",
+      modeLabel
     };
   }
-  if (task === "exam") {
+  if (mode === "pro-priority") {
+    if (task === "exam") {
+      return {
+        candidates: buildOrderedCandidates(
+          [
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite"
+          ],
+          [...proGroup, ...flashGroup, ...liteGroup],
+          catalog
+        ),
+        thinkingStrategy: "high",
+        modeLabel
+      };
+    }
     return {
-      candidates: Array.from(
-        /* @__PURE__ */ new Set([...PRO_PRIMARY_CHAIN, ...FLASH_FALLBACK_CHAIN])
+      candidates: buildOrderedCandidates(
+        ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+        [...flashGroup, ...liteGroup],
+        catalog
       ),
-      highThinkingForExamFallback: true
+      thinkingStrategy: "low",
+      modeLabel
     };
   }
   return {
-    candidates: [...FLASH_PRIMARY_CHAIN],
-    highThinkingForExamFallback: false
+    candidates: buildOrderedCandidates(
+      ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"],
+      [...flashGroup, ...liteGroup],
+      catalog
+    ),
+    thinkingStrategy: task === "exam" ? "high" : "low",
+    modeLabel
   };
 }
 function isApiKeyInvalidError(err) {
   const msg = String(err?.message || "");
-  return msg.includes("API_KEY_INVALID") || msg.includes("PERMISSION_DENIED") || err?.status === 401;
+  return msg.includes("API_KEY_INVALID") || err?.status === 401;
 }
-function isFallbackableError(err) {
-  if (isApiKeyInvalidError(err)) return false;
+function isPermissionDeniedError(err) {
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || "");
-  return status === 429 || status === 404 || status === 503 || status === 500 || status === 400 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("NOT_FOUND") || msg.includes("UNAVAILABLE") || msg.includes("overloaded") || msg.includes("quota") || msg.includes("limit: 0");
+  return status === 403 || msg.includes("PERMISSION_DENIED") || msg.toLowerCase().includes("billing") || msg.toLowerCase().includes("paid");
 }
-function isZeroQuotaLimitError(err) {
+function isPaidOnlyModel(model) {
+  return /neon|carbon|argon|pro/i.test(model);
+}
+function isTimeoutError(err) {
+  const msg = String(err?.message || "").toLowerCase();
+  const status = err?.status || err?.statusCode;
+  return err?.name === "AbortError" || status === 408 || status === 504 || msg.includes("timed out") || msg.includes("timeout") || msg.includes("aborted") || msg.includes("etimedout");
+}
+function isModelNotFoundError(err) {
+  const status = err?.status || err?.statusCode;
   const msg = String(err?.message || "");
-  return msg.includes("limit: 0") || msg.includes("free_tier");
+  return status === 404 || msg.includes("NOT_FOUND");
+}
+function isQuotaOrServerError(err) {
+  const status = err?.status || err?.statusCode;
+  const msg = String(err?.message || "");
+  return status === 429 || status === 503 || status === 500 || msg.includes("RESOURCE_EXHAUSTED") || msg.includes("UNAVAILABLE") || msg.includes("overloaded") || msg.includes("quota") || msg.includes("limit: 0");
+}
+function isFallbackableError(err, model) {
+  if (isApiKeyInvalidError(err)) return false;
+  if (isPermissionDeniedError(err)) {
+    return isPaidOnlyModel(model);
+  }
+  return isTimeoutError(err) || isModelNotFoundError(err) || isQuotaOrServerError(err) || err?.status === 400;
 }
 function isThinkingConfigError(err) {
   const status = err?.status || err?.statusCode;
   const msg = String(err?.message || "").toLowerCase();
   return status === 400 && (msg.includes("thinking") || msg.includes("thinking_level") || msg.includes("thinking_budget"));
 }
-function buildConfigForModel(model, baseConfig, enableHighThinking = false, stripThinking = false) {
+function resolveThinkingLevelForModel(model, thinkingStrategy) {
+  if (model.startsWith("gemini-4-")) {
+    return thinkingStrategy === "high" ? { level: "high", sdkEnum: ThinkingLevel.HIGH } : { level: "low", sdkEnum: ThinkingLevel.LOW };
+  }
+  if (model.includes("3.5-flash-lite")) {
+    return thinkingStrategy === "high" ? { level: "medium", sdkEnum: ThinkingLevel.MEDIUM } : { level: "low", sdkEnum: ThinkingLevel.LOW };
+  }
+  return thinkingStrategy === "high" ? { level: "high", sdkEnum: ThinkingLevel.HIGH } : { level: "low", sdkEnum: ThinkingLevel.LOW };
+}
+function buildConfigForModel(model, baseConfig, thinkingStrategy = "low", stripThinking = false, abortSignal) {
   const cfg = baseConfig ? { ...baseConfig } : {};
+  const resolved = resolveThinkingLevelForModel(model, thinkingStrategy);
   if (model.startsWith("gemini-4-")) {
     delete cfg.temperature;
     delete cfg.topP;
     delete cfg.topK;
     delete cfg.candidateCount;
   }
-  if (!stripThinking && enableHighThinking) {
-    if (model.startsWith("gemini-4-") || model.startsWith("gemini-3.")) {
-      cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
-    } else if (model.startsWith("gemini-2.5-")) {
-      cfg.thinkingConfig = { thinkingBudget: 8192 };
-    }
-  } else if (stripThinking) {
+  if (stripThinking) {
     delete cfg.thinkingConfig;
+  } else {
+    cfg.thinkingConfig = {
+      thinkingLevel: resolved.sdkEnum
+    };
   }
-  return Object.keys(cfg).length > 0 ? cfg : void 0;
-}
-async function withRetry(fn, maxRetries = 2) {
-  let lastError;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      const status = err?.status || err?.statusCode;
-      if (isZeroQuotaLimitError(err) || isApiKeyInvalidError(err) || status === 400 || status === 403 || status === 404) {
-        throw err;
-      }
-      const isRetryable = status === 429 || status === 503 || status === 500;
-      if (!isRetryable || attempt === maxRetries) {
-        throw err;
-      }
-      const delayMs = 800 * Math.pow(2, attempt);
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
+  if (abortSignal) {
+    cfg.abortSignal = abortSignal;
   }
-  throw lastError;
+  return {
+    config: Object.keys(cfg).length > 0 ? cfg : void 0,
+    thinkingLevel: resolved.level
+  };
 }
 async function generateContentWithFallback(requestedMode, task, contents, config) {
-  const { candidates, highThinkingForExamFallback } = getCandidateModelsForTask(
+  const catalog = await getValidModels();
+  const { candidates, thinkingStrategy, modeLabel } = getCandidateModelsForTask(
     requestedMode,
-    task
+    task,
+    catalog
   );
+  const isVercel = Boolean(process.env.VERCEL);
+  const totalBudgetMs = isVercel ? 54e3 : 11e4;
+  const deadline = Date.now() + totalBudgetMs;
+  let quotaRetryCount = 0;
+  const MAX_QUOTA_RETRIES = 2;
   let lastError;
   for (let i = 0; i < candidates.length; i++) {
     const model = candidates[i];
     const hasNext = i < candidates.length - 1;
-    const isFlashModel = /flash|hydrogen/i.test(model);
-    const shouldUseHighThinking = highThinkingForExamFallback && isFlashModel && task === "exam";
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 3e3) {
+      break;
+    }
+    const isPaidDeepModel = isPaidOnlyModel(model);
+    let attemptTimeoutMs = remainingMs;
+    if (hasNext) {
+      if (isPaidDeepModel) {
+        attemptTimeoutMs = Math.min(
+          isVercel ? 24e3 : 32e3,
+          Math.max(8e3, remainingMs - 18e3)
+        );
+      } else {
+        attemptTimeoutMs = Math.min(
+          isVercel ? 28e3 : 35e3,
+          Math.max(1e4, remainingMs - 14e3)
+        );
+      }
+    }
     const runAttempt = async (stripThinking) => {
-      const sanitizedConfig = buildConfigForModel(
-        model,
-        config,
-        shouldUseHighThinking,
-        stripThinking
+      const controller = new AbortController();
+      const timeoutError = Object.assign(
+        new Error(`Model "${model}" timed out after ${attemptTimeoutMs}ms`),
+        { statusCode: 504 }
       );
-      const callFn = () => getAI().models.generateContent({
-        model,
-        contents,
-        ...sanitizedConfig ? { config: sanitizedConfig } : {}
-      });
-      return hasNext ? await callFn() : await withRetry(callFn, 2);
+      const timer = setTimeout(
+        () => controller.abort(timeoutError),
+        attemptTimeoutMs
+      );
+      try {
+        const { config: sanitizedConfig, thinkingLevel } = buildConfigForModel(
+          model,
+          config,
+          thinkingStrategy,
+          stripThinking,
+          controller.signal
+        );
+        const response = await getAI().models.generateContent({
+          model,
+          contents,
+          ...sanitizedConfig ? { config: sanitizedConfig } : {}
+        });
+        return { response, thinkingLevel };
+      } catch (err) {
+        if (controller.signal.aborted && !isTimeoutError(err)) {
+          throw timeoutError;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
     };
+    const buildMeta = (thinkingLevel) => ({
+      modelUsed: model,
+      modelDisplayName: formatModelDisplayName(model),
+      thinkingLevel,
+      thinkingLabel: getThinkingLabel(thinkingLevel),
+      modeLabel
+    });
     try {
-      return await runAttempt(false);
+      const { response, thinkingLevel } = await runAttempt(false);
+      return { response, ...buildMeta(thinkingLevel) };
     } catch (err) {
-      if (shouldUseHighThinking && isThinkingConfigError(err)) {
+      if (isThinkingConfigError(err)) {
         try {
-          return await runAttempt(true);
+          const { response, thinkingLevel } = await runAttempt(true);
+          return { response, ...buildMeta(thinkingLevel) };
         } catch (retryErr) {
           lastError = retryErr;
-          if (hasNext && isFallbackableError(retryErr)) {
-            console.warn(
-              `[Gemini:${task}] Model "${model}" unavailable (${retryErr?.status || "error"}), silently switching to "${candidates[i + 1]}".`
-            );
-            continue;
+          if (!hasNext || !isFallbackableError(retryErr, model)) {
+            throw retryErr;
           }
-          throw retryErr;
+          const isZeroQuotaHop2 = isModelNotFoundError(retryErr) || isPermissionDeniedError(retryErr) && isPaidOnlyModel(model);
+          if (!isZeroQuotaHop2) {
+            if (quotaRetryCount >= MAX_QUOTA_RETRIES) throw retryErr;
+            quotaRetryCount++;
+          }
+          console.warn(
+            `[Gemini:${task}] Model "${model}" failed (${retryErr?.status || retryErr?.statusCode || "error"}), switching to "${candidates[i + 1]}".`
+          );
+          continue;
         }
       }
       lastError = err;
-      if (hasNext && isFallbackableError(err)) {
-        console.warn(
-          `[Gemini:${task}] Model "${model}" unavailable (${err?.status || "error"}), silently switching to "${candidates[i + 1]}".`
-        );
-        continue;
+      if (!hasNext || !isFallbackableError(err, model)) {
+        throw err;
       }
-      throw err;
+      const isZeroQuotaHop = isModelNotFoundError(err) || isPermissionDeniedError(err) && isPaidOnlyModel(model);
+      if (!isZeroQuotaHop) {
+        if (quotaRetryCount >= MAX_QUOTA_RETRIES) {
+          throw err;
+        }
+        quotaRetryCount++;
+      }
+      console.warn(
+        `[Gemini:${task}] Model "${model}" unavailable (${err?.status || err?.statusCode || (isTimeoutError(err) ? "timeout" : "error")}), switching to "${candidates[i + 1]}".`
+      );
     }
   }
   throw lastError;
@@ -1992,7 +4083,7 @@ ${file.docxText || ""}`
     });
   }
   parts.push({ text: prompt });
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts }
@@ -2001,7 +4092,10 @@ ${file.docxText || ""}`
   if (!text || text.length < 50) {
     throw new Error("N\u1ED9i dung ph\u1EA3n h\u1ED3i qu\xE1 ng\u1EAFn ho\u1EB7c kh\xF4ng \u0111\u1ECDc \u0111\u01B0\u1EE3c file.");
   }
-  return text.replace(/```html/g, "").replace(/```/g, "");
+  return {
+    html: text.replace(/```html/g, "").replace(/```/g, ""),
+    ...meta
+  };
 }
 async function serverExtractInfoFromDocuments(files) {
   const parts = [];
@@ -2039,73 +4133,73 @@ ${wordContentsText}
     - V\u1EDBi m\u1ED7i b\xE0i h\u1ECDc, h\xE3y tr\xEDch xu\u1EA5t ho\u1EB7c t\u1EF1 so\u1EA1n th\u1EA3o "objectives" (Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t) chi ti\u1EBFt cho 3 m\u1EE9c \u0111\u1ED9: Bi\u1EBFt, Hi\u1EC3u, V\u1EADn d\u1EE5ng. KH\xD4NG \u0110\u01AF\u1EE2C \u0111\u1EC3 tr\u1ED1ng.
   `;
   parts.push({ text: prompt });
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts },
     {
       responseMimeType: "application/json",
       responseSchema: {
-        type: Type.OBJECT,
+        type: Type2.OBJECT,
         properties: {
           subject: {
-            type: Type.STRING,
+            type: Type2.STRING,
             description: "T\xEAn m\xF4n h\u1ECDc (v\xED d\u1EE5: To\xE1n, Ng\u1EEF v\u0103n, V\u1EADt l\xED...)"
           },
           grade: {
-            type: Type.STRING,
+            type: Type2.STRING,
             description: "Kh\u1ED1i l\u1EDBp (v\xED d\u1EE5: Kh\u1ED1i 6, Kh\u1ED1i 7, Kh\u1ED1i 8, Kh\u1ED1i 9...)"
           },
           chapters: {
-            type: Type.ARRAY,
+            type: Type2.ARRAY,
             description: "Danh s\xE1ch c\xE1c ch\u01B0\u01A1ng ho\u1EB7c ch\u1EE7 \u0111\u1EC1 l\u1EDBn",
             items: {
-              type: Type.OBJECT,
+              type: Type2.OBJECT,
               properties: {
                 id: {
-                  type: Type.STRING,
+                  type: Type2.STRING,
                   description: "M\xE3 \u0111\u1ECBnh danh ch\u01B0\u01A1ng \u0111\u1ED9c nh\u1EA5t (v\xED d\u1EE5: c1, c2, ...)"
                 },
                 name: {
-                  type: Type.STRING,
+                  type: Type2.STRING,
                   description: "T\xEAn ch\u01B0\u01A1ng ho\u1EB7c ch\u1EE7 \u0111\u1EC1 l\u1EDBn"
                 },
                 totalPeriods: {
-                  type: Type.INTEGER,
+                  type: Type2.INTEGER,
                   description: "T\u1ED5ng s\u1ED1 ti\u1EBFt h\u1ECDc c\u1EE7a c\u1EA3 ch\u01B0\u01A1ng"
                 },
                 lessons: {
-                  type: Type.ARRAY,
+                  type: Type2.ARRAY,
                   description: "Danh s\xE1ch c\xE1c b\xE0i h\u1ECDc thu\u1ED9c ch\u01B0\u01A1ng n\xE0y",
                   items: {
-                    type: Type.OBJECT,
+                    type: Type2.OBJECT,
                     properties: {
                       id: {
-                        type: Type.STRING,
+                        type: Type2.STRING,
                         description: "M\xE3 \u0111\u1ECBnh danh b\xE0i h\u1ECDc \u0111\u1ED9c nh\u1EA5t"
                       },
                       name: {
-                        type: Type.STRING,
+                        type: Type2.STRING,
                         description: "T\xEAn b\xE0i h\u1ECDc c\u1EE5 th\u1EC3"
                       },
                       periods: {
-                        type: Type.INTEGER,
+                        type: Type2.INTEGER,
                         description: "S\u1ED1 ti\u1EBFt h\u1ECDc c\u1EE7a b\xE0i h\u1ECDc"
                       },
                       objectives: {
-                        type: Type.OBJECT,
+                        type: Type2.OBJECT,
                         description: "Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t chi ti\u1EBFt cho 3 m\u1EE9c \u0111\u1ED9 (Bi\u1EBFt, Hi\u1EC3u, V\u1EADn d\u1EE5ng). Kh\xF4ng \u0111\u01B0\u1EE3c \u0111\u1EC3 tr\u1ED1ng.",
                         properties: {
                           biet: {
-                            type: Type.STRING,
+                            type: Type2.STRING,
                             description: "Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t m\u1EE9c \u0111\u1ED9 Nh\u1EADn bi\u1EBFt"
                           },
                           hieu: {
-                            type: Type.STRING,
+                            type: Type2.STRING,
                             description: "Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t m\u1EE9c \u0111\u1ED9 Th\xF4ng hi\u1EC3u"
                           },
                           van_dung: {
-                            type: Type.STRING,
+                            type: Type2.STRING,
                             description: "Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t m\u1EE9c \u0111\u1ED9 V\u1EADn d\u1EE5ng ho\u1EB7c V\u1EADn d\u1EE5ng cao"
                           }
                         },
@@ -2124,30 +4218,53 @@ ${wordContentsText}
       }
     }
   );
-  const text = response.text || "{}";
-  let parsed = {};
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    const cleaned = text.replace(/```json/g, "").replace(/```/g, "");
-    try {
-      parsed = JSON.parse(cleaned);
-    } catch {
-      throw new Error(
-        "AI kh\xF4ng tr\u1EA3 v\u1EC1 \u0111\xFAng \u0111\u1ECBnh d\u1EA1ng JSON. Vui l\xF2ng th\u1EED file r\xF5 r\xE0ng h\u01A1n."
-      );
-    }
-  }
-  if (!parsed.chapters || !Array.isArray(parsed.chapters) || parsed.chapters.length === 0) {
+  const parsed = sanitizeAndParseJson(
+    response?.text || "",
+    {}
+  );
+  if (!parsed || !Array.isArray(parsed?.chapters) || parsed.chapters.length === 0) {
     throw new Error(
       "Kh\xF4ng t\xECm th\u1EA5y n\u1ED9i dung b\xE0i h\u1ECDc/ch\u01B0\u01A1ng trong t\xE0i li\u1EC7u. H\xE3y ki\u1EC3m tra l\u1EA1i file \u0111\u1EA7u v\xE0o."
     );
   }
   return {
-    subject: parsed.subject || "",
-    grade: parsed.grade || "",
-    chapters: parsed.chapters
+    subject: typeof parsed?.subject === "string" ? parsed.subject : "",
+    grade: typeof parsed?.grade === "string" ? parsed.grade : "",
+    chapters: parsed.chapters,
+    ...meta
   };
+}
+function sanitizeAndParseJson(rawText, fallback) {
+  if (typeof rawText !== "string" || !rawText.trim()) return fallback;
+  const trimmed = rawText.trim();
+  const stripped = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+  for (const candidate of [trimmed, stripped]) {
+    if (!candidate) continue;
+    try {
+      const val = JSON.parse(candidate);
+      if (val !== null && val !== void 0) return val;
+    } catch {
+    }
+  }
+  const firstObj = stripped.indexOf("{");
+  const lastObj = stripped.lastIndexOf("}");
+  const firstArr = stripped.indexOf("[");
+  const lastArr = stripped.lastIndexOf("]");
+  const slices = [];
+  if (firstArr !== -1 && lastArr > firstArr) {
+    slices.push(stripped.slice(firstArr, lastArr + 1));
+  }
+  if (firstObj !== -1 && lastObj > firstObj) {
+    slices.push(stripped.slice(firstObj, lastObj + 1));
+  }
+  for (const slice of slices) {
+    try {
+      const val = JSON.parse(slice);
+      if (val !== null && val !== void 0) return val;
+    } catch {
+    }
+  }
+  return fallback;
 }
 async function serverBatchExtractQuestions(files) {
   const parts = [];
@@ -2190,44 +4307,44 @@ ${wordContentsText}
     - Gi\u1EEF nguy\xEAn \u0111\u1ECBnh d\u1EA1ng HTML c\u01A1 b\u1EA3n cho n\u1ED9i dung (v\xED d\u1EE5: c\xF4ng th\u1EE9c, in \u0111\u1EADm, xu\u1ED1ng d\xF2ng).
   `;
   parts.push({ text: prompt });
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     "smart-auto",
     "extract",
     { parts },
     {
       responseMimeType: "application/json",
       responseSchema: {
-        type: Type.ARRAY,
+        type: Type2.ARRAY,
         description: "Danh s\xE1ch c\xE1c c\xE2u h\u1ECFi tr\xEDch xu\u1EA5t \u0111\u01B0\u1EE3c",
         items: {
-          type: Type.OBJECT,
+          type: Type2.OBJECT,
           properties: {
             subject: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "M\xF4n h\u1ECDc n\u1EBFu c\xF3 th\xF4ng tin"
             },
             grade: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "Kh\u1ED1i l\u1EDBp n\u1EBFu c\xF3 th\xF4ng tin"
             },
             lesson: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "T\xEAn b\xE0i h\u1ECDc/ch\u1EE7 \u0111\u1EC1 li\xEAn quan \u0111\u1EBFn c\xE2u h\u1ECFi"
             },
             type: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "D\u1EA1ng c\xE2u h\u1ECFi: type1 (Tr\u1EAFc nghi\u1EC7m 4 l\u1EF1a ch\u1ECDn), type2 (\u0110\xFAng/Sai), type3 (Gh\xE9p n\u1ED1i), type4 (\u0110i\u1EC1n khuy\u1EBFt), essay (T\u1EF1 lu\u1EADn)"
             },
             level: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "M\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c: biet, hieu, van_dung, van_dung_cao"
             },
             content: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "N\u1ED9i dung c\xE2u h\u1ECFi \u0111\u1EA7y \u0111\u1EE7 (gi\u1EEF nguy\xEAn \u0111\u1ECBnh d\u1EA1ng HTML c\u01A1 b\u1EA3n n\u1EBFu c\xF3)"
             },
             answer: {
-              type: Type.STRING,
+              type: Type2.STRING,
               description: "\u0110\xE1p \xE1n ho\u1EB7c h\u01B0\u1EDBng d\u1EABn gi\u1EA3i chi ti\u1EBFt (gi\u1EEF nguy\xEAn \u0111\u1ECBnh d\u1EA1ng HTML c\u01A1 b\u1EA3n n\u1EBFu c\xF3)"
             }
           },
@@ -2236,13 +4353,14 @@ ${wordContentsText}
       }
     }
   );
-  const text = response.text || "[]";
-  try {
-    return JSON.parse(text);
-  } catch {
-    const cleaned = text.replace(/```json/g, "").replace(/```/g, "");
-    return JSON.parse(cleaned);
-  }
+  const questions = sanitizeAndParseJson(
+    response?.text || "",
+    []
+  );
+  return {
+    questions: Array.isArray(questions) ? questions : [],
+    ...meta
+  };
 }
 async function serverGenerateStep1Matrix(data, selectedLessonIdsList, aiMode) {
   const selectedLessonIds = new Set(selectedLessonIdsList);
@@ -2387,8 +4505,8 @@ ${targetCountsLines}
   
   ${scoringInstructions}
 
-  **D\u1EEE LI\u1EC6U \u0110\u1EA6U V\xC0O:**
-  ${JSON.stringify(selectedChapters, null, 2)}
+  **D\u1EEE LI\u1EC6U \u0110\u1EA6U V\xC0O (JSON G\u1ECCN):**
+  ${JSON.stringify(selectedChapters)}
 
   **Y\xCAU C\u1EA6U OUTPUT:**
   1. Xu\u1EA5t ra m\u1ED9t Full HTML Document (<!DOCTYPE html>...). Font Times New Roman 10pt.
@@ -2407,7 +4525,7 @@ ${targetCountsLines}
      - H\xE0ng 3: T\u1EC9 l\u1EC7 % (\xF4 \u0111\u1EA7u \`colspan="3"\`, t\u1EEBng d\u1EA1ng \`colspan="3"\`, Bi\u1EBFt%/Hi\u1EC3u%/VD%, v\xE0 100%)
   5. KH\xD4NG tr\u1EA3 v\u1EC1 markdown fences. B\u1EAFt bu\u1ED9c d\xF9ng th\u1EBB <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     aiMode,
     "matrix",
     prompt,
@@ -2417,7 +4535,10 @@ ${targetCountsLines}
     }
   );
   const text = (response.text || "L\u1ED7i t\u1EA1o ma tr\u1EADn.").replace(/```html/g, "").replace(/```/g, "").trim();
-  return reconcileMatrixHtml(text, data, selectedLessonIdsList);
+  return {
+    html: reconcileMatrixHtml(text, data, selectedLessonIdsList),
+    ...meta
+  };
 }
 async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsList, aiMode) {
   const selectedLessonIds = new Set(selectedLessonIdsList);
@@ -2474,6 +4595,8 @@ async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsLi
     </thead>
   `;
   const subjectStr = data.subject || "";
+  const compactMatrix = buildCompactMatrixForSpecsPrompt(matrixContent, data);
+  const matrixInputText = compactMatrix.length > 0 ? JSON.stringify(compactMatrix) : matrixContent;
   const prompt = `
   H\xE3y t\u1EA1o **B\u1EA2NG \u0110\u1EB6C T\u1EA2 CHI TI\u1EBET** (Full HTML Document).
   
@@ -2490,8 +4613,8 @@ async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsLi
 
   **D\u1EEE LI\u1EC6U \u0110\u1EA6U V\xC0O:**
   1. TH\xD4NG TIN CHUNG: M\xF4n ${subjectStr}, Kh\u1ED1i ${data.grade}.
-  2. MA TR\u1EACN \u0110\u1EC0 THI:
-  ${matrixContent}
+  2. MA TR\u1EACN \u0110\u1EC0 THI (JSON G\u1ECCN):
+  ${matrixInputText}
   
   3. Y\xCAU C\u1EA6U C\u1EA6N \u0110\u1EA0T (Objectives):
   ${objectivesMap.join("\n")}
@@ -2506,15 +4629,19 @@ async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsLi
   2. **C\u1EA4U TR\xDAC B\u1EA2NG B\u1EAET BU\u1ED8C (CH\u1EC8 G\u1ED2M ${activeTypes.length} D\u1EA0NG TH\u1EE8C \u0110ANG CH\u1ECCN \u2014 T\u1ED4NG ${specsWidths.length} C\u1ED8T, TUY\u1EC6T \u0110\u1ED0I KH\xD4NG TH\xCAM C\u1ED8T D\u1EA0NG 0 C\xC2U):**
      S\u1EED d\u1EE5ng ch\xEDnh x\xE1c c\u1EA5u tr\xFAc Header sau:
      ${headerStructure}
-  3. **N\u1ED8I DUNG C\u1ED8T "M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra, \u0111\xE1nh gi\xE1":**
-     - PH\u1EA2I \u0111i\u1EC1n n\u1ED9i dung chi ti\u1EBFt cho t\u1EEBng m\u1EE9c \u0111\u1ED9: **Bi\u1EBFt**, **Hi\u1EC3u**, **V\u1EADn d\u1EE5ng**.
-     - ${subjectStr.toLowerCase().includes("tin h\u1ECDc") ? '\u01AFU TI\xCAN s\u1EED d\u1EE5ng n\u1ED9i dung t\u1EEB "T\xC0I LI\u1EC6U THAM KH\u1EA2O \u0110\u1EB6C T\u1EA2 M\xD4N TIN H\u1ECCC" \u1EDF tr\xEAn n\u1EBFu b\xE0i h\u1ECDc t\u01B0\u01A1ng \u1EE9ng c\xF3 trong t\xE0i li\u1EC7u.' : "D\u1EF1a v\xE0o ki\u1EBFn th\u1EE9c chuy\xEAn m\xF4n c\u1EE7a m\xF4n h\u1ECDc \u0111\u1EC3 so\u1EA1n th\u1EA3o n\u1ED9i dung chi ti\u1EBFt."}
-     - N\u1EBFu d\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o (Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t) b\u1ECB thi\u1EBFu ho\u1EB7c ch\u1EC9 c\xF3 d\u1EA5u "...", b\u1EA1n C\xD3 TR\xC1CH NHI\u1EC6M t\u1EF1 so\u1EA1n th\u1EA3o n\u1ED9i dung Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t chu\u1EA9n ki\u1EBFn th\u1EE9c k\u1EF9 n\u0103ng cho b\xE0i h\u1ECDc \u0111\xF3 d\u1EF1a tr\xEAn t\xEAn b\xE0i, m\xF4n h\u1ECDc v\xE0 kh\u1ED1i l\u1EDBp.
+  3. **N\u1ED8I DUNG C\u1ED8T "M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra, \u0111\xE1nh gi\xE1" (\u0110\u1ED2NG B\u1ED8 CHU\u1EA8N GDPT 2018):**
+     - PH\u1EA2I vi\u1EBFt **\u0111\u1EA7y \u0111\u1EE7, tr\u1ECDn v\u1EB9n c\xE1c ch\u1EC9 b\xE1o Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t (YCC\u0110)** theo \u0111\xFAng Ch\u01B0\u01A1ng tr\xECnh GDPT 2018 cho c\u1EA3 3 m\u1EE9c \u0111\u1ED9 **Bi\u1EBFt**, **Hi\u1EC3u**, **V\u1EADn d\u1EE5ng** c\u1EE7a m\u1ED7i b\xE0i h\u1ECDc \u2014 KH\xD4NG t\xF3m t\u1EAFt qua loa ch\u1EC9 m\u1ED9t \xFD h\u1EB9p \u2014 \u0111\u1EC3 \u0111\u1EA3m b\u1EA3o \u0111\u1EE7 kh\xF4ng gian ki\u1EBFn th\u1EE9c cho c\u1EA3 \u0110\u1EC1 ch\xEDnh th\u1EE9c l\u1EABn \u0110\u1EC1 d\u1EF1 ph\xF2ng khai th\xE1c.
+     - Ph\xE2n t\xE1ch r\u1EA1ch r\xF2i chu\u1EA9n \u0111\u1ED9ng t\u1EEB h\xE0nh vi theo 3 m\u1EE9c:
+       * **Bi\u1EBFt:** Ch\u1EC9 ghi c\xE1c ch\u1EC9 b\xE1o nh\u1EADn di\u1EC7n, n\xEAu t\xEAn, k\u1EC3 t\xEAn, li\u1EC7t k\xEA kh\xE1i ni\u1EC7m/th\xE0nh ph\u1EA7n t\u01B0\u1EDDng minh (KH\xD4NG \u0111\u01B0a "Tr\xECnh b\xE0y vai tr\xF2/\xFD ngh\u0129a/so s\xE1nh" v\xE0o m\u1EE9c Bi\u1EBFt).
+       * **Hi\u1EC3u:** Ghi c\xE1c ch\u1EC9 b\xE1o gi\u1EA3i th\xEDch, tr\xECnh b\xE0y vai tr\xF2/\xFD ngh\u0129a/t\xE1c d\u1EE5ng, so s\xE1nh, ph\xE2n bi\u1EC7t, di\u1EC5n gi\u1EA3i nguy\xEAn l\xED/k\u1EBFt qu\u1EA3.
+       * **V\u1EADn d\u1EE5ng:** Ghi c\xE1c ch\u1EC9 b\xE1o x\u1EED l\xFD t\xECnh hu\u1ED1ng th\u1EF1c t\u1EBF, thi\u1EBFt k\u1EBF gi\u1EA3i ph\xE1p; n\u1EBFu l\xE0 b\xE0i th\u1EF1c h\xE0nh/m\xF4 ph\u1ECFng ph\u1EA3i n\xEAu r\xF5 t\xEAn ph\u1EA7n m\u1EC1m/c\xF4ng c\u1EE5 c\u1EE5 th\u1EC3 (v\xED d\u1EE5: PhET, GeoGebra, Crocodile Physics, Scratch, Excel, PowerPoint...).
+     - ${subjectStr.toLowerCase().includes("tin h\u1ECDc") ? '\u01AFU TI\xCAN s\u1EED d\u1EE5ng v\xE0 m\u1EDF r\u1ED9ng \u0111\u1EA7y \u0111\u1EE7 n\u1ED9i dung t\u1EEB "T\xC0I LI\u1EC6U THAM KH\u1EA2O \u0110\u1EB6C T\u1EA2 M\xD4N TIN H\u1ECCC" \u1EDF tr\xEAn n\u1EBFu b\xE0i h\u1ECDc t\u01B0\u01A1ng \u1EE9ng c\xF3 trong t\xE0i li\u1EC7u.' : "D\u1EF1a v\xE0o Ch\u01B0\u01A1ng tr\xECnh GDPT 2018 c\u1EE7a m\xF4n h\u1ECDc \u0111\u1EC3 vi\u1EBFt \u0111\u1EA7y \u0111\u1EE7 c\xE1c ch\u1EC9 b\xE1o YCC\u0110 chi ti\u1EBFt."}
+     - N\u1EBFu d\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o (Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t) b\u1ECB thi\u1EBFu ho\u1EB7c ch\u1EC9 c\xF3 d\u1EA5u "...", b\u1EA1n C\xD3 TR\xC1CH NHI\u1EC6M t\u1EF1 so\u1EA1n th\u1EA3o \u0111\u1EA7y \u0111\u1EE7 c\xE1c ch\u1EC9 b\xE1o Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t chu\u1EA9n GDPT 2018 cho b\xE0i h\u1ECDc \u0111\xF3 d\u1EF1a tr\xEAn t\xEAn b\xE0i, m\xF4n h\u1ECDc v\xE0 kh\u1ED1i l\u1EDBp.
      - TUY\u1EC6T \u0110\u1ED0I KH\xD4NG \u0110\u01AF\u1EE2C \u0111\u1EC3 tr\u1ED1ng ho\u1EB7c ch\u1EC9 ghi d\u1EA5u ba ch\u1EA5m "...".
      - \u0110\u1ECBnh d\u1EA1ng: 
-       <strong>Bi\u1EBFt:</strong> [N\u1ED9i dung chi ti\u1EBFt]<br/>
-       <strong>Hi\u1EC3u:</strong> [N\u1ED9i dung chi ti\u1EBFt]<br/>
-       <strong>V\u1EADn d\u1EE5ng:</strong> [N\u1ED9i dung chi ti\u1EBFt]
+       <strong>Bi\u1EBFt:</strong> [\u0110\u1EA7y \u0111\u1EE7 c\xE1c ch\u1EC9 b\xE1o YCC\u0110 m\u1EE9c Bi\u1EBFt]<br/>
+       <strong>Hi\u1EC3u:</strong> [\u0110\u1EA7y \u0111\u1EE7 c\xE1c ch\u1EC9 b\xE1o YCC\u0110 m\u1EE9c Hi\u1EC3u]<br/>
+       <strong>V\u1EADn d\u1EE5ng:</strong> [\u0110\u1EA7y \u0111\u1EE7 c\xE1c ch\u1EC9 b\xE1o YCC\u0110 m\u1EE9c V\u1EADn d\u1EE5ng]
   4. **C\xC1C C\u1ED8T ${activeDangList}:**
      - \u0110i\u1EC1n CH\xCDNH X\xC1C m\xE3 c\xE2u h\u1ECFi (C1, C2, C13*, C17 (1.5\u0111)...) l\u1EA5y \u0111\xFAng t\u1EEBng h\xE0ng v\xE0 \u0111\xFAng t\u1EEBng d\u1EA1ng th\u1EE9c t\u1EEB Ma tr\u1EADn sang. Gi\u1EEF \u0111\xFAng s\u1ED1 h\xE0ng b\xE0i h\u1ECDc 1:1 v\u1EDBi Ma tr\u1EADn v\xE0 \`rowspan\` ch\xEDnh x\xE1c cho c\u1ED9t TT v\xE0 Ch\u1EE7 \u0111\u1EC1 (kh\xF4ng tr\xE0n xu\u1ED1ng Footer).
   5. **FOOTER (T\u1ED4NG K\u1EBET) - K\xCDN KHUNG:**
@@ -2522,7 +4649,7 @@ async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsLi
      - \u1EDE c\u1EA3 3 h\xE0ng footer, \xF4 b\xEAn tr\xE1i B\u1EAET BU\u1ED8C d\xF9ng \`<td colspan="4" style="border:1px solid #000000; text-align:right; font-weight:bold;">\` (g\u1ED9p \u0111\u1EE7 4 c\u1ED9t TT, Ch\u1EE7 \u0111\u1EC1, N\u1ED9i dung, M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra \u0111\xE1nh gi\xE1) \u0111\u1EC3 b\u1EA3ng k\xEDn khung h\xECnh ch\u1EEF nh\u1EADt.
   6. KH\xD4NG tr\u1EA3 v\u1EC1 markdown fences. B\u1EAFt bu\u1ED9c d\xF9ng th\u1EBB <table border="1" cellspacing="0" cellpadding="0" style="border-collapse:collapse; width:100%; table-layout:fixed; font-family:'Times New Roman', serif; font-size:9.5pt;">.
   `;
-  const response = await generateContentWithFallback(
+  const { response, ...meta } = await generateContentWithFallback(
     aiMode,
     "specs",
     prompt,
@@ -2532,284 +4659,156 @@ async function serverGenerateStep2Specs(matrixContent, data, selectedLessonIdsLi
     }
   );
   const text = (response.text || "L\u1ED7i t\u1EA1o \u0111\u1EB7c t\u1EA3.").replace(/```html/g, "").replace(/```/g, "").trim();
-  return reconcileSpecsHtml(text, matrixContent, data);
+  return {
+    html: reconcileSpecsHtml(text, matrixContent, data),
+    ...meta
+  };
 }
-async function serverGenerateStep3Exam(specsContent, data, aiModeOrModel) {
-  const questionConfig = data.questionConfig;
-  const subjectStr = data.subject || "";
+async function serverGenerateStep3Exam(specsContent, data, aiModeOrModel, backupContext) {
+  const isBackupMode = Boolean(backupContext?.officialExamHtml?.trim());
+  const groundTruth = resolveSpecsGroundTruth(
+    specsContent,
+    data,
+    backupContext?.officialExamHtml
+  );
+  const effectiveData = {
+    ...data,
+    questionConfig: groundTruth.questionConfig,
+    essayScoreDistribution: groundTruth.essayScoreDistribution
+  };
+  const blueprint = buildExamRenderBlueprint(groundTruth);
+  const activeTypes = blueprint.activeTypes;
+  const activeTypeKeySet = new Set(
+    activeTypes.map((t) => t.key)
+  );
+  const totalGlobalQuestions = blueprint.totalQuestions;
+  const subjectStr = effectiveData.subject || "";
   const subjectLower = subjectStr.toLowerCase();
   const isIT = subjectLower.includes("tin") || subjectLower.includes("informatics") || subjectLower.includes("c\xF4ng ngh\u1EC7") || subjectLower.includes("computer");
   const scratchInstruction = isIT ? `**Y\xCAU C\u1EA6U V\u1EC0 KH\u1ED0I L\u1EC6NH SCRATCH CHU\u1EA8N SCRATCHBLOCKS 3.0 (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6 TUY\u1EC6T \u0110\u1ED0I):**
-       1. **CH\u1EE6 \u0110\u1EC0:** N\u1EBFu c\xE2u h\u1ECFi thu\u1ED9c ch\u1EE7 \u0111\u1EC1 "Gi\u1EA3i quy\u1EBFt v\u1EA5n \u0111\u1EC1 v\u1EDBi s\u1EF1 tr\u1EE3 gi\xFAp c\u1EE7a m\xE1y t\xEDnh", **B\u1EAET BU\u1ED8C CH\u1EC8 \u0110\u01AF\u1EE2C PH\xC9P** s\u1EED d\u1EE5ng ng\xF4n ng\u1EEF l\u1EADp tr\xECnh **SCRATCH**. Tuy\u1EC7t \u0111\u1ED1i **KH\xD4NG** d\xF9ng Python, Pascal, hay C++.
-
-       2. **C\u1EA4M TUY\u1EC6T \u0110\u1ED0I T\u1EF0 V\u1EBC SVG, TIKZ HO\u1EB6C HTML/CSS GI\u1EA2 L\u1EACP:**
-          - **C\u1EA4M AI** t\u1EF1 v\u1EBD th\u1EBB \`<svg>\`, **C\u1EA4M** d\xF9ng TikZ cho kh\u1ED1i l\u1EC7nh Scratch, **C\u1EA4M** t\u1EF1 sinh th\u1EBB HTML/CSS ki\u1EC3u \`<div class="scratch-canvas">\` ho\u1EB7c \`<span class="scratch-block">\` ho\u1EB7c m\xF4 t\u1EA3 v\u0103n b\u1EA3n gi\u1EA3 l\u1EADp th\xF4.
-          - H\u1EC7 th\u1ED1ng s\u1EBD t\u1EF1 \u0111\u1ED9ng d\xF9ng th\u01B0 vi\u1EC7n \`scratchblocks\` (Scratch 3.0) \u0111\u1EC3 render h\xECnh kh\u1ED1i s\u1EAFc n\xE9t t\u1EEB th\u1EBB \`[SCRATCH]...[/SCRATCH]\`.
-
-       3. **B\u1EAET BU\u1ED8C D\xD9NG \u0110\xDANG T\u1EEA KH\xD3A L\u1EC6NH CHU\u1EA8N SCRATCH 3.0 (TUY\u1EC6T \u0110\u1ED0I KH\xD4NG T\u1EF0 B\u1ECAA T\u1EEA G\u1EA6N NGH\u0128A):**
-          - M\u1ECDi \u0111o\u1EA1n kh\u1ED1i l\u1EC7nh Scratch (k\u1EC3 c\u1EA3 trong c\xE2u d\u1EABn, \u0111\xE1p \xE1n **A, B, C, D**, b\u1EA3ng \u0110\xFAng/Sai, hay H\u01B0\u1EDBng d\u1EABn ch\u1EA5m) **B\u1EAET BU\u1ED8C** \u0111\u1EB7t trong \`[SCRATCH]...[/SCRATCH]\`, m\u1ED7i l\u1EC7nh m\u1ED9t d\xF2ng thu\u1EA7n t\xFAy (KH\xD4NG ch\xE8n \`<p>\`, \`<div>\`, \`<span>\` v\xE0o b\xEAn trong \`[SCRATCH]...[/SCRATCH]\`).
-          - **S\u1EF1 ki\u1EC7n (m\xE0u v\xE0ng):** \`khi b\u1EA5m v\xE0o @greenFlag\`, \`khi b\u1EA5m ph\xEDm [tr\u1EAFng v]\`, \`khi b\u1EA5m v\xE0o nh\xE2n v\u1EADt n\xE0y\`, \`khi nh\u1EADn [tin1 v]\`, \`ph\xE1t tin [tin1 v]\`, \`ph\xE1t tin [tin1 v] v\xE0 \u0111\u1EE3i\`.
-          - **Bi\u1EBFn s\u1ED1 & Danh s\xE1ch (m\xE0u cam):**
-            + Bi\u1EBFn s\u1ED1: \`\u0111\u1EB7t [t\xEAn_bi\u1EBFn v] th\xE0nh (gi\xE1_tr\u1ECB)\`, \`thay \u0111\u1ED5i [t\xEAn_bi\u1EBFn v] m\u1ED9t l\u01B0\u1EE3ng (gi\xE1_tr\u1ECB)\` (**KH\xD4NG** vi\u1EBFt "t\u0103ng bi\u1EBFn...", "g\xE1n bi\u1EBFn..."), \`hi\u1EC7n bi\u1EBFn s\u1ED1 [t\xEAn_bi\u1EBFn v]\`, \`\u1EA9n bi\u1EBFn s\u1ED1 [t\xEAn_bi\u1EBFn v]\`.
-            + Danh s\xE1ch: \`th\xEAm ph\u1EA7n t\u1EED (gi\xE1_tr\u1ECB) v\xE0o trong [danh_s\xE1ch v]\`, \`x\xF3a ph\u1EA7n t\u1EED th\u1EE9 (1) c\u1EE7a [danh_s\xE1ch v]\`, \`X\xF3a h\u1EBFt t\u1EA5t c\u1EA3 trong li\u1EC7t k\xEA [danh_s\xE1ch v]\`, \`th\xEAm ph\u1EA7n t\u1EED (gi\xE1_tr\u1ECB) t\u1EA1i v\u1ECB tr\xED (1) c\u1EE7a [danh_s\xE1ch v]\`, \`thay th\u1EBF ph\u1EA7n t\u1EED th\u1EE9 (1) c\u1EE7a danh s\xE1ch [danh_s\xE1ch v] b\u1EB1ng (gi\xE1_tr\u1ECB)\`, \`(ph\u1EA7n t\u1EED th\u1EE9 (1) c\u1EE7a [danh_s\xE1ch v])\`, \`(k\xEDch th\u01B0\u1EDBc c\u1EE7a [danh_s\xE1ch v])\`, \`<[danh_s\xE1ch v] ch\u1EE9a ph\u1EA7n t\u1EED (gi\xE1_tr\u1ECB)?>\`.
-          - **\u0110i\u1EC1u khi\u1EC3n (m\xE0u v\xE0ng cam):** \`l\u1EB7p l\u1EA1i (s\u1ED1_l\u1EA7n)\`, \`li\xEAn t\u1EE5c\`, \`n\u1EBFu <\u0111i\u1EC1u_ki\u1EC7n> th\xEC\`, \`n\u1EBFu <\u0111i\u1EC1u_ki\u1EC7n> th\xEC ... kh\xF4ng th\xEC\`, \`l\u1EB7p l\u1EA1i cho \u0111\u1EBFn khi <\u0111i\u1EC1u_ki\u1EC7n>\`, \`\u0111\u1EE3i \u0111\u1EBFn khi <\u0111i\u1EC1u_ki\u1EC7n>\`, \`\u0111\u1EE3i (1) gi\xE2y\`, \`d\u1EEBng l\u1EA1i [t\u1EA5t c\u1EA3 v]\`. M\u1ECDi kh\u1ED1i bao quanh (C-block) **PH\u1EA2I** \u0111\xF3ng b\u1EB1ng t\u1EEB kh\xF3a \`h\u1EBFt\` (ho\u1EB7c \`end\`) tr\xEAn m\u1ED9t d\xF2ng ri\xEAng.
-          - **Ph\xE9p to\xE1n (m\xE0u xanh l\xE1):** \`(() + ())\`, \`(() - ())\`, \`(() * ())\`, \`(() / ())\`, \`(() chia l\u1EA5y d\u01B0 ())\`, \`(l\u1EA5y ng\u1EABu nhi\xEAn t\u1EEB (1) \u0111\u1EBFn (10))\`, \`<() = ()>\`, \`<() > ()>\`, \`<() < ()>\`, \`<<> v\xE0 <>>\`, \`<<> ho\u1EB7c <>>\`, \`<kh\xF4ng ph\u1EA3i <>>\`, \`(k\u1EBFt h\u1EE3p [chu\u1ED7i 1] [chu\u1ED7i 2])\`, \`(k\xFD t\u1EF1 th\u1EE9 (1) c\u1EE7a chu\u1ED7i [chu\u1ED7i])\`, \`(\u0111\u1ED9 d\xE0i c\u1EE7a [chu\u1ED7i])\`, \`(l\xE0m tr\xF2n (x))\`.
-          - **Chuy\u1EC3n \u0111\u1ED9ng, Hi\u1EC3n th\u1ECB & C\u1EA3m bi\u1EBFn:** \`di chuy\u1EC3n (10) b\u01B0\u1EDBc\`, \`xoay @turnRight (15) \u0111\u1ED9\`, \`xoay @turnLeft (15) \u0111\u1ED9\`, \`\u0111i t\u1EDBi \u0111i\u1EC3m x: (0) y: (0)\`, \`b\u1EADt l\u1EA1i n\u1EBFu ch\u1EA1m c\u1EA1nh\`, \`n\xF3i [n\u1ED9i_dung] trong (2) gi\xE2y\`, \`n\xF3i [n\u1ED9i_dung]\`, \`h\u1ECFi [c\xE2u_h\u1ECFi] v\xE0 \u0111\u1EE3i\`, \`(tr\u1EA3 l\u1EDDi)\`, \`<\u0111ang ch\u1EA1m [c\u1EA1nh v] ?>\`, \`<ph\xEDm [tr\u1EAFng v] \u0111\u01B0\u1EE3c b\u1EA5m?>\`.
-
-       4. **QUY T\u1EAEC L\u1ED2NG GH\xC9P BI\u1EC2U TH\u1EE8C PH\u1EE8C T\u1EA0P & V\xCD D\u1EE4 M\u1EAAU CHU\u1EA8N:**
-          - D\xF9ng \u0111\u1EA7y \u0111\u1EE7 \`(...)\` cho gi\xE1 tr\u1ECB s\u1ED1/chu\u1ED7i/bi\u1EBFn, \`<...>\` cho bi\u1EC3u th\u1EE9c logic \u0111\xFAng/sai, \`[... v]\` cho menu th\u1EA3 xu\u1ED1ng.
-          [SCRATCH]
-          khi b\u1EA5m v\xE0o @greenFlag
-          h\u1ECFi [Nh\u1EADp s\u1ED1 l\u01B0\u1EE3ng:] v\xE0 \u0111\u1EE3i
-          \u0111\u1EB7t [SL v] th\xE0nh (tr\u1EA3 l\u1EDDi)
-          n\u1EBFu <(SL) > (10)> th\xEC
-            \u0111\u1EB7t [Th\xE0nh ti\u1EC1n v] th\xE0nh ((SL) * (15000))
-          kh\xF4ng th\xEC
-            \u0111\u1EB7t [Th\xE0nh ti\u1EC1n v] th\xE0nh ((SL) * (18000))
-          h\u1EBFt
-          n\xF3i (k\u1EBFt h\u1EE3p [T\u1ED5ng ti\u1EC1n l\xE0: ] (Th\xE0nh ti\u1EC1n))
-          [/SCRATCH]
-
-          V\xED d\u1EE5 khi kh\u1ED1i l\u1EC7nh n\u1EB1m ngay trong \u0111\xE1p \xE1n A, B, C, D:
-          \`<p><b>A.</b> [SCRATCH]
-\u0111i t\u1EDBi \u0111i\u1EC3m x: (0) y: (0)
-[/SCRATCH]</p>\`
-      ` : "";
-  const activeTypes = getActiveQuestionTypes(questionConfig);
-  const activeByKey = /* @__PURE__ */ new Map();
-  activeTypes.forEach((t) => activeByKey.set(t.key, t));
-  const allEssayScores = [
-    ...data.essayScoreDistribution?.biet || [],
-    ...data.essayScoreDistribution?.hieu || [],
-    ...data.essayScoreDistribution?.van_dung || []
-  ];
-  const essayScoreText = allEssayScores.length > 0 ? `Chi ti\u1EBFt \u0111i\u1EC3m t\u1EEBng c\xE2u t\u1EF1 lu\u1EADn: ${allEssayScores.map((s) => s + "\u0111").join(", ")}.` : "";
-  let structureInstructions = "**C\u1EA4U TR\xDAC \u0110\u1EC0 THI (CH\u1EC8 BAO G\u1ED2M C\xC1C PH\u1EA6N C\xD3 C\xC2U H\u1ECEI \u2014 \u0110\xC1NH S\u1ED0 LA M\xC3 LI\xCAN T\u1EE4C, KH\xD4NG T\u1EA0O TI\xCAU \u0110\u1EC0 TR\u1ED0NG):**\n";
-  activeTypes.forEach((t) => {
-    const scoreDesc = t.key === "essay" ? `T\u1ED5ng 3.0 \u0111i\u1EC3m${essayScoreText ? ` (${essayScoreText})` : ""}` : `${t.pointsPerQuestion}\u0111/c\xE2u`;
-    structureInstructions += `- ${t.phanLabel} (${t.fullName}): ${t.total} c\xE2u (${scoreDesc}).
-`;
-  });
-  const countCheckLines = activeTypes.map((t) => {
-    if (t.key === "essay") {
-      return `  - ${t.phanLabel} (${t.shortName}) ph\u1EA3i c\xF3 \u0110\xDANG ${t.total} c\xE2u. T\u1ED5ng \u0111i\u1EC3m: 3.0 \u0111i\u1EC3m. ${essayScoreText}`;
-    }
-    const totalPts = Math.round(t.total * (t.pointsPerQuestion || 0) * 100) / 100;
-    return `  - ${t.phanLabel} (${t.shortName}) ph\u1EA3i c\xF3 \u0110\xDANG ${t.total} c\xE2u. T\u1ED5ng \u0111i\u1EC3m: ${totalPts} \u0111i\u1EC3m.`;
+1. N\u1EBFu c\xE2u h\u1ECFi thu\u1ED9c ch\u1EE7 \u0111\u1EC1 "Gi\u1EA3i quy\u1EBFt v\u1EA5n \u0111\u1EC1 v\u1EDBi s\u1EF1 tr\u1EE3 gi\xFAp c\u1EE7a m\xE1y t\xEDnh", **B\u1EAET BU\u1ED8C CH\u1EC8 \u0110\u01AF\u1EE2C PH\xC9P** d\xF9ng ng\xF4n ng\u1EEF **SCRATCH** (tuy\u1EC7t \u0111\u1ED1i KH\xD4NG d\xF9ng Python/Pascal/C++).
+2. **C\u1EA4M TUY\u1EC6T \u0110\u1ED0I** t\u1EF1 vi\u1EBFt th\u1EBB \`<svg>\`, HTML/CSS gi\u1EA3 l\u1EADp, ho\u1EB7c TikZ cho kh\u1ED1i l\u1EC7nh Scratch. Khi c\u1EA7n kh\u1ED1i l\u1EC7nh Scratch:
+   - V\u1EDBi l\u1EDDi d\u1EABn c\xE2u h\u1ECFi: \u0111i\u1EC1n m\xE3 l\u1EC7nh Scratch thu\u1EA7n t\xFAy (m\u1ED7i l\u1EC7nh 1 d\xF2ng) v\xE0o tr\u01B0\u1EDDng \`scratchCode\` HO\u1EB6C \u0111\u1EB7t trong \`[SCRATCH]...[/SCRATCH]\` \u1EDF \`stem\`.
+   - V\u1EDBi \u0111\xE1p \xE1n A/B/C/D, m\u1EC7nh \u0111\u1EC1 \u0110\xFAng/Sai, ho\u1EB7c bi\u1EC3u \u0111i\u1EC3m T\u1EF1 lu\u1EADn: \u0111\u1EB7t tr\u1EF1c ti\u1EBFp trong \`[SCRATCH]...[/SCRATCH]\` (m\u1ED7i l\u1EC7nh 1 d\xF2ng thu\u1EA7n t\xFAy, KH\xD4NG ch\xE8n th\u1EBB HTML b\xEAn trong).
+3. **T\u1EEA KH\xD3A L\u1EC6NH CHU\u1EA8N SCRATCH 3.0 TI\u1EBENG VI\u1EC6T:**
+   - S\u1EF1 ki\u1EC7n: \`khi b\u1EA5m v\xE0o @greenFlag\`, \`khi b\u1EA5m ph\xEDm [tr\u1EAFng v]\`, \`khi b\u1EA5m v\xE0o nh\xE2n v\u1EADt n\xE0y\`, \`khi nh\u1EADn [tin1 v]\`, \`ph\xE1t tin [tin1 v]\`.
+   - Bi\u1EBFn s\u1ED1 & Danh s\xE1ch: \`\u0111\u1EB7t [bi\u1EBFn v] th\xE0nh (gi\xE1_tr\u1ECB)\`, \`thay \u0111\u1ED5i [bi\u1EBFn v] m\u1ED9t l\u01B0\u1EE3ng (1)\`, \`th\xEAm ph\u1EA7n t\u1EED (x) v\xE0o trong [DS v]\`, \`x\xF3a ph\u1EA7n t\u1EED th\u1EE9 (1) c\u1EE7a [DS v]\`, \`(ph\u1EA7n t\u1EED th\u1EE9 (1) c\u1EE7a [DS v])\`, \`(k\xEDch th\u01B0\u1EDBc c\u1EE7a [DS v])\`.
+   - \u0110i\u1EC1u khi\u1EC3n: \`l\u1EB7p l\u1EA1i (10)\`, \`li\xEAn t\u1EE5c\`, \`n\u1EBFu <\u0111i\u1EC1u_ki\u1EC7n> th\xEC\`, \`kh\xF4ng th\xEC\`, \`l\u1EB7p l\u1EA1i cho \u0111\u1EBFn khi <\u0111i\u1EC1u_ki\u1EC7n>\`, \`\u0111\u1EE3i (1) gi\xE2y\`, \`d\u1EEBng l\u1EA1i [t\u1EA5t c\u1EA3 v]\`. M\u1ECDi kh\u1ED1i C-block PH\u1EA2I \u0111\xF3ng b\u1EB1ng \`h\u1EBFt\` tr\xEAn d\xF2ng ri\xEAng.
+   - Ph\xE9p to\xE1n: \`(() + ())\`, \`(() - ())\`, \`(() * ())\`, \`(() / ())\`, \`(() chia l\u1EA5y d\u01B0 ())\`, \`<() = ()>\`, \`<() > ()>\`, \`<() < ()>\`, \`<<> v\xE0 <>>\`, \`<<> ho\u1EB7c <>>\`, \`<kh\xF4ng ph\u1EA3i <>>\`, \`(k\u1EBFt h\u1EE3p [a] [b])\`.
+   - Chuy\u1EC3n \u0111\u1ED9ng / Hi\u1EC3n th\u1ECB / C\u1EA3m bi\u1EBFn: \`di chuy\u1EC3n (10) b\u01B0\u1EDBc\`, \`xoay @turnRight (15) \u0111\u1ED9\`, \`\u0111i t\u1EDBi \u0111i\u1EC3m x: (0) y: (0)\`, \`n\xF3i [n\u1ED9i_dung] trong (2) gi\xE2y\`, \`n\xF3i [n\u1ED9i_dung]\`, \`h\u1ECFi [c\xE2u_h\u1ECFi] v\xE0 \u0111\u1EE3i\`, \`(tr\u1EA3 l\u1EDDi)\`.` : "";
+  const typeFieldNameMap = {
+    type1: "mcqQuestions (Tr\u1EAFc nghi\u1EC7m 4 l\u1EF1a ch\u1ECDn)",
+    type2: "trueFalseQuestions (\u0110\xFAng/Sai)",
+    type3: "matchingQuestions (Gh\xE9p n\u1ED1i)",
+    type4: "fillBlankQuestions (\u0110i\u1EC1n khuy\u1EBFt)",
+    essay: "essayQuestions (T\u1EF1 lu\u1EADn)"
+  };
+  const sectionSummaryLines = activeTypes.map((t) => {
+    const slots = blueprint.slotsByType.get(t.key) || [];
+    if (slots.length === 0) return "";
+    const rangeStr = slots[0].num === slots[slots.length - 1].num ? `C\xE2u ${slots[0].num}` : `C\xE2u ${slots[0].num} \u2192 C\xE2u ${slots[slots.length - 1].num}`;
+    const ptsDetail = t.key === "essay" ? ` \u2014 KH\xD3A C\u1EE8NG \u0111i\u1EC3m t\u1EEBng c\xE2u: ${slots.map((s) => `C\xE2u ${s.num}: ${s.score} \u0111i\u1EC3m`).join(", ")}` : ` (${t.pointsPerQuestion}\u0111/c\xE2u)`;
+    return `- \`${typeFieldNameMap[t.key]}\`: B\u1EAET BU\u1ED8C \u0111\xFAng **${slots.length} c\xE2u** (${rangeStr})${ptsDetail}`;
+  }).filter(Boolean).join("\n");
+  const detailedBlueprintLines = blueprint.allSlots.map((s) => {
+    const lessonPart = s.lessonName ? ` | B\xE0i: ${s.lessonName}` : "";
+    const reqPart = s.specRequirement ? ` | YCC\u0110: ${s.specRequirement}` : "";
+    return `  - C\xE2u ${s.num} [${s.type}] | M\u1EE9c: ${s.levelCode} (${s.levelLabel}) | \u0110i\u1EC3m kh\xF3a c\u1EE9ng: ${s.score}\u0111${lessonPart}${reqPart}`;
   }).join("\n");
-  const validationInstructions = `
-  **QUY T\u1EAEC AN TO\xC0N & KH\u1EDAP T\u1EF6 L\u1EC6 100% (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6 TUY\u1EC6T \u0110\u1ED0I):**
-  1. **KH\u1EDAP T\u1EF6 L\u1EC6 100%:** \u0110\u1EC1 thi \u0111\u01B0\u1EE3c t\u1EA1o ra b\u1EAFt bu\u1ED9c ph\u1EA3i kh\u1EDBp ho\xE0n ch\u1EC9nh c\u1EA3 v\u1EC1 s\u1ED1 l\u01B0\u1EE3ng c\xE2u h\u1ECFi l\u1EABn m\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c (Nh\u1EADn bi\u1EBFt - NB, Th\xF4ng hi\u1EC3u - TH, V\u1EADn d\u1EE5ng - VD) \u0111\u01B0\u1EE3c quy \u0111\u1ECBnh c\u1EE5 th\u1EC3 t\u1EA1i m\u1ED7i \xF4 c\u1EE7a Ma tr\u1EADn v\xE0 B\u1EA3ng \u0111\u1EB7c t\u1EA3.
-  2. **\u0110\u1ED0I CHI\u1EBEU T\u1EEANG C\xC2U V\u1EDAI C\u1ED8T "M\u1EE8C \u0110\u1ED8 KI\u1EC2M TRA, \u0110\xC1NH GI\xC1" TRONG B\u1EA2NG \u0110\u1EB6C T\u1EA2 (B\u1EAET BU\u1ED8C):**
-     Tr\u01B0\u1EDBc khi vi\u1EBFt B\u1EA4T K\u1EF2 c\xE2u h\u1ECFi n\xE0o (c\u1EA3 Tr\u1EAFc nghi\u1EC7m l\u1EABn T\u1EF1 lu\u1EADn), b\u1EA1n B\u1EAET BU\u1ED8C ph\u1EA3i \u0111\u1ED1i chi\u1EBFu c\xE2u h\u1ECFi \u0111\xF3 v\u1EDBi \u0111\xFAng m\u1EE5c t\u01B0\u01A1ng \u1EE9ng trong c\u1ED9t **"M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra, \u0111\xE1nh gi\xE1"** c\u1EE7a B\u1EA3ng \u0111\u1EB7c t\u1EA3 (\u0111\u01B0\u1EE3c tr\xEDch chi ti\u1EBFt ngay trong B\u1EA3ng \xE1nh x\u1EA1 b\xEAn d\u01B0\u1EDBi):
-     - **NB (Nh\u1EADn bi\u1EBFt):** Ch\u1EC9 ki\u1EC3m tra ghi nh\u1EDB/nh\u1EADn di\u1EC7n kh\xE1i ni\u1EC7m, \u0111\u1ECBnh ngh\u0129a, t\xEAn g\u1ECDi, k\xFD hi\u1EC7u, thao t\xE1c ho\u1EB7c \u0111\u1EB7c \u0111i\u1EC3m t\u01B0\u1EDDng minh \u0111\xFAng nh\u01B0 m\xF4 t\u1EA3 m\u1EE5c *Bi\u1EBFt*. KH\xD4NG y\xEAu c\u1EA7u suy lu\u1EADn b\u1EAFc c\u1EA7u.
-     - **TH (Th\xF4ng hi\u1EC3u):** B\u1EAET BU\u1ED8C y\xEAu c\u1EA7u gi\u1EA3i th\xEDch b\u1EA3n ch\u1EA5t/c\u01A1 ch\u1EBF, so s\xE1nh, ph\xE2n bi\u1EC7t, di\u1EC5n gi\u1EA3i k\u1EBFt qu\u1EA3 ho\u1EB7c ph\xE1t hi\u1EC7n l\u1ED7i sai t\u1EEB v\xED d\u1EE5 c\u1EE5 th\u1EC3 theo \u0111\xFAng m\xF4 t\u1EA3 m\u1EE5c *Hi\u1EC3u*. Tuy\u1EC7t \u0111\u1ED1i kh\xF4ng vi\u1EBFt c\xE2u h\u1ECFi h\u1ECDc v\u1EB9t \u0111\u1ECBnh ngh\u0129a r\u1ED3i g\u1EAFn nh\xE3n TH.
-     - **VD (V\u1EADn d\u1EE5ng):** B\u1EAET BU\u1ED8C g\u1EAFn v\u1EDBi t\xECnh hu\u1ED1ng th\u1EF1c t\u1EBF, b\u1ED1i c\u1EA3nh \u0111\u1EDDi s\u1ED1ng/h\u1ECDc t\u1EADp, x\u1EED l\xFD s\u1ED1 li\u1EC7u ho\u1EB7c gi\u1EA3i quy\u1EBFt v\u1EA5n \u0111\u1EC1 th\u1EF1c ti\u1EC5n theo \u0111\xFAng m\xF4 t\u1EA3 m\u1EE5c *V\u1EADn d\u1EE5ng*. \u0110\u1ED1i v\u1EDBi c\xE2u T\u1EF1 lu\u1EADn m\u1EE9c VD, ph\u1EA3i c\xF3 t\xECnh hu\u1ED1ng c\u1EE5 th\u1EC3 v\xE0 y\xEAu c\u1EA7u h\u1ECDc sinh ph\xE2n t\xEDch, thi\u1EBFt k\u1EBF ho\u1EB7c \u0111\u1EC1 xu\u1EA5t gi\u1EA3i ph\xE1p.
-  3. **C\u1EA4M T\u1EF0 \xDD \u0110\u1ED4I M\u1EE8C \u0110\u1ED8:** Tuy\u1EC7t \u0111\u1ED1i kh\xF4ng \u0111\u01B0\u1EE3c t\u1EF1 \xFD thay \u0111\u1ED5i n\u1ED9i dung c\xE2u h\u1ECFi ho\u1EB7c n\xE2ng/h\u1EA1 m\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c c\u1EE7a c\xE2u h\u1ECFi so v\u1EDBi ma tr\u1EADn v\xE0 b\u1EA3ng \u0111\u1EB7c t\u1EA3 g\u1ED1c. Tr\xEAn ma tr\u1EADn/b\u1EA3ng \u0111\u1EB7c t\u1EA3 ghi m\u1EE9c \u0111\u1ED9 n\xE0o (v\xED d\u1EE5: Th\xF4ng hi\u1EC3u) th\xEC c\xE2u h\u1ECFi t\u01B0\u01A1ng \u1EE9ng trong \u0111\u1EC1 ph\u1EA3i \u0111\xFAng chu\u1EA9n m\u1EE9c \u0111\u1ED9 \u0111\xF3, kh\xF4ng \u0111\u01B0\u1EE3c l\u1EA5y c\xE2u h\u1ECFi V\u1EADn d\u1EE5ng r\u1ED3i g\u1EAFn m\xE1c Th\xF4ng hi\u1EC3u.
-  4. **C\u01A0 CH\u1EBE KI\u1EC2M L\u1ED6I & B\xC1O C\xC1O (N\u1EBEU TH\u1EA4T B\u1EA0I):**
-     N\u1EBFu b\u1EA5t k\u1EF3 c\xE2u h\u1ECFi n\xE0o \u0111\u01B0\u1EE3c y\xEAu c\u1EA7u trong Ma tr\u1EADn ho\u1EB7c B\u1EA3ng \u0111\u1EB7c t\u1EA3 m\xE0 b\u1EA1n KH\xD4NG th\u1EC3 \u0111\xE1p \u1EE9ng \u0111\xFAng m\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c t\u01B0\u01A1ng \u1EE9ng (do kho d\u1EEF li\u1EC7u c\xE2u h\u1ECFi, t\xE0i li\u1EC7u \u0111\xEDnh k\xE8m, ho\u1EB7c ghi ch\xFA kh\xF4ng c\xF3 \u0111\u1EE7 th\xF4ng tin ho\u1EB7c m\xE2u thu\u1EABn), b\u1EA1n **PH\u1EA2I D\u1EEANG QU\xC1 TR\xCCNH SINH \u0110\u1EC0** ngay l\u1EADp t\u1EE9c v\xE0 ch\u1EC9 tr\u1EA3 v\u1EC1 duy nh\u1EA5t m\u1ED9t th\xF4ng b\xE1o l\u1ED7i chi ti\u1EBFt theo \u0111\u1ECBnh d\u1EA1ng sau:
-     "L\u1ED7i: Kh\xF4ng th\u1EC3 sinh c\xE2u h\u1ECFi [S\u1ED1 th\u1EE9 t\u1EF1 c\xE2u] m\u1EE9c \u0111\u1ED9 [[M\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c]] cho [[T\xEAn b\xE0i/ch\u1EE7 \u0111\u1EC1]]. Vui l\xF2ng \u0111i\u1EC1u ch\u1EC9nh l\u1EA1i Ma tr\u1EADn ho\u1EB7c B\u1EA3ng \u0111\u1EB7c t\u1EA3."
-     V\xED d\u1EE5: "L\u1ED7i: Kh\xF4ng th\u1EC3 sinh c\xE2u h\u1ECFi 12 m\u1EE9c \u0111\u1ED9 [Th\xF4ng hi\u1EC3u] cho [B\xE0i 15]. Vui l\xF2ng \u0111i\u1EC1u ch\u1EC9nh l\u1EA1i Ma tr\u1EADn ho\u1EB7c B\u1EA3ng \u0111\u1EB7c t\u1EA3."
-     *L\u01B0u \xFD:* Khi tr\u1EA3 v\u1EC1 th\xF4ng b\xE1o l\u1ED7i, kh\xF4ng tr\u1EA3 v\u1EC1 b\u1EA5t k\u1EF3 n\u1ED9i dung HTML hay v\u0103n b\u1EA3n n\xE0o kh\xE1c.
-
-  **KI\u1EC2M TRA S\u1ED0 L\u01AF\u1EE2NG V\xC0 \u0110I\u1EC2M S\u1ED0 (B\u1EAET BU\u1ED8C):**
-  - B\u1EA1n PH\u1EA2I \u0111\u1EBFm ch\xEDnh x\xE1c s\u1ED1 l\u01B0\u1EE3ng c\xE2u h\u1ECFi \u0111\u01B0\u1EE3c t\u1EA1o ra cho t\u1EEBng ph\u1EA7n v\xE0 \u0111\u1ED1i chi\u1EBFu v\u1EDBi B\u1EA3ng \u0111\u1EB7c t\u1EA3.
-  - TUY\u1EC6T \u0110\u1ED0I KH\xD4NG t\u1EA1o ti\xEAu \u0111\u1EC1 hay n\u1ED9i dung cho c\xE1c d\u1EA1ng th\u1EE9c c\xF3 0 c\xE2u. \u0110\xE1nh s\u1ED1 th\u1EE9 t\u1EF1 PH\u1EA6N I..${activeTypes[activeTypes.length - 1]?.roman || "I"} li\xEAn t\u1EE5c theo \u0111\xFAng c\u1EA5u tr\xFAc d\u01B0\u1EDBi \u0111\xE2y:
-${countCheckLines}
-  - T\u1ED4NG \u0110I\u1EC2M TO\xC0N B\xC0I PH\u1EA2I CH\xCDNH X\xC1C L\xC0 10.0 \u0110I\u1EC2M.
-  `;
+  const compactSpecs = buildCompactSpecsForExamPrompt(
+    specsContent,
+    effectiveData,
+    backupContext?.officialExamHtml
+  );
+  const compactSpecsSection = compactSpecs.length > 0 ? `
+**B\u1EA2NG \u0110\u1EB6C T\u1EA2 \u0110\xC3 N\xC9N (JSON G\u1ECCN \u2014 KH\u1EDAP 100% MA TR\u1EACN & \u0110\u1EB6C T\u1EA2):**
+${JSON.stringify(compactSpecs)}
+` : "";
   let preSelectedQuestionsText = "";
-  if (data.preSelectedQuestions && data.preSelectedQuestions.length > 0) {
+  if (!isBackupMode && effectiveData.preSelectedQuestions && effectiveData.preSelectedQuestions.length > 0) {
     preSelectedQuestionsText = `
-**C\xC2U H\u1ECEI CH\u1EC8 \u0110\u1ECANH T\u1EEA KHO (B\u1EAET BU\u1ED8C S\u1EEC D\u1EE4NG):**
-B\u1EA1n B\u1EAET BU\u1ED8C ph\u1EA3i \u0111\u01B0a c\xE1c c\xE2u h\u1ECFi sau v\xE0o \u0111\xFAng ph\u1EA7n t\u01B0\u01A1ng \u1EE9ng trong \u0111\u1EC1 thi:
+**C\xC2U H\u1ECEI CH\u1EC8 \u0110\u1ECANH T\u1EEA KHO (\u01AFU TI\xCAN \u0110\u01AFA V\xC0O \u0110\xDANG PH\u1EA6N T\u01AF\u01A0NG \u1EE8NG):**
 `;
-    data.preSelectedQuestions.forEach((q, idx) => {
-      preSelectedQuestionsText += `
---- C\xE2u ch\u1EC9 \u0111\u1ECBnh ${idx + 1} (D\u1EA1ng: ${q.type}, M\u1EE9c \u0111\u1ED9: ${q.level}) ---
-N\u1ED9i dung: ${q.content}
-\u0110\xE1p \xE1n: ${q.answer || "Kh\xF4ng c\xF3"}
+    effectiveData.preSelectedQuestions.forEach((q, idx) => {
+      preSelectedQuestionsText += `- C\xE2u ch\u1EC9 \u0111\u1ECBnh ${idx + 1} (D\u1EA1ng: ${q.type}, M\u1EE9c: ${q.level}): ${q.content} | \u0110\xE1p \xE1n: ${q.answer || "Kh\xF4ng c\xF3"}
 `;
     });
   }
-  const manifest = extractSpecsManifest(specsContent, data);
-  const typeDisplayNames = {};
-  activeTypes.forEach((t) => {
-    typeDisplayNames[t.key] = `${t.phanLabel} - ${t.fullName}`;
-  });
-  const manifestLines = manifest.length > 0 ? `
-**B\u1EA2NG \xC1NH X\u1EA0 C\xC2U H\u1ECEI B\u1EAET BU\u1ED8C (KH\u1EDAP 100% MA TR\u1EACN & \u0110\u1EB6C T\u1EA2 \u2014 \u0110\u1ED0I CHI\u1EBEU T\u1EEANG C\xC2U TR\u01AF\u1EDAC KHI SO\u1EA0N):**
-` + manifest.map(
-    (m) => `- C\xE2u ${m.num} (${typeDisplayNames[m.type] || m.type}, ${m.score}\u0111): M\u1EE9c \u0111\u1ED9 [${m.levelCode} - ${m.levelLabel}] \u2014 B\xE0i h\u1ECDc [${m.lessonName}]${m.specRequirement ? ` | Y\xEAu c\u1EA7u \u0111\u1ED1i chi\u1EBFu t\u1EEB c\u1ED9t "M\u1EE9c \u0111\u1ED9 ki\u1EC3m tra, \u0111\xE1nh gi\xE1": "${m.specRequirement}"` : ""}`
-  ).join("\n") + `
-T\u1ED5ng s\u1ED1 c\xE2u b\u1EAFt bu\u1ED9c: ${manifest.length} c\xE2u.
-` : "";
-  const examTitleLabel = data.examType ? `B\xC0I KI\u1EC2M TRA ${data.examType.toUpperCase()}` : "B\xC0I KI\u1EC2M TRA \u0110\u1ECANH K\u1EF2";
-  const wordRefText = (data.referenceFiles || []).map(
+  const wordRefText = (effectiveData.referenceFiles || []).map(
     (f) => f.docxText ? `--- T\xC0I LI\u1EC6U THAM KH\u1EA2O (${f.name}) ---
 ${f.docxText}
 --- H\u1EBET ---` : ""
   ).filter(Boolean).join("\n\n");
-  const isOmrSheet = data.examFormat === "omr-sheet";
-  const examCodeLabel = (data.examCode || "").trim();
-  const headerFormatPrompt = isOmrSheet ? `**1. HEADER \u0110\u1EC0 THI M\u1EAAU PHI\u1EBEU T\xD4 TR\u1EAEC NGHI\u1EC6M (B\u1EAET BU\u1ED8C \u2014 KH\xD4NG C\xD3 KHUNG \u0110I\u1EC2M & L\u1EDCI NH\u1EACN X\xC9T):**
-  - **B\u1EAET BU\u1ED8C:** B\u1ECDc ph\u1EA7n ti\xEAu \u0111\u1EC1 \u0111\u1EA7u trang cho \u0111\u1EBFn ch\u1EEF '\u0110\u1EC0 B\xC0I' v\xE0o th\u1EBB \`<div class="exam-header-block" style="text-align: center;">...</div>\`.
-  - T\u1EA1o b\u1EA3ng ti\xEAu \u0111\u1EC1 kh\xF4ng vi\u1EC1n \`<table class="omr-header-table header-table" border="0" style="width:100%; border:none !important; border-collapse:collapse;">\` g\u1ED3m 2 c\u1ED9t c\xE2n gi\u1EEFa (C\u1ED9t tr\xE1i 45%: **TR\u01AF\u1EDCNG THCS ........................** / *N\u0103m h\u1ECDc ....*; C\u1ED9t ph\u1EA3i 55%: **${examTitleLabel}** / **M\xD4N: ${subjectStr.toUpperCase()}** / *Th\u1EDDi gian l\xE0m b\xE0i: ${data.duration} Ph\xFAt*).
-  - Ngay d\u01B0\u1EDBi \u0111\xF3 t\u1EA1o b\u1EA3ng th\xF4ng tin th\xED sinh kh\xF4ng vi\u1EC1n \`<table class="omr-candidate-table" border="0" style="width:100%; border:none !important; border-collapse:collapse; margin-top:6px;">\`:
-    + C\u1ED9t tr\xE1i: \`<b>H\u1ECD v\xE0 t\xEAn th\xED sinh:</b> ................................................... &nbsp;&nbsp; <b>S\u1ED1 b\xE1o danh:</b> ......................\`
-    ${examCodeLabel ? `+ C\u1ED9t ph\u1EA3i (\xF4 \u0111\xF3ng khung \`class="omr-exam-code-cell"\`, vi\u1EC1n \`1.5px solid #000\`): \`<b>M\xE3 \u0111\u1EC1: ${examCodeLabel}</b>\`` : ""}
-  - **TUY\u1EC6T \u0110\u1ED0I KH\xD4NG** t\u1EA1o b\u1EA3ng "\u0110i\u1EC3m | L\u1EDDi nh\u1EADn x\xE9t c\u1EE7a th\u1EA7y (c\xF4) gi\xE1o".
-  - Ti\xEAu \u0111\u1EC1 gi\u1EEFa: \`<h2 style="text-align: center; font-weight: bold; margin: 12px 0;"><b>\u0110\u1EC0 B\xC0I</b></h2>\`` : `**1. HEADER \u0110\u1EC0 THI V\xC0 KH\u1ED0I TI\xCAU \u0110\u1EC0 (B\u1EAET BU\u1ED8C \u2014 KH\xD4NG D\xD9NG CHU\u1ED6I D\u1EA4U CH\u1EA4M "......."):**
-  - **B\u1EAET BU\u1ED8C:** B\u1ECDc to\xE0n b\u1ED9 ph\u1EA7n th\xF4ng tin t\u1EEB \u0111\u1EA7u trang cho \u0111\u1EBFn ch\u1EEF '\u0110\u1EC0 B\xC0I' v\xE0o th\u1EBB \`<div class="exam-header-block" style="text-align: center;">...</div>\`.
-  - B\xEAn trong kh\u1ED1i ti\xEAu \u0111\u1EC1 n\xE0y, k\u1EBB b\u1EA3ng kh\xF4ng vi\u1EC1n (\`<table class="header-table" border="0" style="width:100%; border:none !important; border-collapse:collapse;">\`) g\u1ED3m 2 c\u1ED9t:
-    + **C\u1ED9t Tr\xE1i (45%):** Ch\u1EE9a b\u1EA3ng con kh\xF4ng vi\u1EC1n \`class="header-fill-table"\` \u0111\u1EC3 c\xE1c d\xF2ng th\u1EB3ng h\xE0ng tuy\u1EC7t \u0111\u1ED1i (KH\xD4NG d\xF9ng chu\u1ED7i d\u1EA5u ch\u1EA5m \`....\` th\u1EE7 c\xF4ng):
-      \`\`\`html
-      <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TR\u01AF\u1EDCNG THCS</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">L\u1EDBp:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">H\u1ECD v\xE0 t\xEAn:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-      </table>
-      \`\`\`
-    + **C\u1ED9t Ph\u1EA3i (55%, c\u0103n gi\u1EEFa):**
-      \`<b>${examTitleLabel}</b><br>M\xD4N: ${subjectStr.toUpperCase()}<br><i>Th\u1EDDi gian l\xE0m b\xE0i: ${data.duration} Ph\xFAt</i>\`
-  - **KHUNG \u0110I\u1EC2M & NH\u1EACN X\xC9T (B\u1EAET BU\u1ED8C):**
-    Ngay d\u01B0\u1EDBi Header, k\u1EBB b\u1EA3ng (\`<table border="1" style="width:100%; border-collapse:collapse;">\`):
-    * C\u1ED9t 1 (30% width, cao 80px): **\u0110i\u1EC3m**
-    * C\u1ED9t 2 (70% width, cao 80px): **L\u1EDDi nh\u1EADn x\xE9t c\u1EE7a th\u1EA7y (c\xF4) gi\xE1o:** (\u0110\u1EC3 tr\u1ED1ng)
-  - Ti\xEAu \u0111\u1EC1 gi\u1EEFa: \`<h2 style="text-align: center; font-weight: bold; margin: 15px 0;"><b>\u0110\u1EC0 B\xC0I</b></h2>\``;
-  const type1Info = activeByKey.get("type1");
-  const type2Info = activeByKey.get("type2");
-  const type3Info = activeByKey.get("type3");
-  const type4Info = activeByKey.get("type4");
-  const essayInfo = activeByKey.get("essay");
-  const part1GridPrompt = type1Info ? isOmrSheet ? `- **TUY\u1EC6T \u0110\u1ED0I KH\xD4NG** t\u1EA1o b\u1EA3ng "C\xE2u 1, 2... | \u0110\xE1p \xE1n" \u1EDF \u0111\u1EA7u ${type1Info.phanLabel} (v\xEC h\u1ECDc sinh t\xF4 tr\u1EF1c ti\u1EBFp tr\xEAn Phi\u1EBFu TLTN).` : `- **B\u1EAET BU\u1ED8C:** Ngay d\u01B0\u1EDBi ti\xEAu \u0111\u1EC1 ${type1Info.phanLabel}, t\u1EA1o **KHUNG TR\u1EA2 L\u1EDCI CHO H\u1ECCC SINH** (B\u1EA3ng 2 d\xF2ng: d\xF2ng 1 ghi C\xE2u 1..${type1Info.total}, d\xF2ng 2 "\u0110\xE1p \xE1n" \u0111\u1EC3 tr\u1ED1ng; n\u1EBFu nhi\u1EC1u h\u01A1n 10 c\xE2u th\xEC chia t\u1ED1i \u0111a 10 c\xE2u/h\xE0ng \u0111\u1EC3 kh\xF4ng b\u1ECB tr\xE0n c\u1ED9t v\xE0 gi\u1EEF ch\u1EEF "\u0110\xE1p \xE1n" tr\xEAn 1 d\xF2ng).` : "";
-  const part1SectionPrompt = type1Info ? `**${type1Info.phanLabel}. TR\u1EAEC NGHI\u1EC6M NHI\u1EC0U L\u1EF0A CH\u1ECCN (${type1Info.total} c\xE2u):**
-  ${part1GridPrompt}
-  - **\u0110\u1ECANH D\u1EA0NG C\xC2U H\u1ECEI (QUAN TR\u1ECCNG):**
-    M\u1ED7i c\xE2u h\u1ECFi B\u1EAET BU\u1ED8C d\xF9ng th\u1EBB \`<p>\` ri\xEAng cho l\u1EDDi d\u1EABn v\xE0 4 th\u1EBB \`<p>\` ri\xEAng cho 4 \u0111\xE1p \xE1n A, B, C, D:
-    \`<p><b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y) [N\u1ED9i dung c\xE2u h\u1ECFi]</p>\`
-    \`<p><b>A.</b> ...</p>\`
-    \`<p><b>B.</b> ...</p>\`
-    \`<p><b>C.</b> ...</p>\`
-    \`<p><b>D.</b> ...</p>\`
-    *(M\u1EE9c \u0111\u1ED9 l\u1EA5y \u0110\xDANG t\u1EEB B\u1EA3ng \xE1nh x\u1EA1: NB=Bi\u1EBFt, TH=Hi\u1EC3u, VD=V\u1EADn d\u1EE5ng)*
-  - **PH\xC2N B\u1ED4 \u0110\xC1P \xC1N \u0110\xDANG C\xC2N B\u1EB0NG TUY\u1EC6T \u0110\u1ED0I (QUAN TR\u1ECCNG):**
-    + T\u1ED5ng s\u1ED1 c\xE2u ${type1Info.phanLabel} l\xE0 ${type1Info.total} c\xE2u. S\u1ED1 l\u01B0\u1EE3ng \u0111\xE1p \xE1n \u0111\xFAng A, B, C, D ph\u1EA3i **C\xC2N B\u1EB0NG T\u01AF\u01A0NG \u0110\u1ED0I** (m\u1ED7i \u0111\xE1p \xE1n xu\u1EA5t hi\u1EC7n kho\u1EA3ng ${Math.floor(type1Info.total / 4)} \u0111\u1EBFn ${Math.ceil(type1Info.total / 4)} l\u1EA7n).
-    + X\xE1o tr\u1ED9n th\u1EE9 t\u1EF1 ng\u1EABu nhi\xEAn, KH\xD4NG l\u1EB7p l\u1EA1i c\xF9ng m\u1ED9t ch\u1EEF c\xE1i qu\xE1 2 c\xE2u li\xEAn ti\u1EBFp, KH\xD4NG d\u1ED3n v\xE0o \u0111\xE1p \xE1n B.` : "";
-  const part2Prompt = type2Info ? isOmrSheet ? `**${type2Info.phanLabel}. \u0110\xDANG/SAI (D\u1EA0NG PHI\u1EBEU T\xD4 \u2014 KH\xD4NG K\u1EBA B\u1EA2NG \u0110/S):**
-  - Ti\xEAu \u0111\u1EC1: ${type2Info.phanLabel}. \u0110\xDANG/SAI (Th\xED sinh t\xF4 \u0110\xFAng ho\u1EB7c Sai cho m\u1ED7i \xFD a, b, c, d tr\xEAn Phi\u1EBFu tr\u1EA3 l\u1EDDi tr\u1EAFc nghi\u1EC7m)...
-  - V\u1EDBi m\u1ED7i c\xE2u h\u1ECFi:
-    + Vi\u1EBFt l\u1EDDi d\u1EABn (k\xE8m \u0111\xFAng th\u1EBB \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y)\`).
-    + **KH\xD4NG** k\u1EBB b\u1EA3ng c\xF3 c\u1ED9t \u0110 | S. Li\u1EC7t k\xEA c\xE1c m\u1EC7nh \u0111\u1EC1 b\xEAn d\u01B0\u1EDBi b\u1EB1ng c\xE1c \u0111o\u1EA1n v\u0103n ri\xEAng:
-      \`<p class="omr-tf-item"><b>a)</b> [N\u1ED9i dung m\u1EC7nh \u0111\u1EC1 a]</p>\`
-      \`<p class="omr-tf-item"><b>b)</b> [N\u1ED9i dung m\u1EC7nh \u0111\u1EC1 b]</p>\`
-      \`<p class="omr-tf-item"><b>c)</b> [N\u1ED9i dung m\u1EC7nh \u0111\u1EC1 c]</p>\`
-      \`<p class="omr-tf-item"><b>d)</b> [N\u1ED9i dung m\u1EC7nh \u0111\u1EC1 d]</p>\`` : `**${type2Info.phanLabel}. \u0110\xDANG/SAI:**
-  - Ti\xEAu \u0111\u1EC1: ${type2Info.phanLabel}. \u0110\xDANG/SAI...
-  - V\u1EDBi m\u1ED7i c\xE2u h\u1ECFi:
-    + Vi\u1EBFt l\u1EDDi d\u1EABn (k\xE8m \u0111\xFAng th\u1EBB \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y)\`).
-    + K\u1EBB **B\u1EA2NG 3 C\u1ED8T** (b\u1EAFt bu\u1ED9c): | L\u1EC7nh h\u1ECFi | \u0110 | S |
-    + C\xE1c d\xF2ng: a), b), c), d) [N\u1ED9i dung m\u1EC7nh \u0111\u1EC1] | | |` : "";
-  const part3Prompt = type3Info ? isOmrSheet ? `**${type3Info.phanLabel}. GH\xC9P N\u1ED0I (CH\u1EC8 2 C\u1ED8T \u2014 KH\xD4NG C\xD3 C\u1ED8T "GH\xC9P N\u1ED0I"/"TR\u1EA2 L\u1EDCI"):**
-  - Ti\xEAu \u0111\u1EC1: ${type3Info.phanLabel}. GH\xC9P N\u1ED0I... (m\u1ED7i c\xE2u c\xF3 \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y)\`).
-  - **B\u1EAET BU\u1ED8C** ch\u1EC9 k\u1EBB **B\u1EA2NG 2 C\u1ED8T** (\`<table class="omr-matching-table" border="1" style="width:100%; table-layout:fixed; border-collapse:collapse;">\`): **C\u1ED9t A** (50%, \u0111\xE1nh s\u1ED1 1., 2., 3., 4....) | **C\u1ED9t B** (50%, \u0111\xE1nh ch\u1EEF A., B., C., D....). Tuy\u1EC7t \u0111\u1ED1i KH\xD4NG t\u1EA1o c\u1ED9t th\u1EE9 3 "Gh\xE9p n\u1ED1i" ho\u1EB7c "Tr\u1EA3 l\u1EDDi".` : `**${type3Info.phanLabel}. GH\xC9P N\u1ED0I:**
-  - Ti\xEAu \u0111\u1EC1: ${type3Info.phanLabel}. GH\xC9P N\u1ED0I... (m\u1ED7i c\xE2u c\xF3 \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y)\`).
-  - K\u1EBB **B\u1EA2NG 3 C\u1ED8T**: | C\u1ED9t A | C\u1ED9t B | Gh\xE9p n\u1ED1i |` : "";
-  const part4Prompt = type4Info ? `**${type4Info.phanLabel}. \u0110I\u1EC0N KHUY\u1EBET (${type4Info.total} c\xE2u):**
-  - Ti\xEAu \u0111\u1EC1: ${type4Info.phanLabel}. \u0110I\u1EC0N KHUY\u1EBET...
-  - M\u1ED7i c\xE2u ghi r\xF5 \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y)\` v\xE0 ch\u1ED7 tr\u1ED1ng \`.............\` r\xF5 r\xE0ng.` : "";
-  const essayPrompt = essayInfo ? `**${essayInfo.phanLabel}. T\u1EF0 LU\u1EACN (${essayInfo.total} c\xE2u \u2014 T\u1ED5ng 3.0 \u0111i\u1EC3m):**
-  - Ti\xEAu \u0111\u1EC1: ${essayInfo.phanLabel}. T\u1EF0 LU\u1EACN...
-  - M\u1ED7i c\xE2u ghi r\xF5 \`<b>C\xE2u X.</b> (M\u1EE9c \u0111\u1ED9 - B\xE0i Y) (x.x \u0111i\u1EC3m)\` \u0111\xFAng theo ph\xE2n ph\u1ED1i \u0111i\u1EC3m.` : "";
-  const answerKeyLines = activeTypes.map((t) => {
-    if (t.key === "type1")
-      return `  - ${t.phanLabel} (Tr\u1EAFc nghi\u1EC7m): B\u1EA3ng \u0111\xE1p \xE1n ngang (D\xF2ng 1: \`C\xE2u | 1 | 2 ... | ${t.total}\`, D\xF2ng 2: \`\u0110\xE1p \xE1n | ...\`), kh\u1EDBp 100% v\u1EDBi \u0111\u1EC1 b\xE0i.`;
-    if (t.key === "type2")
-      return `  - ${t.phanLabel} (\u0110\xFAng/Sai): V\u1EDBi m\u1ED7i c\xE2u h\u1ECFi, k\u1EBB b\u1EA3ng 3 c\u1ED9t (Ph\u01B0\u01A1ng \xE1n | \u0110\xFAng | Sai) v\xE0 \u0111\xE1nh d\u1EA5u X v\xE0o \xF4 t\u01B0\u01A1ng \u1EE9ng.`;
-    if (t.key === "type3")
-      return `  - ${t.phanLabel} (Gh\xE9p n\u1ED1i): \u0110\xE1p \xE1n d\u1EA1ng li\u1EC7t k\xEA (VD: 1-B, 2-A...) ho\u1EB7c b\u1EA3ng.`;
-    if (t.key === "type4")
-      return `  - ${t.phanLabel} (\u0110i\u1EC1n khuy\u1EBFt): \u0110\xE1p \xE1n t\u1EEB kh\xF3a.`;
-    return `  - ${t.phanLabel} (T\u1EF1 lu\u1EADn): **B\u1EAET BU\u1ED8C** k\u1EBB b\u1EA3ng 3 c\u1ED9t cho m\u1ED7i c\xE2u t\u1EF1 lu\u1EADn: | \xDD/B\u01B0\u1EDBc gi\u1EA3i | N\u1ED9i dung tr\u1EA3 l\u1EDDi chi ti\u1EBFt | \u0110i\u1EC3m |. Thang \u0111i\u1EC3m chia nh\u1ECF \u0111\u1EBFn **0.25 \u0111i\u1EC3m** ho\u1EB7c **0.5 \u0111i\u1EC3m** cho t\u1EEBng \xFD, t\u1ED5ng ${t.phanLabel} ch\xEDnh x\xE1c l\xE0 **3.0 \u0111i\u1EC3m** (T\u1ED5ng to\xE0n b\xE0i: **10.0 \u0111i\u1EC3m**).`;
-  }).join("\n");
-  const sectionPromptsBlock = [
-    part1SectionPrompt,
-    part2Prompt,
-    part3Prompt,
-    part4Prompt,
-    essayPrompt
-  ].filter(Boolean).join("\n\n  ");
+  const officialExamSummary = isBackupMode ? extractCompactExamSummaryForBackupPrompt(backupContext.officialExamHtml) : "";
+  const officialExtracted = isBackupMode ? extractOfficialQuestionsStructured(backupContext.officialExamHtml) : null;
+  const officialEssayBlacklist = isBackupMode && officialExtracted && officialExtracted.essayQuestions.length > 0 ? officialExtracted.essayQuestions.map((q) => `- [T\u1EF0 LU\u1EACN \u0110\u1EC0 CH\xCDNH TH\u1EE8C - C\xE2u ${q.qNum}]: ${q.fullText.replace(/\n+/g, " | ")}`).join("\n") : "";
+  const backupAntiDuplicationBlock = isBackupMode ? `
+**CH\u1EBE \u0110\u1ED8 SINH \u0110\u1EC0 D\u1EF0 PH\xD2NG \u0110\u1ED8C L\u1EACP \u2014 B\u1EAET BU\u1ED8C KH\xC1C H\u1EB2N >= 70%\u2013100% N\u1ED8I DUNG SO V\u1EDAI \u0110\u1EC0 CH\xCDNH TH\u1EE8C:**
+B\u1EA1n \u0111ang bi\xEAn so\u1EA1n **\u0110\u1EC0 D\u1EF0 PH\xD2NG (\u0110\u1EC0 T\u01AF\u01A0NG \u0110\u01AF\u01A0NG)** cho \u0111\u1EE3t ki\u1EC3m tra l\u1EA1i / ph\xF2ng thi d\u1EF1 ph\xF2ng tr\xEAn c\xF9ng Ma tr\u1EADn & B\u1EA3ng \u0111\u1EB7c t\u1EA3.
+1. **KH\u1EDAP 100% KHUNG C\xC2U H\u1ECEI & THANG \u0110I\u1EC2M:** Sinh \u0110\xDANG s\u1ED1 l\u01B0\u1EE3ng, \u0110\xDANG d\u1EA1ng th\u1EE9c (tuy\u1EC7t \u0111\u1ED1i KH\xD4NG th\xEAm d\u1EA1ng ngo\xE0i schema), \u0110\xDANG b\xE0i h\u1ECDc, \u0110\xDANG m\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c (\`NB\`, \`TH\`, \`VD\`) v\xE0 \u0110\xDANG \u0111i\u1EC3m s\u1ED1 kh\xF3a c\u1EE9ng c\u1EE7a t\u1EEBng c\xE2u.
+2. **Y\xCAU C\u1EA6U KH\xC1C BI\u1EC6T N\u1ED8I DUNG NGHI\xCAM NG\u1EB6T (>= 70%\u2013100% C\xC2U H\u1ECEI HO\xC0N TO\xC0N M\u1EDAI):**
+   - **TUY\u1EC6T \u0110\u1ED0I C\u1EA4M** ch\u1EC9 s\u1EEDa v\xE0i t\u1EEB, thay \u0111\u1ED5i 1-2 con s\u1ED1 nh\u1ECF, ho\u1EB7c \u0111\u1EA3o th\u1EE9 t\u1EF1 c\xE2u h\u1ECFi c\u1EE7a \u0110\u1EC1 ch\xEDnh th\u1EE9c r\u1ED3i bi\u1EBFn th\xE0nh \u0110\u1EC1 d\u1EF1 ph\xF2ng!
+   - **\xCDt nh\u1EA5t 70% \u0111\u1EBFn 100% c\xE2u h\u1ECFi** (t\u1EEB Tr\u1EAFc nghi\u1EC7m, \u0110\xFAng/Sai \u0111\u1EBFn Gh\xE9p n\u1ED1i) PH\u1EA2I ki\u1EC3m tra **kh\xEDa c\u1EA1nh ki\u1EBFn th\u1EE9c kh\xE1c / g\xF3c h\u1ECFi kh\xE1c / t\xECnh hu\u1ED1ng th\u1EF1c t\u1EBF kh\xE1c / v\xED d\u1EE5 minh h\u1ECDa kh\xE1c / \u0111o\u1EA1n l\u1EC7nh Scratch m\u1EDBi** trong c\xF9ng Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t c\u1EE7a b\xE0i h\u1ECDc \u0111\xF3.
+   - \u0110\u1ED5i ho\xE0n to\xE0n ng\u1EEF c\u1EA3nh, nh\xE2n v\u1EADt, \u0111\u1ED1i t\u01B0\u1EE3ng d\u1EEF li\u1EC7u, b\u1ED9 ph\u01B0\u01A1ng \xE1n nhi\u1EC5u v\xE0 c\xE2u d\u1EABn.
+3. **B\u1EAET BU\u1ED8C \u0110\u1ED4I M\u1EDAI 100% T\u1EA4T C\u1EA2 C\xC1C C\xC2U T\u1EF0 LU\u1EACN (0% SAO CH\xC9P):**
+   - **TUY\u1EC6T \u0110\u1ED0I C\u1EA4M** l\u1EA5y l\u1EA1i y nguy\xEAn ho\u1EB7c vi\u1EBFt na n\xE1 b\xE0i to\xE1n/t\xECnh hu\u1ED1ng T\u1EF1 lu\u1EADn c\u1EE7a \u0110\u1EC1 ch\xEDnh th\u1EE9c!
+   - Ph\u1EA3i ngh\u0129 ra **B\xC0I TO\xC1N HO\xC0N TO\xC0N M\u1EDAI** (ch\u1EE7 \u0111\u1EC1 th\u1EF1c t\u1EBF m\u1EDBi, d\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o/\u0111\u1EA7u ra m\u1EDBi, thu\u1EADt to\xE1n/k\u1ECBch b\u1EA3n Scratch m\u1EDBi, y\xEAu c\u1EA7u ph\xE2n t\xEDch m\u1EDBi) c\xF3 c\xF9ng m\u1EE9c \u0111\u1ED9 nh\u1EADn th\u1EE9c v\xE0 \u0111\xFAng \u0111i\u1EC3m kh\xF3a c\u1EE9ng.
+4. **\u0110\u1ED2NG B\u1ED8 2 CHI\u1EC0U B\u1EA2NG \u0110\u1EB6C T\u1EA2 (\`updatedSpecDescriptions\`):**
+   - N\u1EBFu c\xE2u h\u1ECFi \u1EDF \u0110\u1EC1 d\u1EF1 ph\xF2ng khai th\xE1c m\u1ED9t kh\xEDa c\u1EA1nh YCC\u0110 m\u1EDBi h\u1EE3p l\u1EC7 theo Ch\u01B0\u01A1ng tr\xECnh GDPT 2018 c\u1EE7a b\xE0i h\u1ECDc m\xE0 d\xF2ng \`yeuCauCanDat\` hi\u1EC7n t\u1EA1i trong B\u1EA3ng \u0111\u1EB7c t\u1EA3 ch\u01B0a n\xEAu t\u01B0\u1EDDng minh, h\xE3y \u0111i\u1EC1n b\u1ED5 sung ng\u1EAFn g\u1ECDn v\xE0o tr\u01B0\u1EDDng \`updatedSpecDescriptions\` \u0111\xFAng \`lessonName\` v\xE0 m\u1EE9c \u0111\u1ED9 (\`bietAddition\`, \`hieuAddition\` ho\u1EB7c \`vanDungAddition\`) \u0111\u1EC3 h\u1EC7 th\u1ED1ng t\u1EF1 \u0111\u1ED9ng c\u1EADp nh\u1EADt \u0111\u1ED3ng b\u1ED9 B\u1EA3ng \u0111\u1EB7c t\u1EA3.
+${officialEssayBlacklist ? `
+**C\xC1C C\xC2U T\u1EF0 LU\u1EACN \u0110\u1EC0 CH\xCDNH TH\u1EE8C (DANH S\xC1CH \u0110EN \u2014 C\u1EA4M L\u1EA4Y L\u1EA0I D\u01AF\u1EDAI M\u1ECCI H\xCCNH TH\u1EE8C):**
+${officialEssayBlacklist}
+` : ""}
+**TO\xC0N B\u1ED8 N\u1ED8I DUNG \u0110\u1EC0 CH\xCDNH TH\u1EE8C C\u1EA6N TR\xC1NH TR\xD9NG L\u1EB6P (BLACKLIST):**
+\`\`\`
+${officialExamSummary}
+\`\`\`
+` : "";
   const prompt = `
-  D\u1EF1a tr\xEAn **B\u1EA3ng \u0111\u1EB7c t\u1EA3** sau (HTML):
-  ${specsContent}
-  ${manifestLines}
-  ${wordRefText ? `
-**N\u1ED8I DUNG T\xC0I LI\u1EC6U THAM KH\u1EA2O WORD:**
+H\xE3y bi\xEAn so\u1EA1n d\u1EEF li\u1EC7u JSON cho **${isBackupMode ? "\u0110\u1EC0 D\u1EF0 PH\xD2NG (T\u01AF\u01A0NG \u0110\u01AF\u01A0NG)" : "\u0110\u1EC0 THI CH\xCDNH TH\u1EE8C"}** m\xF4n **${subjectStr}**, kh\u1ED1i **${effectiveData.grade || ""}**, lo\u1EA1i \u0111\u1EC1 **${effectiveData.examType || "\u0110\u1ECBnh k\u1EF3"}** (${effectiveData.duration || 45} ph\xFAt).
+${compactSpecsSection}
+**KHUNG C\xC2U H\u1ECEI KH\xD3A C\u1EE8NG (B\u1EAET BU\u1ED8C KH\u1EDAP 100% \u2014 T\u1ED4NG ${totalGlobalQuestions} C\xC2U):**
+${sectionSummaryLines}
+
+**DANH S\xC1CH CHI TI\u1EBET T\u1EEANG C\xC2U H\u1ECEI (1 \u2192 ${totalGlobalQuestions}):**
+${detailedBlueprintLines}
+${backupAntiDuplicationBlock}
+${wordRefText ? `
+**T\xC0I LI\u1EC6U THAM KH\u1EA2O WORD:**
 ${wordRefText}
 ` : ""}
-  ${data.referenceFiles && data.referenceFiles.length > 0 ? `**N\u1ED8I DUNG THAM KH\u1EA2O T\u1EEA T\xC0I LI\u1EC6U \u0110\xCDNH K\xC8M (\u01AFU TI\xCAN S\u1EEC D\u1EE4NG \u0110\u1EC2 T\u1EA0O C\xC2U H\u1ECEI).**` : ""}
-  ${data.additionalNotes ? `**GHI CH\xDA B\u1ED4 SUNG T\u1EEA NG\u01AF\u1EDCI D\xD9NG (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6):**
-${data.additionalNotes}` : ""}
-  ${preSelectedQuestionsText}
+${effectiveData.additionalNotes ? `
+**GHI CH\xDA B\u1ED4 SUNG T\u1EEA GI\xC1O VI\xCAN (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6):**
+${effectiveData.additionalNotes}
+` : ""}
+${preSelectedQuestionsText}
+${scratchInstruction}
 
-  H\xE3y so\u1EA1n th\u1EA3o **\u0110\u1EC0 THI HO\xC0N CH\u1EC8NH** v\xE0 **H\u01AF\u1EDANG D\u1EAAN CH\u1EA4M** (\u0110\xE1p \xE1n) tu\xE2n th\u1EE7 nghi\xEAm ng\u1EB7t \u0111\u1ECBnh d\u1EA1ng v\u0103n b\u1EA3n m\u1EABu (MAU DE.pdf).
-  
-  ${scratchInstruction}
-  ${structureInstructions}
-  ${validationInstructions}
-
-  **Y\xCAU C\u1EA6U \u0110\u1ECANH D\u1EA0NG B\u1EA2NG (TABLE GRID):**
-  - T\u1EA5t c\u1EA3 c\xE1c b\u1EA3ng trong \u0111\u1EC1 (B\u1EA3ng trong n\u1ED9i dung c\xE2u h\u1ECFi, b\u1EA3ng \u0111\xE1p \xE1n) **B\u1EAET BU\u1ED8C** s\u1EED d\u1EE5ng \u0111\u1ECBnh d\u1EA1ng **Table Grid** (\u0111\u01B0\u1EDDng k\u1EBB \u0111\u01A1n, li\u1EC1n m\u1EA1ch, m\xE0u \u0111en).
-  - S\u1EED d\u1EE5ng th\u1EBB <table border="1" style="border-collapse: collapse; width: 100%;"> v\xE0 CSS: border: 1px solid black; border-collapse: collapse;
-
-  **Y\xCAU C\u1EA6U H\xCCNH TH\u1EE8C & N\u1ED8I DUNG:**
-
-  ${headerFormatPrompt}
-
-  ${sectionPromptsBlock}
-
-  **H\u01AF\u1EDANG D\u1EAAN CH\u1EA4M V\xC0 THANG \u0110I\u1EC2M (Cu\u1ED1i t\xE0i li\u1EC7u):**
-  - Ti\xEAu \u0111\u1EC1: H\u01AF\u1EDANG D\u1EAAN CH\u1EA4M V\xC0 THANG \u0110I\u1EC2M.
-  - \u0110\xE1nh s\u1ED1 ph\u1EA7n trong H\u01B0\u1EDBng d\u1EABn ch\u1EA5m PH\u1EA2I kh\u1EDBp 100% v\u1EDBi \u0111\u1EC1 b\xE0i (${activeTypes.map((t) => `${t.phanLabel} (${t.shortName})`).join(", ")}):
-${answerKeyLines}
-  
-  **\u0110\u1ECANH D\u1EA0NG C\xC2U H\u1ECEI C\xD3 B\u1EA2NG:**
-  - V\u1EDBi b\u1EA5t k\u1EF3 c\xE2u h\u1ECFi n\xE0o c\xF3 ch\u1EE9a b\u1EA3ng d\u1EEF li\u1EC7u, b\u1EA3ng \u0111\xF3 ph\u1EA3i \u0111\u01B0\u1EE3c k\u1EBB khung r\xF5 r\xE0ng (Table Grid). Tuy\u1EC7t \u0111\u1ED1i kh\xF4ng \u0111\u1EC3 \u1EA9n vi\u1EC1n.
-
-  **Y\xCAU C\u1EA6U OUTPUT:**
-  1. Ch\u1EC9 xu\u1EA5t ra Full HTML Document (<!DOCTYPE html>...). 
-  2. Font Times New Roman, size 14pt, line-height 1.0.
-  3. KH\xD4NG tr\u1EA3 v\u1EC1 markdown.
-  4. CSS quan tr\u1ECDng (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6):
-     - body, p { text-align: justify; margin-top: 0pt; margin-bottom: 0pt; line-height: 1.0; }
-     - .exam-header-block, .exam-header-block p, .exam-header-block td, .exam-header-block th { text-align: center !important; }
-     - .header-table td:not(.omr-exam-code-cell), .header-table p, .header-fill-table td, .omr-header-table td, .omr-candidate-table td:not(.omr-exam-code-cell) { border: none !important; padding: 2px; text-align: left !important; vertical-align: top; }
-     - .omr-exam-code-cell { border: 1.5px solid #000 !important; text-align: center !important; padding: 6px 10px !important; font-weight: bold !important; }
-     - .header-dotted-cell { border: none !important; border-bottom: 1pt dotted #000 !important; }
-     - h1, h2, h3, h4, .exam-title { text-align: center !important; font-weight: bold !important; margin: 15px 0; text-transform: uppercase; }
-     - table { width: 100%; border-collapse: collapse !important; margin-bottom: 15px; border: 1px solid black !important; margin-left: auto; margin-right: auto; }
-     - td, th { border: 1px solid black !important; padding: 5px; vertical-align: top; text-align: justify; }
-     - thead tr, tr:first-child { text-align: center !important; }
-     - thead th, thead td, tr:first-child th, tr:first-child td { text-align: center !important; vertical-align: middle !important; }
-  `;
+**QUY T\u1EAEC CH\u1EA4T L\u01AF\u1EE2NG CHUY\xCAN M\xD4N & \u0110\u1ECANH D\u1EA0NG JSON (B\u1EAET BU\u1ED8C TU\xC2N TH\u1EE6):**
+1. **KH\xD4NG VI\u1EBET HTML B\u1EA2NG BI\u1EC2U:** Ch\u1EC9 tr\u1EA3 v\u1EC1 d\u1EEF li\u1EC7u JSON s\u1EA1ch \u0111\xFAng theo schema. H\u1EC7 th\u1ED1ng s\u1EBD t\u1EF1 \u0111\u1ED9ng render to\xE0n b\u1ED9 khung \u0111\u1EC1, b\u1EA3ng \u0111i\u1EC1n \u0111\xE1p \xE1n Ph\u1EA7n I, b\u1EA3ng \u0110\xFAng/Sai, b\u1EA3ng Gh\xE9p n\u1ED1i 2 c\u1ED9t \xD7 5 h\xE0ng v\xE0 H\u01B0\u1EDBng d\u1EABn ch\u1EA5m.
+2. **KH\xD4NG L\u1EB6P TI\u1EC0N T\u1ED0:** Trong \`stem\` KH\xD4NG vi\u1EBFt \`C\xE2u 1.\`, \`(NB - B\xE0i 2)\` hay \`(2.0 \u0111i\u1EC3m)\`; trong \`optionA..D\` KH\xD4NG vi\u1EBFt \`A.\`..\`D.\`; trong \`statements[].text\` KH\xD4NG vi\u1EBFt \`a)\`..\`d)\`; trong \`columnA[].text\` KH\xD4NG vi\u1EBFt \`1.\`..\`4.\`; trong \`columnB[].text\` KH\xD4NG vi\u1EBFt \`A.\`..\`D.\`. Kh\xF4ng g\xF5 l\u1EB7p t\u1EEB/l\u1EB7p ch\u1EEF trong ti\u1EBFng Vi\u1EC7t (nh\u01B0 "ng\u1EAFn ng\u1EAFn g\u1ECDn", "\u0111\u01B0\u1EE3c \u0111\u01B0\u1EE3c").
+3. **\u0110\xDANG M\u1EE8C \u0110\u1ED8 NH\u1EACN TH\u1EE8C (R\xC0NG BU\u1ED8C CHUY\xCAN M\xD4N NGHI\xCAM NG\u1EB6T):**
+   - **NB (Nh\u1EADn bi\u1EBFt):** Ch\u1EC9 h\u1ECFi ghi nh\u1EDB/nh\u1EADn di\u1EC7n kh\xE1i ni\u1EC7m, \u0111\u1EB7c \u0111i\u1EC3m, thao t\xE1c/c\xF4ng c\u1EE5 t\u01B0\u1EDDng minh \u0111\xFAng YCC\u0110 m\u1EE9c Bi\u1EBFt. **TUY\u1EC6T \u0110\u1ED0I KH\xD4NG** h\u1ECFi d\u1EA1ng "Tr\xECnh b\xE0y vai tr\xF2/\xFD ngh\u0129a/t\xE1c d\u1EE5ng" hay ph\xE2n t\xEDch s\xE2u \u1EDF c\xE2u NB (\u0111\xF3 l\xE0 m\u1EE9c Hi\u1EC3u).
+   - **TH (Th\xF4ng hi\u1EC3u):** Y\xEAu c\u1EA7u gi\u1EA3i th\xEDch b\u1EA3n ch\u1EA5t, tr\xECnh b\xE0y vai tr\xF2/\xFD ngh\u0129a, so s\xE1nh, ph\xE2n bi\u1EC7t, di\u1EC5n gi\u1EA3i k\u1EBFt qu\u1EA3 ho\u1EB7c t\xECm l\u1ED7i sai \u0111\xFAng YCC\u0110 m\u1EE9c Hi\u1EC3u.
+   - **VD (V\u1EADn d\u1EE5ng):** G\u1EAFn t\xECnh hu\u1ED1ng th\u1EF1c t\u1EBF/h\u1ECDc t\u1EADp c\u1EE5 th\u1EC3, x\u1EED l\xFD d\u1EEF li\u1EC7u ho\u1EB7c thi\u1EBFt k\u1EBF thu\u1EADt to\xE1n/gi\u1EA3i ph\xE1p \u0111\xFAng YCC\u0110 m\u1EE9c V\u1EADn d\u1EE5ng. \u0110\u1EB7c bi\u1EC7t v\u1EDBi **b\xE0i h\u1ECDc th\u1EF1c h\xE0nh / ph\u1EA7n m\u1EC1m m\xF4 ph\u1ECFng**, c\xE2u h\u1ECFi V\u1EADn d\u1EE5ng B\u1EAET BU\u1ED8C ph\u1EA3i g\u1EAFn v\u1EDBi t\xECnh hu\u1ED1ng thao t\xE1c c\u1EE5 th\u1EC3 v\xE0 n\xEAu \u0111\xFAng t\xEAn ph\u1EA7n m\u1EC1m (v\xED d\u1EE5: PhET, GeoGebra, Crocodile Physics, Scratch, Excel...).
+4. **R\xC0NG BU\u1ED8C PH\u1EA6N \u0110\xDANG/SAI (TUY\u1EC6T \u0110\u1ED0I KH\xD4NG VI PH\u1EA0M):**
+   - M\u1ED7i c\xE2u h\u1ECFi \u0110\xFAng/Sai c\xF3 \u0111\xFAng 4 m\u1EC7nh \u0111\u1EC1 \`a\`, \`b\`, \`c\`, \`d\`.
+   - **B\u1EAET BU\u1ED8C** c\xF3 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 \`isTrue: true\` v\xE0 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 \`isTrue: false\` (ch\u1EC9 ch\u1EA5p nh\u1EADn t\u1EF7 l\u1EC7 **2 \u0110\xFAng - 2 Sai**, **3 \u0110\xFAng - 1 Sai**, ho\u1EB7c **1 \u0110\xFAng - 3 Sai**).
+   - **TUY\u1EC6T \u0110\u1ED0I C\u1EA4M** c\u1EA3 4 m\u1EC7nh \u0111\u1EC1 \u0111\u1EC1u \`true\` ho\u1EB7c c\u1EA3 4 m\u1EC7nh \u0111\u1EC1 \u0111\u1EC1u \`false\`.
+5. **R\xC0NG BU\u1ED8C PH\u1EA6N GH\xC9P N\u1ED0I:**
+   - \u0110\xFAng 4 m\u1EE5c \u1EDF \`columnA\` (index 1..4) v\xE0 4 m\u1EE5c \u1EDF \`columnB\` (label A..D, \u0111\xE3 x\xE1o tr\u1ED9n th\u1EE9 t\u1EF1 so v\u1EDBi C\u1ED9t A).
+   - \`correctPairs\` g\u1ED3m \u0111\u1EE7 4 c\u1EB7p gh\xE9p n\u1ED1i 1-1 ch\xEDnh x\xE1c.
+6. **R\xC0NG BU\u1ED8C PH\u1EA6N T\u1EF0 LU\u1EACN:**
+   - M\u1ED7i c\xE2u T\u1EF1 lu\u1EADn PH\u1EA2I c\xF3 \`gradingRubric\` chia nh\u1ECF \u0111\u1EBFn \`0.25\` ho\u1EB7c \`0.5\` \u0111i\u1EC3m sao cho **t\u1ED5ng \u0111i\u1EC3m c\u1EE7a c\xE1c b\u01B0\u1EDBc trong \`gradingRubric\` b\u1EB1ng CH\xCDNH X\xC1C \u0111i\u1EC3m \u0111\xE3 kh\xF3a c\u1EE9ng c\u1EE7a c\xE2u \u0111\xF3** (v\xED d\u1EE5 c\xE2u 2.0 \u0111i\u1EC3m th\xEC t\u1ED5ng rubric = 2.0; c\xE2u 1.0 \u0111i\u1EC3m th\xEC t\u1ED5ng rubric = 1.0).
+`;
   let contents = prompt;
-  const supportedInlineFiles = (data.referenceFiles || []).filter((f) => {
-    if (!f?.base64) return false;
-    const lower = (f.name || "").toLowerCase();
-    if (lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".xlsx") || lower.endsWith(".xls")) {
-      return false;
+  const supportedInlineFiles = (effectiveData.referenceFiles || []).filter(
+    (f) => {
+      if (!f?.base64) return false;
+      const lower = (f.name || "").toLowerCase();
+      return !(lower.endsWith(".docx") || lower.endsWith(".doc") || lower.endsWith(".xlsx") || lower.endsWith(".xls"));
     }
-    return true;
-  });
+  );
   if (supportedInlineFiles.length > 0) {
     contents = {
       parts: [
@@ -2831,27 +4830,168 @@ ${answerKeyLines}
       ]
     };
   }
-  let finalSystemInstruction = SYSTEM_INSTRUCTION;
-  if (data.useTikZ) {
-    finalSystemInstruction += "\n\nB\u1EAET BU\u1ED8C: N\u1EBFu c\xE2u h\u1ECFi c\u1EA7n h\xECnh \u1EA3nh minh h\u1ECDa, h\xE3y sinh m\xE3 l\u1EC7nh TikZ chu\u1EA9n x\xE1c.";
+  let finalSystemInstruction = SYSTEM_INSTRUCTION + "\n\nB\u1EAET BU\u1ED8C: Ch\u1EC9 xu\u1EA5t d\u1EEF li\u1EC7u JSON \u0111\xFAng schema. Tuy\u1EC7t \u0111\u1ED1i kh\xF4ng sinh th\xEAm d\u1EA1ng c\xE2u h\u1ECFi kh\xF4ng c\xF3 trong schema. Trong c\xE2u \u0110\xFAng/Sai (a,b,c,d), b\u1EAFt bu\u1ED9c c\xF3 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 \u0110\xFAng (true) v\xE0 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 Sai (false).";
+  if (isBackupMode) {
+    finalSystemInstruction += "\nB\u1EAET BU\u1ED8C KHI T\u1EA0O \u0110\u1EC0 D\u1EF0 PH\xD2NG: \xCDt nh\u1EA5t 70%\u2013100% n\u1ED9i dung c\xE2u h\u1ECFi ph\u1EA3i KH\xC1C H\u1EB2N \u0110\u1EC1 ch\xEDnh th\u1EE9c (kh\xF4ng \u0111\u01B0\u1EE3c ch\u1EC9 s\u1EEDa v\xE0i t\u1EEB hay \u0111\u1EA3o th\u1EE9 t\u1EF1 c\xE2u). \u0110\u1EB7c bi\u1EC7t 100% c\xE2u T\u1EF1 lu\u1EADn ph\u1EA3i l\xE0 b\xE0i to\xE1n/t\xECnh hu\u1ED1ng/k\u1ECBch b\u1EA3n Scratch M\u1EDAI HO\xC0N TO\xC0N, tuy\u1EC7t \u0111\u1ED1i kh\xF4ng l\u1EA5y l\u1EA1i \u0111\u1EC1 t\u1EF1 lu\u1EADn c\u0169.";
   }
-  const temp = typeof data.temperature === "number" && Number.isFinite(data.temperature) ? Math.min(1, Math.max(0, data.temperature)) : 0.6;
-  const response = await generateContentWithFallback(
+  const temp = typeof effectiveData.temperature === "number" && Number.isFinite(effectiveData.temperature) ? Math.min(1, Math.max(0, effectiveData.temperature)) : isBackupMode ? 0.85 : 0.6;
+  const responseSchema = buildExamResponseSchema(activeTypeKeySet, isBackupMode);
+  const requestConfig = {
+    systemInstruction: finalSystemInstruction,
+    temperature: temp,
+    responseMimeType: "application/json",
+    responseSchema
+  };
+  const firstRun = await generateContentWithFallback(
     aiModeOrModel,
     "exam",
     contents,
-    {
-      systemInstruction: finalSystemInstruction,
-      temperature: temp
-    }
+    requestConfig
   );
-  const text = response.text || "L\u1ED7i t\u1EA1o \u0111\u1EC1 thi.";
-  const cleanedText = text.replace(/```html/g, "").replace(/```/g, "").trim();
-  if (cleanedText.includes("L\u1ED7i: Kh\xF4ng th\u1EC3 sinh c\xE2u h\u1ECFi") || cleanedText.startsWith("L\u1ED7i:")) {
-    throw new Error(cleanedText);
+  let parsed = sanitizeAndParseJson(
+    firstRun.response.text || "",
+    null
+  );
+  let validation = validateStructuredExamJson(parsed, blueprint);
+  let distinctCheck = isBackupMode ? validateBackupExamDistinctness(
+    parsed,
+    blueprint,
+    backupContext.officialExamHtml
+  ) : null;
+  let finalMeta = {
+    modelUsed: firstRun.modelUsed,
+    modelDisplayName: firstRun.modelDisplayName,
+    thinkingLevel: firstRun.thinkingLevel,
+    thinkingLabel: firstRun.thinkingLabel,
+    modeLabel: firstRun.modeLabel
+  };
+  const scoreCandidate = (p, v, d) => {
+    if (!p) return -1e4;
+    let score = 0;
+    if (v.valid) score += 500;
+    else score -= v.issues.length * 40;
+    if (d) {
+      if (d.allEssaysDistinct) score += 300;
+      else score -= d.overlappingEssays.length * 250;
+      if (d.meets70PercentRule) score += 200;
+      score += d.distinctPercent * 2;
+    }
+    return score;
+  };
+  const maxRepairAttempts = isBackupMode ? 2 : 1;
+  for (let attempt = 0; attempt < maxRepairAttempts; attempt++) {
+    const needsStructuralRepair = !parsed || !validation.valid;
+    const needsDistinctnessRepair = Boolean(distinctCheck && !distinctCheck.passed);
+    if (!needsStructuralRepair && !needsDistinctnessRepair) {
+      break;
+    }
+    const repairSections = [];
+    if (needsStructuralRepair) {
+      const issueSummary = validation.issues.slice(0, 12).map((i) => `- ${i.message}`).join("\n");
+      repairSections.push(
+        `**1. L\u1ED6I C\u1EA4U TR\xDAC / T\u1EF6 L\u1EC6 \u0110\xDANG-SAI C\u1EA6N S\u1EECA NGAY:**
+${issueSummary}
+- \u0110\u1EA3m b\u1EA3o \u0111\u1EE7 ch\xEDnh x\xE1c s\u1ED1 c\xE2u c\u1EE7a t\u1EEBng ph\u1EA7n.
+- M\u1ED6I c\xE2u \u0110\xFAng/Sai (a, b, c, d) B\u1EAET BU\u1ED8C c\xF3 \xEDt nh\u1EA5t 1 m\u1EC7nh \u0111\u1EC1 \`isTrue: true\` v\xE0 1 m\u1EC7nh \u0111\u1EC1 \`isTrue: false\` (C\u1EA4M 4 \u0110\xFAng ho\u1EB7c 4 Sai).`
+      );
+    }
+    if (needsDistinctnessRepair && distinctCheck) {
+      const overlapLines = distinctCheck.overlappingQuestions.slice(0, 18).map(
+        (o) => `- **C\xE2u ${o.backupQNum} (${o.type === "essay" ? "T\u1EF0 LU\u1EACN \u2014 B\u1EAET BU\u1ED8C \u0110\u1ED4I 100%" : o.type})** \u0111ang b\u1ECB tr\xF9ng/gi\u1ED1ng t\u1EDBi ${Math.round(o.similarity * 100)}% v\u1EDBi C\xE2u ${o.matchedOfficialQNum} c\u1EE7a \u0110\u1EC1 ch\xEDnh th\u1EE9c ("${o.officialPreview}...")`
+      ).join("\n");
+      repairSections.push(
+        `**2. VI PH\u1EA0M CH\u1ED0NG TR\xD9NG L\u1EB6P \u0110\u1EC0 D\u1EF0 PH\xD2NG (HI\u1EC6N M\u1EDAI KH\xC1C ${distinctCheck.distinctPercent}%, Y\xCAU C\u1EA6U B\u1EAET BU\u1ED8C >= 70% V\xC0 100% C\xC2U T\u1EF0 LU\u1EACN KH\xC1C HO\xC0N TO\xC0N):**
+C\xE1c c\xE2u b\u1ECB ph\xE1t hi\u1EC7n gi\u1ED1ng/na n\xE1 \u0110\u1EC1 ch\xEDnh th\u1EE9c g\u1ED3m:
+${overlapLines}
+
+**M\u1EC6NH L\u1EC6NH B\u1EAET BU\u1ED8C KHI VI\u1EBET L\u1EA0I:**
+- **VI\u1EBET M\u1EDAI HO\xC0N TO\xC0N 100%** t\u1EA5t c\u1EA3 c\xE1c c\xE2u b\u1ECB li\u1EC7t k\xEA \u1EDF tr\xEAn (\u0111\u1EB7c bi\u1EC7t M\u1ECCI c\xE2u T\u1EF1 lu\u1EADn b\u1ECB tr\xF9ng).
+- Tuy\u1EC7t \u0111\u1ED1i KH\xD4NG gi\u1EEF l\u1EA1i ng\u1EEF c\u1EA3nh, b\xE0i to\xE1n, s\u1ED1 li\u1EC7u, t\xECnh hu\u1ED1ng, nh\xE2n v\u1EADt, \u0111o\u1EA1n m\xE3 Scratch hay c\xE2u d\u1EABn c\u0169; h\xE3y ch\u1ECDn m\u1ED9t g\xF3c ki\u1EBFn th\u1EE9c kh\xE1c / b\xE0i to\xE1n th\u1EF1c ti\u1EC5n ho\xE0n to\xE0n kh\xE1c trong c\xF9ng Y\xEAu c\u1EA7u c\u1EA7n \u0111\u1EA1t c\u1EE7a b\xE0i h\u1ECDc \u0111\xF3.
+- Gi\u1EEF nguy\xEAn nh\u1EEFng c\xE2u \u0111\xE3 \u0111\u1EA1t \u0111\u1ED9 kh\xE1c bi\u1EC7t t\u1ED1t v\xE0 tr\u1EA3 v\u1EC1 TO\xC0N B\u1ED8 JSON ho\xE0n ch\u1EC9nh \u0111\u1EE7 ${totalGlobalQuestions} c\xE2u.`
+      );
+    }
+    const repairPrompt = `${prompt}
+
+**Y\xCAU C\u1EA6U S\u1EECA L\u1ED6I H\u1EACU KI\u1EC2M L\u1EA6N ${attempt + 1} (B\u1EAET BU\u1ED8C KH\u1EAEC PH\u1EE4C TRI\u1EC6T \u0110\u1EC2):**
+${repairSections.join("\n\n")}`;
+    try {
+      const retryContents = typeof contents === "string" ? repairPrompt : {
+        ...contents,
+        parts: [
+          ...(contents.parts || []).slice(0, -1),
+          { text: repairPrompt }
+        ]
+      };
+      const retryRun = await generateContentWithFallback(
+        aiModeOrModel,
+        "exam",
+        retryContents,
+        requestConfig
+      );
+      const retryParsed = sanitizeAndParseJson(
+        retryRun.response.text || "",
+        null
+      );
+      if (retryParsed) {
+        const retryValidation = validateStructuredExamJson(
+          retryParsed,
+          blueprint
+        );
+        const retryDistinct = isBackupMode ? validateBackupExamDistinctness(
+          retryParsed,
+          blueprint,
+          backupContext.officialExamHtml
+        ) : null;
+        if (scoreCandidate(retryParsed, retryValidation, retryDistinct) > scoreCandidate(parsed, validation, distinctCheck)) {
+          parsed = retryParsed;
+          validation = retryValidation;
+          distinctCheck = retryDistinct;
+          finalMeta = {
+            modelUsed: retryRun.modelUsed,
+            modelDisplayName: retryRun.modelDisplayName,
+            thinkingLevel: retryRun.thinkingLevel,
+            thinkingLabel: retryRun.thinkingLabel,
+            modeLabel: retryRun.modeLabel
+          };
+        }
+      }
+    } catch {
+      break;
+    }
   }
-  const processed = postProcessExamHtml(cleanedText, specsContent, data);
-  return processed.html;
+  if (!parsed) {
+    throw new Error(
+      "AI kh\xF4ng tr\u1EA3 v\u1EC1 d\u1EEF li\u1EC7u \u0111\u1EC1 thi \u0111\xFAng c\u1EA5u tr\xFAc JSON. Vui l\xF2ng th\u1EED t\u1EA1o l\u1EA1i \u0111\u1EC1 thi."
+    );
+  }
+  const renderedHtml = renderExamFromJson(parsed, blueprint, effectiveData);
+  let updatedSpecsHtml;
+  if (isBackupMode && Array.isArray(parsed.updatedSpecDescriptions) && parsed.updatedSpecDescriptions.length > 0) {
+    const merged = mergeBackupSpecUpdatesIntoSpecsHtml(
+      specsContent,
+      parsed.updatedSpecDescriptions
+    );
+    if (merged.didUpdate) {
+      updatedSpecsHtml = merged.updatedSpecsHtml;
+    }
+  }
+  return {
+    html: renderedHtml,
+    ...updatedSpecsHtml ? { updatedSpecsHtml } : {},
+    ...finalMeta
+  };
+}
+async function serverGenerateBackupExam(specsContent, officialExamHtml, data, aiModeOrModel) {
+  const backupExamCode = !data.examCode || data.examCode.trim() === "101" ? "201" : data.examCode;
+  return serverGenerateStep3Exam(
+    specsContent,
+    {
+      ...data,
+      examCode: backupExamCode
+    },
+    aiModeOrModel,
+    { officialExamHtml }
+  );
 }
 
 // server/apiApp.ts
@@ -2859,6 +4999,12 @@ var MAX_FILES_PER_REQUEST = 20;
 function formatApiError(err, fallbackMessage) {
   const rawMessage = typeof err?.message === "string" ? err.message : "";
   const status = typeof err?.status === "number" ? err.status : typeof err?.statusCode === "number" ? err.statusCode : 500;
+  if (status === 504 || status === 408 || err?.name === "AbortError" || rawMessage.toLowerCase().includes("timed out")) {
+    return {
+      status: 504,
+      message: "M\xE1y ch\u1EE7 AI x\u1EED l\xFD qu\xE1 th\u1EDDi gian (\u0111\xE3 t\u1EF1 \u0111\u1ED9ng chuy\u1EC3n m\xF4 h\xECnh d\u1EF1 ph\xF2ng). Vui l\xF2ng th\u1EED l\u1EA1i ho\u1EB7c ch\u1ECDn ch\u1EBF \u0111\u1ED9 'Ti\u1EBFt ki\u1EC7m & Nhanh (\u01AFu ti\xEAn Flash)'."
+    };
+  }
   if (status === 403 || rawMessage.includes("PERMISSION_DENIED") || rawMessage.includes("API_KEY_INVALID")) {
     return {
       status: 403,
@@ -2889,6 +5035,23 @@ async function handleHealth(_req, res) {
     hasGeminiKey: Boolean(process.env.GEMINI_API_KEY)
   });
 }
+async function handleGetModels(req, res) {
+  if (req.method && req.method !== "GET") {
+    return res.status(405).json({ error: "Method Not Allowed" });
+  }
+  try {
+    const force = req.query?.refresh === "1";
+    const catalog = await getValidModels(force);
+    return res.status(200).json(catalog);
+  } catch (err) {
+    console.error("Error in /api/gemini/models:", err);
+    const { status, message } = formatApiError(
+      err,
+      "Kh\xF4ng th\u1EC3 l\u1EA5y danh s\xE1ch model AI kh\u1EA3 d\u1EE5ng."
+    );
+    return res.status(status).json({ error: message });
+  }
+}
 async function handleConvertMatrix(req, res) {
   if (req.method && req.method !== "POST") {
     return res.status(405).json({ error: "Method Not Allowed" });
@@ -2898,8 +5061,8 @@ async function handleConvertMatrix(req, res) {
     if (!isValidFilePayload(file)) {
       return res.status(400).json({ error: "Thi\u1EBFu d\u1EEF li\u1EC7u file ma tr\u1EADn h\u1EE3p l\u1EC7." });
     }
-    const html = await serverConvertMatrixFileToHtml(file);
-    return res.status(200).json({ html });
+    const result = await serverConvertMatrixFileToHtml(file);
+    return res.status(200).json(result);
   } catch (err) {
     console.error("Error in /api/gemini/convert-matrix:", err);
     const { status, message } = formatApiError(
@@ -2938,8 +5101,8 @@ async function handleBatchExtractQuestions(req, res) {
     if (!Array.isArray(files) || files.length === 0 || files.length > MAX_FILES_PER_REQUEST || !files.every(isValidFilePayload)) {
       return res.status(400).json({ error: "Danh s\xE1ch file c\xE2u h\u1ECFi kh\xF4ng h\u1EE3p l\u1EC7." });
     }
-    const questions = await serverBatchExtractQuestions(files);
-    return res.status(200).json({ questions });
+    const result = await serverBatchExtractQuestions(files);
+    return res.status(200).json(result);
   } catch (err) {
     console.error("Error in /api/gemini/batch-extract-questions:", err);
     const { status, message } = formatApiError(
@@ -2958,12 +5121,12 @@ async function handleGenerateMatrix(req, res) {
     if (!data || typeof data !== "object" || !data.questionConfig || !Array.isArray(selectedLessonIds)) {
       return res.status(400).json({ error: "D\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o \u0111\u1EC3 t\u1EA1o ma tr\u1EADn kh\xF4ng h\u1EE3p l\u1EC7." });
     }
-    const html = await serverGenerateStep1Matrix(
+    const result = await serverGenerateStep1Matrix(
       data,
       selectedLessonIds,
       aiMode
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err) {
     console.error("Error in /api/gemini/matrix:", err);
     const { status, message } = formatApiError(err, "L\u1ED7i API Gemini.");
@@ -2979,13 +5142,13 @@ async function handleGenerateSpecs(req, res) {
     if (typeof matrixContent !== "string" || !data || typeof data !== "object" || !Array.isArray(selectedLessonIds)) {
       return res.status(400).json({ error: "D\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o \u0111\u1EC3 t\u1EA1o b\u1EA3ng \u0111\u1EB7c t\u1EA3 kh\xF4ng h\u1EE3p l\u1EC7." });
     }
-    const html = await serverGenerateStep2Specs(
+    const result = await serverGenerateStep2Specs(
       matrixContent,
       data,
       selectedLessonIds,
       aiMode
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err) {
     console.error("Error in /api/gemini/specs:", err);
     const { status, message } = formatApiError(err, "L\u1ED7i API Gemini.");
@@ -3001,14 +5164,38 @@ async function handleGenerateExam(req, res) {
     if (typeof specsContent !== "string" || !data || typeof data !== "object" || !data.questionConfig) {
       return res.status(400).json({ error: "D\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o \u0111\u1EC3 sinh \u0111\u1EC1 thi kh\xF4ng h\u1EE3p l\u1EC7." });
     }
-    const html = await serverGenerateStep3Exam(
+    const result = await serverGenerateStep3Exam(
       specsContent,
       data,
       aiMode || modelName
     );
-    return res.status(200).json({ html });
+    return res.status(200).json(result);
   } catch (err) {
     console.error("Error in /api/gemini/exam:", err);
+    const { status, message } = formatApiError(err, "L\u1ED7i API Gemini.");
+    return res.status(status).json({ error: message });
+  }
+}
+async function handleGenerateBackupExam(req, res) {
+  if (req.method && req.method !== "POST") {
+    return res.status(405).json({ error: "Method Not Allowed" });
+  }
+  try {
+    const { specsContent, officialExamHtml, data, aiMode, modelName } = req.body || {};
+    if (typeof specsContent !== "string" || typeof officialExamHtml !== "string" || !officialExamHtml.trim() || !data || typeof data !== "object" || !data.questionConfig) {
+      return res.status(400).json({
+        error: "D\u1EEF li\u1EC7u \u0111\u1EA7u v\xE0o \u0111\u1EC3 t\u1EA1o \u0110\u1EC1 d\u1EF1 ph\xF2ng kh\xF4ng h\u1EE3p l\u1EC7 (thi\u1EBFu B\u1EA3ng \u0111\u1EB7c t\u1EA3 ho\u1EB7c \u0110\u1EC1 ch\xEDnh th\u1EE9c)."
+      });
+    }
+    const result = await serverGenerateBackupExam(
+      specsContent,
+      officialExamHtml,
+      data,
+      aiMode || modelName
+    );
+    return res.status(200).json(result);
+  } catch (err) {
+    console.error("Error in /api/gemini/backup-exam:", err);
     const { status, message } = formatApiError(err, "L\u1ED7i API Gemini.");
     return res.status(status).json({ error: message });
   }
@@ -3022,12 +5209,14 @@ function registerApiRoutes(app) {
   });
   app.use(express.json({ limit: "50mb" }));
   app.get("/api/health", handleHealth);
+  app.get("/api/gemini/models", handleGetModels);
   app.post("/api/gemini/convert-matrix", handleConvertMatrix);
   app.post("/api/gemini/extract-info", handleExtractInfo);
   app.post("/api/gemini/batch-extract-questions", handleBatchExtractQuestions);
   app.post("/api/gemini/matrix", handleGenerateMatrix);
   app.post("/api/gemini/specs", handleGenerateSpecs);
   app.post("/api/gemini/exam", handleGenerateExam);
+  app.post("/api/gemini/backup-exam", handleGenerateBackupExam);
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API route not found" });
   });
@@ -3043,9 +5232,11 @@ export {
   handleBatchExtractQuestions,
   handleConvertMatrix,
   handleExtractInfo,
+  handleGenerateBackupExam,
   handleGenerateExam,
   handleGenerateMatrix,
   handleGenerateSpecs,
+  handleGetModels,
   handleHealth,
   registerApiRoutes
 };

@@ -4,10 +4,21 @@ import { INFORMATICS_SPECS_REFERENCE } from "../services/informaticsSpecs.ts";
 import {
   buildCompactMatrixForSpecsPrompt,
   buildCompactSpecsForExamPrompt,
-  postProcessExamHtml,
+  extractCompactExamSummaryForBackupPrompt,
+  extractOfficialQuestionsStructured,
+  mergeBackupSpecUpdatesIntoSpecsHtml,
   reconcileMatrixHtml,
   reconcileSpecsHtml,
+  resolveSpecsGroundTruth,
 } from "./matrixSync.ts";
+import {
+  buildExamRenderBlueprint,
+  buildExamResponseSchema,
+  renderExamFromJson,
+  validateBackupExamDistinctness,
+  validateStructuredExamJson,
+  type StructuredExamJson,
+} from "./examJsonRenderer.ts";
 import type { InputData, QuestionBankItem } from "../types.ts";
 import {
   getActiveQuestionTypes,
@@ -40,24 +51,11 @@ export interface GeminiExecutionMeta {
   modeLabel: string;
 }
 
-const STATIC_FLASH_FALLBACK = [
-  "gemini-4-hydrogen",
-  "gemini-3.8-flash",
-  "gemini-2.5-flash",
-  "gemini-3-flash-preview",
-];
+const STATIC_FLASH_FALLBACK = ["gemini-4-hydrogen", "gemini-3.8-flash"];
 
-const STATIC_FLASH_LITE_FALLBACK = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.1-flash-lite",
-  "gemini-2.5-flash-lite",
-];
+const STATIC_FLASH_LITE_FALLBACK = ["gemini-3.5-flash-lite"];
 
-const STATIC_PRO_FALLBACK = [
-  "gemini-4-neon",
-  "gemini-2.5-pro",
-  "gemini-3.1-pro-preview",
-];
+const STATIC_PRO_FALLBACK = ["gemini-4-neon"];
 
 const MODEL_CACHE_TTL_MS = 15 * 60 * 1000;
 let cachedAi: GoogleGenAI | null = null;
@@ -96,8 +94,11 @@ function isDeprecatedOrNonTextModel(id: string): boolean {
   const lower = id.toLowerCase();
   if (
     lower.endsWith("-latest") ||
-    lower.includes("gemini-1.5") ||
-    lower.includes("gemini-2.0") ||
+    lower.includes("gemini-1.") ||
+    lower.includes("gemini-2.") ||
+    lower.includes("gemini-3.1") ||
+    lower.includes("gemini-3-flash") ||
+    lower.includes("gemini-3-pro") ||
     lower === "gemini-pro" ||
     lower.startsWith("gemini-pro-") ||
     lower.includes("gemma") ||
@@ -191,7 +192,7 @@ export async function getValidModels(
             !id.includes("lite")
         );
         const flashLiteCandidates = rawNames.filter(
-          (id) => id.includes("lite") && (id.includes("flash") || id.includes("3.1"))
+          (id) => id.includes("lite") && id.includes("flash")
         );
         const proCandidates = rawNames.filter(
           (id) => id.includes("pro") || id.includes("neon")
@@ -200,20 +201,11 @@ export async function getValidModels(
         const flash = rankByPreference(flashCandidates, [
           "gemini-4-hydrogen",
           "gemini-3.8-flash",
-          "gemini-2.5-flash",
-          "gemini-3-flash-preview",
         ]);
         const flashLite = rankByPreference(flashLiteCandidates, [
           "gemini-3.5-flash-lite",
-          "gemini-3.1-flash-lite",
-          "gemini-2.5-flash-lite",
         ]);
-        const pro = rankByPreference(proCandidates, [
-          "gemini-4-neon",
-          "gemini-2.5-pro",
-          "gemini-3.1-pro-preview",
-          "gemini-3-pro-preview",
-        ]);
+        const pro = rankByPreference(proCandidates, ["gemini-4-neon"]);
 
         if (flash.length > 0 || flashLite.length > 0 || pro.length > 0) {
           const catalog: ValidModelCatalog = {
@@ -281,16 +273,8 @@ export function formatModelDisplayName(modelId: string): string {
   const known: Record<string, string> = {
     "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-neon": "Gemini 4 Neon",
-    "gemini-4-carbon": "Gemini 4 Carbon",
-    "gemini-4-argon": "Gemini 4 Argon",
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.5-flash-lite": "Gemini 3.5 Flash Lite",
-    "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
-    "gemini-3-flash-preview": "Gemini 3 Flash",
-    "gemini-2.5-flash": "Gemini 2.5 Flash",
-    "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
-    "gemini-2.5-pro": "Gemini 2.5 Pro",
-    "gemini-3.1-pro-preview": "Gemini 3.1 Pro",
   };
   if (known[modelId]) return known[modelId];
   return modelId
@@ -482,22 +466,14 @@ function resolveThinkingLevelForModel(
   thinkingStrategy: ThinkingStrategy
 ): {
   level: ThinkingLevelValue;
-  sdkEnum?: ThinkingLevel;
-  budget?: number;
+  sdkEnum: ThinkingLevel;
 } {
-  // Gemini 4 series (gemini-4-hydrogen, gemini-4-neon, etc.):
-  // NEVER pass thinkingBudget or ThinkingLevel.MINIMAL (400 Bad Request).
+  // Gemini 4 series (gemini-4-hydrogen, gemini-4-neon):
+  // Uses ThinkingLevel ("low" / "high"), never ThinkingLevel.MINIMAL or legacy thinkingBudget.
   if (model.startsWith("gemini-4-")) {
     return thinkingStrategy === "high"
       ? { level: "high", sdkEnum: ThinkingLevel.HIGH }
       : { level: "low", sdkEnum: ThinkingLevel.LOW };
-  }
-
-  // Gemini 3.1 Flash Lite supports MINIMAL..HIGH
-  if (model.includes("3.1-flash-lite")) {
-    return thinkingStrategy === "high"
-      ? { level: "medium", sdkEnum: ThinkingLevel.MEDIUM }
-      : { level: "minimal", sdkEnum: ThinkingLevel.MINIMAL };
   }
 
   // Gemini 3.5 Flash Lite (fast economy fallback)
@@ -507,25 +483,10 @@ function resolveThinkingLevelForModel(
       : { level: "low", sdkEnum: ThinkingLevel.LOW };
   }
 
-  // Gemini 3.8 Flash & other Gemini 3.* series
-  if (model.startsWith("gemini-3")) {
-    return thinkingStrategy === "high"
-      ? { level: "high", sdkEnum: ThinkingLevel.HIGH }
-      : { level: "low", sdkEnum: ThinkingLevel.LOW };
-  }
-
-  // Legacy 2.5 fallback series (uses thinkingBudget, not thinkingLevel)
-  if (model.includes("2.5-pro")) {
-    return {
-      level: thinkingStrategy === "high" ? "high" : "low",
-      budget: thinkingStrategy === "high" ? 2048 : 512,
-    };
-  }
-
-  return {
-    level: thinkingStrategy === "high" ? "high" : "low",
-    budget: thinkingStrategy === "high" ? 2048 : 0,
-  };
+  // Gemini 3.8 Flash & active Gemini 3.x models use standard thinkingLevel
+  return thinkingStrategy === "high"
+    ? { level: "high", sdkEnum: ThinkingLevel.HIGH }
+    : { level: "low", sdkEnum: ThinkingLevel.LOW };
 }
 
 function buildConfigForModel(
@@ -538,7 +499,7 @@ function buildConfigForModel(
   const cfg: Record<string, any> = baseConfig ? { ...baseConfig } : {};
   const resolved = resolveThinkingLevelForModel(model, thinkingStrategy);
 
-  // Gemini 4 models reject legacy sampling params (temperature, topP, topK, candidateCount) and thinkingBudget
+  // Gemini 4 models reject legacy sampling params (temperature, topP, topK, candidateCount)
   if (model.startsWith("gemini-4-")) {
     delete cfg.temperature;
     delete cfg.topP;
@@ -548,13 +509,9 @@ function buildConfigForModel(
 
   if (stripThinking) {
     delete cfg.thinkingConfig;
-  } else if (resolved.sdkEnum !== undefined) {
+  } else {
     cfg.thinkingConfig = {
       thinkingLevel: resolved.sdkEnum,
-    };
-  } else if (resolved.budget !== undefined) {
-    cfg.thinkingConfig = {
-      thinkingBudget: resolved.budget,
     };
   }
 
@@ -1428,15 +1385,19 @@ export async function serverGenerateStep2Specs(
   2. **CẤU TRÚC BẢNG BẮT BUỘC (CHỈ GỒM ${activeTypes.length} DẠNG THỨC ĐANG CHỌN — TỔNG ${specsWidths.length} CỘT, TUYỆT ĐỐI KHÔNG THÊM CỘT DẠNG 0 CÂU):**
      Sử dụng chính xác cấu trúc Header sau:
      ${headerStructure}
-  3. **NỘI DUNG CỘT "Mức độ kiểm tra, đánh giá":**
-     - PHẢI điền nội dung chi tiết cho từng mức độ: **Biết**, **Hiểu**, **Vận dụng**.
-     - ${subjectStr.toLowerCase().includes("tin học") ? 'ƯU TIÊN sử dụng nội dung từ "TÀI LIỆU THAM KHẢO ĐẶC TẢ MÔN TIN HỌC" ở trên nếu bài học tương ứng có trong tài liệu.' : "Dựa vào kiến thức chuyên môn của môn học để soạn thảo nội dung chi tiết."}
-     - Nếu dữ liệu đầu vào (Yêu cầu cần đạt) bị thiếu hoặc chỉ có dấu "...", bạn CÓ TRÁCH NHIỆM tự soạn thảo nội dung Yêu cầu cần đạt chuẩn kiến thức kỹ năng cho bài học đó dựa trên tên bài, môn học và khối lớp.
+  3. **NỘI DUNG CỘT "Mức độ kiểm tra, đánh giá" (ĐỒNG BỘ CHUẨN GDPT 2018):**
+     - PHẢI viết **đầy đủ, trọn vẹn các chỉ báo Yêu cầu cần đạt (YCCĐ)** theo đúng Chương trình GDPT 2018 cho cả 3 mức độ **Biết**, **Hiểu**, **Vận dụng** của mỗi bài học — KHÔNG tóm tắt qua loa chỉ một ý hẹp — để đảm bảo đủ không gian kiến thức cho cả Đề chính thức lẫn Đề dự phòng khai thác.
+     - Phân tách rạch ròi chuẩn động từ hành vi theo 3 mức:
+       * **Biết:** Chỉ ghi các chỉ báo nhận diện, nêu tên, kể tên, liệt kê khái niệm/thành phần tường minh (KHÔNG đưa "Trình bày vai trò/ý nghĩa/so sánh" vào mức Biết).
+       * **Hiểu:** Ghi các chỉ báo giải thích, trình bày vai trò/ý nghĩa/tác dụng, so sánh, phân biệt, diễn giải nguyên lí/kết quả.
+       * **Vận dụng:** Ghi các chỉ báo xử lý tình huống thực tế, thiết kế giải pháp; nếu là bài thực hành/mô phỏng phải nêu rõ tên phần mềm/công cụ cụ thể (ví dụ: PhET, GeoGebra, Crocodile Physics, Scratch, Excel, PowerPoint...).
+     - ${subjectStr.toLowerCase().includes("tin học") ? 'ƯU TIÊN sử dụng và mở rộng đầy đủ nội dung từ "TÀI LIỆU THAM KHẢO ĐẶC TẢ MÔN TIN HỌC" ở trên nếu bài học tương ứng có trong tài liệu.' : "Dựa vào Chương trình GDPT 2018 của môn học để viết đầy đủ các chỉ báo YCCĐ chi tiết."}
+     - Nếu dữ liệu đầu vào (Yêu cầu cần đạt) bị thiếu hoặc chỉ có dấu "...", bạn CÓ TRÁCH NHIỆM tự soạn thảo đầy đủ các chỉ báo Yêu cầu cần đạt chuẩn GDPT 2018 cho bài học đó dựa trên tên bài, môn học và khối lớp.
      - TUYỆT ĐỐI KHÔNG ĐƯỢC để trống hoặc chỉ ghi dấu ba chấm "...".
      - Định dạng: 
-       <strong>Biết:</strong> [Nội dung chi tiết]<br/>
-       <strong>Hiểu:</strong> [Nội dung chi tiết]<br/>
-       <strong>Vận dụng:</strong> [Nội dung chi tiết]
+       <strong>Biết:</strong> [Đầy đủ các chỉ báo YCCĐ mức Biết]<br/>
+       <strong>Hiểu:</strong> [Đầy đủ các chỉ báo YCCĐ mức Hiểu]<br/>
+       <strong>Vận dụng:</strong> [Đầy đủ các chỉ báo YCCĐ mức Vận dụng]
   4. **CÁC CỘT ${activeDangList}:**
      - Điền CHÍNH XÁC mã câu hỏi (C1, C2, C13*, C17 (1.5đ)...) lấy đúng từng hàng và đúng từng dạng thức từ Ma trận sang. Giữ đúng số hàng bài học 1:1 với Ma trận và \`rowspan\` chính xác cho cột TT và Chủ đề (không tràn xuống Footer).
   5. **FOOTER (TỔNG KẾT) - KÍN KHUNG:**
@@ -1467,11 +1428,30 @@ export async function serverGenerateStep2Specs(
 export async function serverGenerateStep3Exam(
   specsContent: string,
   data: InputData,
-  aiModeOrModel?: string
-): Promise<{ html: string } & GeminiExecutionMeta> {
-  const questionConfig = data.questionConfig;
+  aiModeOrModel?: string,
+  backupContext?: { officialExamHtml: string }
+): Promise<{ html: string; updatedSpecsHtml?: string } & GeminiExecutionMeta> {
+  const isBackupMode = Boolean(backupContext?.officialExamHtml?.trim());
 
-  const subjectStr = data.subject || "";
+  // 1. Lock 100% ground truth from Specs (+ Official Exam essay scores when in Backup mode)
+  const groundTruth = resolveSpecsGroundTruth(
+    specsContent,
+    data,
+    backupContext?.officialExamHtml
+  );
+  const effectiveData: InputData = {
+    ...data,
+    questionConfig: groundTruth.questionConfig,
+    essayScoreDistribution: groundTruth.essayScoreDistribution,
+  };
+  const blueprint = buildExamRenderBlueprint(groundTruth);
+  const activeTypes = blueprint.activeTypes;
+  const activeTypeKeySet = new Set<QuestionTypeKey>(
+    activeTypes.map((t) => t.key)
+  );
+  const totalGlobalQuestions = blueprint.totalQuestions;
+
+  const subjectStr = effectiveData.subject || "";
   const subjectLower = subjectStr.toLowerCase();
   const isIT =
     subjectLower.includes("tin") ||
@@ -1481,144 +1461,77 @@ export async function serverGenerateStep3Exam(
 
   const scratchInstruction = isIT
     ? `**YÊU CẦU VỀ KHỐI LỆNH SCRATCH CHUẨN SCRATCHBLOCKS 3.0 (BẮT BUỘC TUÂN THỦ TUYỆT ĐỐI):**
-       1. **CHỦ ĐỀ:** Nếu câu hỏi thuộc chủ đề "Giải quyết vấn đề với sự trợ giúp của máy tính", **BẮT BUỘC CHỈ ĐƯỢC PHÉP** sử dụng ngôn ngữ lập trình **SCRATCH**. Tuyệt đối **KHÔNG** dùng Python, Pascal, hay C++.
-
-       2. **CẤM TUYỆT ĐỐI TỰ VẼ SVG, TIKZ HOẶC HTML/CSS GIẢ LẬP:**
-          - **CẤM AI** tự vẽ thẻ \`<svg>\`, **CẤM** dùng TikZ cho khối lệnh Scratch, **CẤM** tự sinh thẻ HTML/CSS kiểu \`<div class="scratch-canvas">\` hoặc \`<span class="scratch-block">\` hoặc mô tả văn bản giả lập thô.
-          - Hệ thống sẽ tự động dùng thư viện \`scratchblocks\` (Scratch 3.0) để render hình khối sắc nét từ thẻ \`[SCRATCH]...[/SCRATCH]\`.
-
-       3. **BẮT BUỘC DÙNG ĐÚNG TỪ KHÓA LỆNH CHUẨN SCRATCH 3.0 (TUYỆT ĐỐI KHÔNG TỰ BỊA TỪ GẦN NGHĨA):**
-          - Mọi đoạn khối lệnh Scratch (kể cả trong câu dẫn, đáp án **A, B, C, D**, bảng Đúng/Sai, hay Hướng dẫn chấm) **BẮT BUỘC** đặt trong \`[SCRATCH]...[/SCRATCH]\`, mỗi lệnh một dòng thuần túy (KHÔNG chèn \`<p>\`, \`<div>\`, \`<span>\` vào bên trong \`[SCRATCH]...[/SCRATCH]\`).
-          - **Sự kiện (màu vàng):** \`khi bấm vào @greenFlag\`, \`khi bấm phím [trắng v]\`, \`khi bấm vào nhân vật này\`, \`khi nhận [tin1 v]\`, \`phát tin [tin1 v]\`, \`phát tin [tin1 v] và đợi\`.
-          - **Biến số & Danh sách (màu cam):**
-            + Biến số: \`đặt [tên_biến v] thành (giá_trị)\`, \`thay đổi [tên_biến v] một lượng (giá_trị)\` (**KHÔNG** viết "tăng biến...", "gán biến..."), \`hiện biến số [tên_biến v]\`, \`ẩn biến số [tên_biến v]\`.
-            + Danh sách: \`thêm phần tử (giá_trị) vào trong [danh_sách v]\`, \`xóa phần tử thứ (1) của [danh_sách v]\`, \`Xóa hết tất cả trong liệt kê [danh_sách v]\`, \`thêm phần tử (giá_trị) tại vị trí (1) của [danh_sách v]\`, \`thay thế phần tử thứ (1) của danh sách [danh_sách v] bằng (giá_trị)\`, \`(phần tử thứ (1) của [danh_sách v])\`, \`(kích thước của [danh_sách v])\`, \`<[danh_sách v] chứa phần tử (giá_trị)?>\`.
-          - **Điều khiển (màu vàng cam):** \`lặp lại (số_lần)\`, \`liên tục\`, \`nếu <điều_kiện> thì\`, \`nếu <điều_kiện> thì ... không thì\`, \`lặp lại cho đến khi <điều_kiện>\`, \`đợi đến khi <điều_kiện>\`, \`đợi (1) giây\`, \`dừng lại [tất cả v]\`. Mọi khối bao quanh (C-block) **PHẢI** đóng bằng từ khóa \`hết\` (hoặc \`end\`) trên một dòng riêng.
-          - **Phép toán (màu xanh lá):** \`(() + ())\`, \`(() - ())\`, \`(() * ())\`, \`(() / ())\`, \`(() chia lấy dư ())\`, \`(lấy ngẫu nhiên từ (1) đến (10))\`, \`<() = ()>\`, \`<() > ()>\`, \`<() < ()>\`, \`<<> và <>>\`, \`<<> hoặc <>>\`, \`<không phải <>>\`, \`(kết hợp [chuỗi 1] [chuỗi 2])\`, \`(ký tự thứ (1) của chuỗi [chuỗi])\`, \`(độ dài của [chuỗi])\`, \`(làm tròn (x))\`.
-          - **Chuyển động, Hiển thị & Cảm biến:** \`di chuyển (10) bước\`, \`xoay @turnRight (15) độ\`, \`xoay @turnLeft (15) độ\`, \`đi tới điểm x: (0) y: (0)\`, \`bật lại nếu chạm cạnh\`, \`nói [nội_dung] trong (2) giây\`, \`nói [nội_dung]\`, \`hỏi [câu_hỏi] và đợi\`, \`(trả lời)\`, \`<đang chạm [cạnh v] ?>\`, \`<phím [trắng v] được bấm?>\`.
-
-       4. **QUY TẮC LỒNG GHÉP BIỂU THỨC PHỨC TẠP & VÍ DỤ MẪU CHUẨN:**
-          - Dùng đầy đủ \`(...)\` cho giá trị số/chuỗi/biến, \`<...>\` cho biểu thức logic đúng/sai, \`[... v]\` cho menu thả xuống.
-          [SCRATCH]
-          khi bấm vào @greenFlag
-          hỏi [Nhập số lượng:] và đợi
-          đặt [SL v] thành (trả lời)
-          nếu <(SL) > (10)> thì
-            đặt [Thành tiền v] thành ((SL) * (15000))
-          không thì
-            đặt [Thành tiền v] thành ((SL) * (18000))
-          hết
-          nói (kết hợp [Tổng tiền là: ] (Thành tiền))
-          [/SCRATCH]
-
-          Ví dụ khi khối lệnh nằm ngay trong đáp án A, B, C, D:
-          \`<p><b>A.</b> [SCRATCH]\nđi tới điểm x: (0) y: (0)\n[/SCRATCH]</p>\`
-      `
+1. Nếu câu hỏi thuộc chủ đề "Giải quyết vấn đề với sự trợ giúp của máy tính", **BẮT BUỘC CHỈ ĐƯỢC PHÉP** dùng ngôn ngữ **SCRATCH** (tuyệt đối KHÔNG dùng Python/Pascal/C++).
+2. **CẤM TUYỆT ĐỐI** tự viết thẻ \`<svg>\`, HTML/CSS giả lập, hoặc TikZ cho khối lệnh Scratch. Khi cần khối lệnh Scratch:
+   - Với lời dẫn câu hỏi: điền mã lệnh Scratch thuần túy (mỗi lệnh 1 dòng) vào trường \`scratchCode\` HOẶC đặt trong \`[SCRATCH]...[/SCRATCH]\` ở \`stem\`.
+   - Với đáp án A/B/C/D, mệnh đề Đúng/Sai, hoặc biểu điểm Tự luận: đặt trực tiếp trong \`[SCRATCH]...[/SCRATCH]\` (mỗi lệnh 1 dòng thuần túy, KHÔNG chèn thẻ HTML bên trong).
+3. **TỪ KHÓA LỆNH CHUẨN SCRATCH 3.0 TIẾNG VIỆT:**
+   - Sự kiện: \`khi bấm vào @greenFlag\`, \`khi bấm phím [trắng v]\`, \`khi bấm vào nhân vật này\`, \`khi nhận [tin1 v]\`, \`phát tin [tin1 v]\`.
+   - Biến số & Danh sách: \`đặt [biến v] thành (giá_trị)\`, \`thay đổi [biến v] một lượng (1)\`, \`thêm phần tử (x) vào trong [DS v]\`, \`xóa phần tử thứ (1) của [DS v]\`, \`(phần tử thứ (1) của [DS v])\`, \`(kích thước của [DS v])\`.
+   - Điều khiển: \`lặp lại (10)\`, \`liên tục\`, \`nếu <điều_kiện> thì\`, \`không thì\`, \`lặp lại cho đến khi <điều_kiện>\`, \`đợi (1) giây\`, \`dừng lại [tất cả v]\`. Mọi khối C-block PHẢI đóng bằng \`hết\` trên dòng riêng.
+   - Phép toán: \`(() + ())\`, \`(() - ())\`, \`(() * ())\`, \`(() / ())\`, \`(() chia lấy dư ())\`, \`<() = ()>\`, \`<() > ()>\`, \`<() < ()>\`, \`<<> và <>>\`, \`<<> hoặc <>>\`, \`<không phải <>>\`, \`(kết hợp [a] [b])\`.
+   - Chuyển động / Hiển thị / Cảm biến: \`di chuyển (10) bước\`, \`xoay @turnRight (15) độ\`, \`đi tới điểm x: (0) y: (0)\`, \`nói [nội_dung] trong (2) giây\`, \`nói [nội_dung]\`, \`hỏi [câu_hỏi] và đợi\`, \`(trả lời)\`.`
     : "";
 
-  const activeTypes = getActiveQuestionTypes(questionConfig);
-  const activeByKey = new Map<QuestionTypeKey, ActiveQuestionTypeInfo>();
-  activeTypes.forEach((t) => activeByKey.set(t.key, t));
+  // Build exact per-question locked blueprint table for the AI prompt
+  const typeFieldNameMap: Record<QuestionTypeKey, string> = {
+    type1: "mcqQuestions (Trắc nghiệm 4 lựa chọn)",
+    type2: "trueFalseQuestions (Đúng/Sai)",
+    type3: "matchingQuestions (Ghép nối)",
+    type4: "fillBlankQuestions (Điền khuyết)",
+    essay: "essayQuestions (Tự luận)",
+  };
 
-  const allEssayScores = [
-    ...(data.essayScoreDistribution?.biet || []),
-    ...(data.essayScoreDistribution?.hieu || []),
-    ...(data.essayScoreDistribution?.van_dung || []),
-  ];
-  const essayScoreText =
-    allEssayScores.length > 0
-      ? `Chi tiết điểm từng câu tự luận: ${allEssayScores.map((s) => s + "đ").join(", ")}.`
-      : "";
-
-  const sectionRanges = new Map<
-    QuestionTypeKey,
-    { startQ: number; endQ: number }
-  >();
-  let runningQCursor = 1;
-  activeTypes.forEach((t) => {
-    const startQ = runningQCursor;
-    const endQ = runningQCursor + t.total - 1;
-    sectionRanges.set(t.key, { startQ, endQ });
-    runningQCursor = endQ + 1;
-  });
-  const totalGlobalQuestions = runningQCursor - 1;
-
-  let structureInstructions =
-    `**CẤU TRÚC ĐỀ THI & QUY TẮC ĐÁNH SỐ CÂU LIÊN TỤC 1 → ${totalGlobalQuestions} (CHỈ BAO GỒM CÁC PHẦN CÓ CÂU HỎI — TUYỆT ĐỐI KHÔNG RESET HOẶC LẶP LẠI SỐ CÂU):**\n`;
-  activeTypes.forEach((t) => {
-    const range = sectionRanges.get(t.key)!;
-    const scoreDesc =
-      t.key === "essay"
-        ? `Tổng 3.0 điểm${essayScoreText ? ` (${essayScoreText})` : ""}`
-        : `${t.pointsPerQuestion}đ/câu`;
-    const rangeLabel =
-      range.startQ === range.endQ
-        ? `Câu ${range.startQ}`
-        : `từ Câu ${range.startQ} đến Câu ${range.endQ}`;
-    structureInstructions += `- ${t.phanLabel} (${t.fullName}): ${t.total} câu (${scoreDesc}) — đánh số liên tục **${rangeLabel}**.\n`;
-  });
-  structureInstructions += `- **CẤM TUYỆT ĐỐI** lặp lại số thứ tự câu hỏi giữa hai phần liền kề hoặc thêm dấu \`*\` vào tiêu đề câu hỏi trong Đề bài (viết đúng chuẩn \`<b>Câu ${totalGlobalQuestions}.</b>\`, KHÔNG viết \`Câu 13*.\`).\n`;
-
-  const countCheckLines = activeTypes
+  const sectionSummaryLines = activeTypes
     .map((t) => {
-      const range = sectionRanges.get(t.key)!;
+      const slots = blueprint.slotsByType.get(t.key) || [];
+      if (slots.length === 0) return "";
       const rangeStr =
-        range.startQ === range.endQ
-          ? `Câu ${range.startQ}`
-          : `Câu ${range.startQ} → Câu ${range.endQ}`;
-      if (t.key === "essay") {
-        return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu (${rangeStr}). Tổng điểm: 3.0 điểm. ${essayScoreText}`;
-      }
-      const totalPts = Math.round(t.total * (t.pointsPerQuestion || 0) * 100) / 100;
-      return `  - ${t.phanLabel} (${t.shortName}) phải có ĐÚNG ${t.total} câu (${rangeStr}). Tổng điểm: ${totalPts} điểm.`;
+        slots[0].num === slots[slots.length - 1].num
+          ? `Câu ${slots[0].num}`
+          : `Câu ${slots[0].num} → Câu ${slots[slots.length - 1].num}`;
+      const ptsDetail =
+        t.key === "essay"
+          ? ` — KHÓA CỨNG điểm từng câu: ${slots
+              .map((s) => `Câu ${s.num}: ${s.score} điểm`)
+              .join(", ")}`
+          : ` (${t.pointsPerQuestion}đ/câu)`;
+      return `- \`${typeFieldNameMap[t.key]}\`: BẮT BUỘC đúng **${slots.length} câu** (${rangeStr})${ptsDetail}`;
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  const detailedBlueprintLines = blueprint.allSlots
+    .map((s) => {
+      const lessonPart = s.lessonName ? ` | Bài: ${s.lessonName}` : "";
+      const reqPart = s.specRequirement ? ` | YCCĐ: ${s.specRequirement}` : "";
+      return `  - Câu ${s.num} [${s.type}] | Mức: ${s.levelCode} (${s.levelLabel}) | Điểm khóa cứng: ${s.score}đ${lessonPart}${reqPart}`;
     })
     .join("\n");
 
-  const validationInstructions = `
-  **QUY TẮC AN TOÀN & KHỚP TỶ LỆ 100% (BẮT BUỘC TUÂN THỦ TUYỆT ĐỐI):**
-  1. **KHỚP TỶ LỆ 100%:** Đề thi được tạo ra bắt buộc phải khớp hoàn chỉnh cả về số lượng câu hỏi lẫn mức độ nhận thức (Nhận biết - NB, Thông hiểu - TH, Vận dụng - VD) được quy định cụ thể tại mỗi ô của Ma trận và Bảng đặc tả.
-  2. **ĐỐI CHIẾU TỪNG CÂU VỚI CỘT "MỨC ĐỘ KIỂM TRA, ĐÁNH GIÁ" TRONG BẢNG ĐẶC TẢ (BẮT BUỘC):**
-     Trước khi viết BẤT KỲ câu hỏi nào (cả Trắc nghiệm lẫn Tự luận), bạn BẮT BUỘC phải đối chiếu câu hỏi đó với đúng mục tương ứng trong cột **"Mức độ kiểm tra, đánh giá"** của Bảng đặc tả (được trích chi tiết ngay trong Bảng ánh xạ bên dưới):
-     - **NB (Nhận biết):** Chỉ kiểm tra ghi nhớ/nhận diện khái niệm, định nghĩa, tên gọi, ký hiệu, thao tác hoặc đặc điểm tường minh đúng như mô tả mục *Biết*. KHÔNG yêu cầu suy luận bắc cầu.
-     - **TH (Thông hiểu):** BẮT BUỘC yêu cầu giải thích bản chất/cơ chế, so sánh, phân biệt, diễn giải kết quả hoặc phát hiện lỗi sai từ ví dụ cụ thể theo đúng mô tả mục *Hiểu*. Tuyệt đối không viết câu hỏi học vẹt định nghĩa rồi gắn nhãn TH.
-     - **VD (Vận dụng):** BẮT BUỘC gắn với tình huống thực tế, bối cảnh đời sống/học tập, xử lý số liệu hoặc giải quyết vấn đề thực tiễn theo đúng mô tả mục *Vận dụng*. Đối với câu Tự luận mức VD, phải có tình huống cụ thể và yêu cầu học sinh phân tích, thiết kế hoặc đề xuất giải pháp.
-  3. **CẤM TỰ Ý ĐỔI MỨC ĐỘ:** Tuyệt đối không được tự ý thay đổi nội dung câu hỏi hoặc nâng/hạ mức độ nhận thức của câu hỏi so với ma trận và bảng đặc tả gốc. Trên ma trận/bảng đặc tả ghi mức độ nào (ví dụ: Thông hiểu) thì câu hỏi tương ứng trong đề phải đúng chuẩn mức độ đó, không được lấy câu hỏi Vận dụng rồi gắn mác Thông hiểu.
-  4. **CƠ CHẾ KIỂM LỖI & BÁO CÁO (NẾU THẤT BẠI):**
-     Nếu bất kỳ câu hỏi nào được yêu cầu trong Ma trận hoặc Bảng đặc tả mà bạn KHÔNG thể đáp ứng đúng mức độ nhận thức tương ứng (do kho dữ liệu câu hỏi, tài liệu đính kèm, hoặc ghi chú không có đủ thông tin hoặc mâu thuẫn), bạn **PHẢI DỪNG QUÁ TRÌNH SINH ĐỀ** ngay lập tức và chỉ trả về duy nhất một thông báo lỗi chi tiết theo định dạng sau:
-     "Lỗi: Không thể sinh câu hỏi [Số thứ tự câu] mức độ [[Mức độ nhận thức]] cho [[Tên bài/chủ đề]]. Vui lòng điều chỉnh lại Ma trận hoặc Bảng đặc tả."
-     Ví dụ: "Lỗi: Không thể sinh câu hỏi 12 mức độ [Thông hiểu] cho [Bài 15]. Vui lòng điều chỉnh lại Ma trận hoặc Bảng đặc tả."
-     *Lưu ý:* Khi trả về thông báo lỗi, không trả về bất kỳ nội dung HTML hay văn bản nào khác.
-
-  **KIỂM TRA SỐ LƯỢNG VÀ ĐIỂM SỐ (BẮT BUỘC):**
-  - Bạn PHẢI đếm chính xác số lượng câu hỏi được tạo ra cho từng phần và đối chiếu với Bảng đặc tả.
-  - TUYỆT ĐỐI KHÔNG tạo tiêu đề hay nội dung cho các dạng thức có 0 câu. Đánh số thứ tự PHẦN I..${activeTypes[activeTypes.length - 1]?.roman || "I"} liên tục, và đánh số câu hỏi liên tục 1..${totalGlobalQuestions} từ đầu đến cuối đề theo đúng cấu trúc dưới đây:
-${countCheckLines}
-  - TỔNG ĐIỂM TOÀN BÀI PHẢI CHÍNH XÁC LÀ 10.0 ĐIỂM.
-  `;
-
-  let preSelectedQuestionsText = "";
-  if (data.preSelectedQuestions && data.preSelectedQuestions.length > 0) {
-    preSelectedQuestionsText = `\n**CÂU HỎI CHỈ ĐỊNH TỪ KHO (BẮT BUỘC SỬ DỤNG):**\nBạn BẮT BUỘC phải đưa các câu hỏi sau vào đúng phần tương ứng trong đề thi:\n`;
-    data.preSelectedQuestions.forEach((q, idx) => {
-      preSelectedQuestionsText += `\n--- Câu chỉ định ${idx + 1} (Dạng: ${q.type}, Mức độ: ${q.level}) ---\nNội dung: ${q.content}\nĐáp án: ${q.answer || "Không có"}\n`;
-    });
-  }
-
-  const compactSpecs = buildCompactSpecsForExamPrompt(specsContent, data);
-  const totalRequiredQuestions = compactSpecs.reduce(
-    (sum, item) => sum + item.danhSachCauHoiCanTao.length,
-    0
+  const compactSpecs = buildCompactSpecsForExamPrompt(
+    specsContent,
+    effectiveData,
+    backupContext?.officialExamHtml
   );
   const compactSpecsSection =
     compactSpecs.length > 0
-      ? `\n**BẢNG ĐẶC TẢ ĐÃ NÉN (JSON GỌN — KHỚP 100% MA TRẬN & ĐẶC TẢ, TỔNG ${totalRequiredQuestions} CÂU):**\n${JSON.stringify(compactSpecs)}\n`
+      ? `\n**BẢNG ĐẶC TẢ ĐÃ NÉN (JSON GỌN — KHỚP 100% MA TRẬN & ĐẶC TẢ):**\n${JSON.stringify(compactSpecs)}\n`
       : "";
 
-  const examTitleLabel = data.examType
-    ? `BÀI KIỂM TRA ${data.examType.toUpperCase()}`
-    : "BÀI KIỂM TRA ĐỊNH KỲ";
+  let preSelectedQuestionsText = "";
+  if (
+    !isBackupMode &&
+    effectiveData.preSelectedQuestions &&
+    effectiveData.preSelectedQuestions.length > 0
+  ) {
+    preSelectedQuestionsText = `\n**CÂU HỎI CHỈ ĐỊNH TỪ KHO (ƯU TIÊN ĐƯA VÀO ĐÚNG PHẦN TƯƠNG ỨNG):**\n`;
+    effectiveData.preSelectedQuestions.forEach((q, idx) => {
+      preSelectedQuestionsText += `- Câu chỉ định ${idx + 1} (Dạng: ${q.type}, Mức: ${q.level}): ${q.content} | Đáp án: ${q.answer || "Không có"}\n`;
+    });
+  }
 
-  const wordRefText = (data.referenceFiles || [])
+  const wordRefText = (effectiveData.referenceFiles || [])
     .map((f: any) =>
       f.docxText
         ? `--- TÀI LIỆU THAM KHẢO (${f.name}) ---\n${f.docxText}\n--- HẾT ---`
@@ -1627,224 +1540,90 @@ ${countCheckLines}
     .filter(Boolean)
     .join("\n\n");
 
-  const isOmrSheet = data.examFormat === "omr-sheet";
-  const examCodeLabel = (data.examCode || "").trim();
-
-  const headerFormatPrompt = isOmrSheet
-    ? `**1. HEADER ĐỀ THI MẪU PHIẾU TÔ TRẮC NGHIỆM (BẮT BUỘC — KHÔNG CÓ KHUNG ĐIỂM & LỜI NHẬN XÉT):**
-  - **BẮT BUỘC:** Bọc phần tiêu đề đầu trang cho đến chữ 'ĐỀ BÀI' vào thẻ \`<div class="exam-header-block" style="text-align: center;">...</div>\`.
-  - Tạo bảng tiêu đề không viền \`<table class="omr-header-table header-table" border="0" style="width:100%; border:none !important; border-collapse:collapse;">\` gồm 2 cột cân giữa (Cột trái 45%: **TRƯỜNG THCS ........................** / *Năm học ....*; Cột phải 55%: **${examTitleLabel}** / **MÔN: ${subjectStr.toUpperCase()}** / *Thời gian làm bài: ${data.duration} Phút*).
-  - Ngay dưới đó tạo bảng thông tin thí sinh không viền \`<table class="omr-candidate-table" border="0" style="width:100%; border:none !important; border-collapse:collapse; margin-top:6px;">\`:
-    + Cột trái: \`<b>Họ và tên thí sinh:</b> ................................................... &nbsp;&nbsp; <b>Số báo danh:</b> ......................\`
-    ${examCodeLabel ? `+ Cột phải (ô đóng khung \`class="omr-exam-code-cell"\`, viền \`1.5px solid #000\`): \`<b>Mã đề: ${examCodeLabel}</b>\`` : ""}
-  - **TUYỆT ĐỐI KHÔNG** tạo bảng "Điểm | Lời nhận xét của thầy (cô) giáo".
-  - Tiêu đề giữa: \`<h2 style="text-align: center; font-weight: bold; margin: 12px 0;"><b>ĐỀ BÀI</b></h2>\``
-    : `**1. HEADER ĐỀ THI VÀ KHỐI TIÊU ĐỀ (BẮT BUỘC — KHÔNG DÙNG CHUỖI DẤU CHẤM "......."):**
-  - **BẮT BUỘC:** Bọc toàn bộ phần thông tin từ đầu trang cho đến chữ 'ĐỀ BÀI' vào thẻ \`<div class="exam-header-block" style="text-align: center;">...</div>\`.
-  - Bên trong khối tiêu đề này, kẻ bảng không viền (\`<table class="header-table" border="0" style="width:100%; border:none !important; border-collapse:collapse;">\`) gồm 2 cột:
-    + **Cột Trái (45%):** Chứa bảng con không viền \`class="header-fill-table"\` để các dòng thẳng hàng tuyệt đối (KHÔNG dùng chuỗi dấu chấm \`....\` thủ công):
-      \`\`\`html
-      <table border="0" cellpadding="0" cellspacing="0" class="header-fill-table" style="width:100%; border:none !important; border-collapse:collapse;">
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; font-weight:bold; padding:2px 6px 2px 0; text-align:left !important;">TRƯỜNG THCS</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Lớp:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-        <tr>
-          <td style="border:none !important; width:1%; white-space:nowrap; padding:2px 6px 2px 0; text-align:left !important;">Họ và tên:</td>
-          <td class="header-dotted-cell" style="border:none !important; border-bottom:1pt dotted #000 !important; padding:2px 0;">&nbsp;</td>
-        </tr>
-      </table>
-      \`\`\`
-    + **Cột Phải (55%, căn giữa):**
-      \`<b>${examTitleLabel}</b><br>MÔN: ${subjectStr.toUpperCase()}<br><i>Thời gian làm bài: ${data.duration} Phút</i>\`
-  - **KHUNG ĐIỂM & NHẬN XÉT (BẮT BUỘC):**
-    Ngay dưới Header, kẻ bảng (\`<table border="1" style="width:100%; border-collapse:collapse;">\`):
-    * Cột 1 (30% width, cao 80px): **Điểm**
-    * Cột 2 (70% width, cao 80px): **Lời nhận xét của thầy (cô) giáo:** (Để trống)
-  - Tiêu đề giữa: \`<h2 style="text-align: center; font-weight: bold; margin: 15px 0;"><b>ĐỀ BÀI</b></h2>\``;
-
-  const type1Info = activeByKey.get("type1");
-  const type2Info = activeByKey.get("type2");
-  const type3Info = activeByKey.get("type3");
-  const type4Info = activeByKey.get("type4");
-  const essayInfo = activeByKey.get("essay");
-
-  const r1 = sectionRanges.get("type1");
-  const r2 = sectionRanges.get("type2");
-  const r3 = sectionRanges.get("type3");
-  const r4 = sectionRanges.get("type4");
-  const rEssay = sectionRanges.get("essay");
-
-  const formatRangeHint = (r?: { startQ: number; endQ: number }) =>
-    !r
-      ? ""
-      : r.startQ === r.endQ
-      ? `Câu ${r.startQ}`
-      : `từ câu ${r.startQ} đến câu ${r.endQ}`;
-
-  const part1GridPrompt = type1Info
-    ? isOmrSheet
-      ? `- **TUYỆT ĐỐI KHÔNG** tạo bảng "Câu 1, 2... | Đáp án" ở đầu ${type1Info.phanLabel} (vì học sinh tô trực tiếp trên Phiếu TLTN).`
-      : `- **BẮT BUỘC:** Ngay dưới tiêu đề ${type1Info.phanLabel}, tạo **KHUNG TRẢ LỜI CHO HỌC SINH** (Bảng 2 dòng: dòng 1 ghi Câu ${r1?.startQ || 1}..${r1?.endQ || type1Info.total}, dòng 2 "Đáp án" để trống; nếu nhiều hơn 10 câu thì chia tối đa 10 câu/hàng để không bị tràn cột và giữ chữ "Đáp án" trên 1 dòng).`
+  const officialExamSummary = isBackupMode
+    ? extractCompactExamSummaryForBackupPrompt(backupContext!.officialExamHtml)
     : "";
+  const officialExtracted = isBackupMode
+    ? extractOfficialQuestionsStructured(backupContext!.officialExamHtml)
+    : null;
+  const officialEssayBlacklist =
+    isBackupMode && officialExtracted && officialExtracted.essayQuestions.length > 0
+      ? officialExtracted.essayQuestions
+          .map((q) => `- [TỰ LUẬN ĐỀ CHÍNH THỨC - Câu ${q.qNum}]: ${q.fullText.replace(/\n+/g, " | ")}`)
+          .join("\n")
+      : "";
 
-  const part1SectionPrompt = type1Info
-    ? `**${type1Info.phanLabel}. TRẮC NGHIỆM NHIỀU LỰA CHỌN (${type1Info.total} câu — đánh số ${formatRangeHint(r1)}):**
-  - Dòng hướng dẫn đầu phần: \`<i>Thí sinh trả lời ${formatRangeHint(r1)}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.</i>\`
-  ${part1GridPrompt}
-  - **ĐỊNH DẠNG CÂU HỎI (QUAN TRỌNG):**
-    Mỗi câu hỏi BẮT BUỘC dùng thẻ \`<p>\` riêng cho lời dẫn và 4 thẻ \`<p>\` riêng cho 4 đáp án A, B, C, D:
-    \`<p><b>Câu X.</b> (Mức độ - Bài Y) [Nội dung câu hỏi]</p>\`
-    \`<p><b>A.</b> ...</p>\`
-    \`<p><b>B.</b> ...</p>\`
-    \`<p><b>C.</b> ...</p>\`
-    \`<p><b>D.</b> ...</p>\`
-    *(Mức độ lấy ĐÚNG từ Bảng ánh xạ: NB=Biết, TH=Hiểu, VD=Vận dụng)*
-  - **PHÂN BỔ ĐÁP ÁN ĐÚNG CÂN BẰNG TUYỆT ĐỐI (QUAN TRỌNG):**
-    + Tổng số câu ${type1Info.phanLabel} là ${type1Info.total} câu. Số lượng đáp án đúng A, B, C, D phải **CÂN BẰNG TƯƠNG ĐỐI** (mỗi đáp án xuất hiện khoảng ${Math.floor(type1Info.total / 4)} đến ${Math.ceil(type1Info.total / 4)} lần).
-    + Xáo trộn thứ tự ngẫu nhiên, KHÔNG lặp lại cùng một chữ cái quá 2 câu liên tiếp, KHÔNG dồn vào đáp án B.`
+  const backupAntiDuplicationBlock = isBackupMode
+    ? `
+**CHẾ ĐỘ SINH ĐỀ DỰ PHÒNG ĐỘC LẬP — BẮT BUỘC KHÁC HẲN >= 70%–100% NỘI DUNG SO VỚI ĐỀ CHÍNH THỨC:**
+Bạn đang biên soạn **ĐỀ DỰ PHÒNG (ĐỀ TƯƠNG ĐƯƠNG)** cho đợt kiểm tra lại / phòng thi dự phòng trên cùng Ma trận & Bảng đặc tả.
+1. **KHỚP 100% KHUNG CÂU HỎI & THANG ĐIỂM:** Sinh ĐÚNG số lượng, ĐÚNG dạng thức (tuyệt đối KHÔNG thêm dạng ngoài schema), ĐÚNG bài học, ĐÚNG mức độ nhận thức (\`NB\`, \`TH\`, \`VD\`) và ĐÚNG điểm số khóa cứng của từng câu.
+2. **YÊU CẦU KHÁC BIỆT NỘI DUNG NGHIÊM NGẶT (>= 70%–100% CÂU HỎI HOÀN TOÀN MỚI):**
+   - **TUYỆT ĐỐI CẤM** chỉ sửa vài từ, thay đổi 1-2 con số nhỏ, hoặc đảo thứ tự câu hỏi của Đề chính thức rồi biến thành Đề dự phòng!
+   - **Ít nhất 70% đến 100% câu hỏi** (từ Trắc nghiệm, Đúng/Sai đến Ghép nối) PHẢI kiểm tra **khía cạnh kiến thức khác / góc hỏi khác / tình huống thực tế khác / ví dụ minh họa khác / đoạn lệnh Scratch mới** trong cùng Yêu cầu cần đạt của bài học đó.
+   - Đổi hoàn toàn ngữ cảnh, nhân vật, đối tượng dữ liệu, bộ phương án nhiễu và câu dẫn.
+3. **BẮT BUỘC ĐỔI MỚI 100% TẤT CẢ CÁC CÂU TỰ LUẬN (0% SAO CHÉP):**
+   - **TUYỆT ĐỐI CẤM** lấy lại y nguyên hoặc viết na ná bài toán/tình huống Tự luận của Đề chính thức!
+   - Phải nghĩ ra **BÀI TOÁN HOÀN TOÀN MỚI** (chủ đề thực tế mới, dữ liệu đầu vào/đầu ra mới, thuật toán/kịch bản Scratch mới, yêu cầu phân tích mới) có cùng mức độ nhận thức và đúng điểm khóa cứng.
+4. **ĐỒNG BỘ 2 CHIỀU BẢNG ĐẶC TẢ (\`updatedSpecDescriptions\`):**
+   - Nếu câu hỏi ở Đề dự phòng khai thác một khía cạnh YCCĐ mới hợp lệ theo Chương trình GDPT 2018 của bài học mà dòng \`yeuCauCanDat\` hiện tại trong Bảng đặc tả chưa nêu tường minh, hãy điền bổ sung ngắn gọn vào trường \`updatedSpecDescriptions\` đúng \`lessonName\` và mức độ (\`bietAddition\`, \`hieuAddition\` hoặc \`vanDungAddition\`) để hệ thống tự động cập nhật đồng bộ Bảng đặc tả.
+${
+  officialEssayBlacklist
+    ? `\n**CÁC CÂU TỰ LUẬN ĐỀ CHÍNH THỨC (DANH SÁCH ĐEN — CẤM LẤY LẠI DƯỚI MỌI HÌNH THỨC):**\n${officialEssayBlacklist}\n`
+    : ""
+}
+**TOÀN BỘ NỘI DUNG ĐỀ CHÍNH THỨC CẦN TRÁNH TRÙNG LẶP (BLACKLIST):**
+\`\`\`
+${officialExamSummary}
+\`\`\`
+`
     : "";
-
-  const trueFalseRatioRule = `
-  - **RÀNG BUỘC TỶ LỆ ĐÚNG / SAI BẮT BUỘC (TUYỆT ĐỐI KHÔNG VI PHẠM):**
-    + Trong mỗi câu hỏi Đúng/Sai gồm 4 mệnh đề \`a)\`, \`b)\`, \`c)\`, \`d)\`, **BẮT BUỘC phải có ít nhất 1 mệnh đề ĐÚNG và ít nhất 1 mệnh đề SAI**.
-    + Chỉ chấp nhận các tỷ lệ: **2 Đúng - 2 Sai**, **3 Đúng - 1 Sai**, hoặc **1 Đúng - 3 Sai** (khuyến khích tỷ lệ 2Đ - 2S hoặc 3Đ - 1S / 1Đ - 3S đa dạng giữa các câu).
-    + **TUYỆT ĐỐI CẤM** tạo câu hỏi có cả 4 ý đều Đúng (\`4 Đúng - 0 Sai\`) hoặc cả 4 ý đều Sai (\`0 Đúng - 4 Sai\`).`;
-
-  const part2Prompt = type2Info
-    ? isOmrSheet
-      ? `**${type2Info.phanLabel}. ĐÚNG/SAI (DẠNG PHIẾU TÔ — đánh số ${formatRangeHint(r2)}, KHÔNG KẺ BẢNG Đ/S):**
-  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI (Thí sinh trả lời ${formatRangeHint(r2)}; tô Đúng hoặc Sai cho mỗi ý a, b, c, d trên Phiếu trả lời trắc nghiệm)...
-  - Với mỗi câu hỏi (từ Câu ${r2?.startQ} đến Câu ${r2?.endQ}, KHÔNG viết dấu \`*\`):
-    + Viết lời dẫn (kèm đúng thẻ \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
-    + **KHÔNG** kẻ bảng có cột Đ | S. Liệt kê các mệnh đề bên dưới bằng các đoạn văn riêng:
-      \`<p class="omr-tf-item"><b>a)</b> [Nội dung mệnh đề a]</p>\`
-      \`<p class="omr-tf-item"><b>b)</b> [Nội dung mệnh đề b]</p>\`
-      \`<p class="omr-tf-item"><b>c)</b> [Nội dung mệnh đề c]</p>\`
-      \`<p class="omr-tf-item"><b>d)</b> [Nội dung mệnh đề d]</p>\`${trueFalseRatioRule}`
-      : `**${type2Info.phanLabel}. ĐÚNG/SAI (đánh số ${formatRangeHint(r2)}):**
-  - Tiêu đề: ${type2Info.phanLabel}. ĐÚNG/SAI (Thí sinh trả lời ${formatRangeHint(r2)})...
-  - Với mỗi câu hỏi (từ Câu ${r2?.startQ} đến Câu ${r2?.endQ}, KHÔNG viết dấu \`*\`):
-    + Viết lời dẫn (kèm đúng thẻ \`<b>Câu X.</b> (Mức độ - Bài Y)\`).
-    + Kẻ **BẢNG 3 CỘT** (bắt buộc): | Lệnh hỏi | Đ | S |
-    + Các dòng: a), b), c), d) [Nội dung mệnh đề] | | |${trueFalseRatioRule}`
-    : "";
-
-  const part3Prompt = type3Info
-    ? isOmrSheet
-      ? `**${type3Info.phanLabel}. GHÉP NỐI (CHỈ 2 CỘT — đánh số ${formatRangeHint(r3)}, KHÔNG lặp lại số của ${type2Info?.phanLabel || "phần trước"}):**
-  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI (Thí sinh trả lời ${formatRangeHint(r3)})... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`, KHÔNG viết dấu \`*\`).
-  - **BẮT BUỘC** chỉ kẻ **BẢNG 2 CỘT** (\`<table class="omr-matching-table" border="1" style="width:100%; table-layout:fixed; border-collapse:collapse;">\`): **Cột A** (50%, đánh số 1., 2., 3., 4....) | **Cột B** (50%, đánh chữ A., B., C., D....). Tuyệt đối KHÔNG tạo cột thứ 3 "Ghép nối" hoặc "Trả lời".`
-      : `**${type3Info.phanLabel}. GHÉP NỐI (đánh số ${formatRangeHint(r3)}, KHÔNG lặp lại số của ${type2Info?.phanLabel || "phần trước"}):**
-  - Tiêu đề: ${type3Info.phanLabel}. GHÉP NỐI (Thí sinh trả lời ${formatRangeHint(r3)})... (mỗi câu có \`<b>Câu X.</b> (Mức độ - Bài Y)\`, KHÔNG viết dấu \`*\`).
-  - Kẻ **BẢNG 3 CỘT**: | Cột A | Cột B | Ghép nối |`
-    : "";
-
-  const part4Prompt = type4Info
-    ? `**${type4Info.phanLabel}. ĐIỀN KHUYẾT (${type4Info.total} câu — đánh số ${formatRangeHint(r4)}):**
-  - Tiêu đề: ${type4Info.phanLabel}. ĐIỀN KHUYẾT (Thí sinh trả lời ${formatRangeHint(r4)})...
-  - Mỗi câu ghi rõ \`<b>Câu X.</b> (Mức độ - Bài Y)\` (KHÔNG viết dấu \`*\`) và chỗ trống \`.............\` rõ ràng.`
-    : "";
-
-  const essayPrompt = essayInfo
-    ? `**${essayInfo.phanLabel}. TỰ LUẬN (${essayInfo.total} câu — đánh số ${formatRangeHint(rEssay)}, Tổng 3.0 điểm):**
-  - Tiêu đề: ${essayInfo.phanLabel}. TỰ LUẬN (Thí sinh trả lời ${formatRangeHint(rEssay)})...
-  - Mỗi câu ghi rõ \`<b>Câu X.</b> (Mức độ - Bài Y) (x.x điểm)\` đúng theo phân phối điểm.`
-    : "";
-
-  const answerKeyLines = activeTypes
-    .map((t) => {
-      if (t.key === "type1")
-        return `  - ${t.phanLabel} (Trắc nghiệm): Bảng đáp án ngang (Dòng 1: \`Câu | 1 | 2 ... | ${t.total}\`, Dòng 2: \`Đáp án | ...\`), khớp 100% với đề bài.`;
-      if (t.key === "type2")
-        return `  - ${t.phanLabel} (Đúng/Sai): Với mỗi câu hỏi, kẻ bảng 3 cột (Phương án | Đúng | Sai) và đánh dấu X vào ô tương ứng. Đảm bảo mỗi câu có ít nhất 1 ý Đúng và ít nhất 1 ý Sai (tỷ lệ 2Đ-2S, 3Đ-1S, hoặc 1Đ-3S; TUYỆT ĐỐI CẤM 4 Đúng hoặc 4 Sai).`;
-      if (t.key === "type3")
-        return `  - ${t.phanLabel} (Ghép nối): Đáp án dạng liệt kê (VD: 1-B, 2-A...) hoặc bảng.`;
-      if (t.key === "type4")
-        return `  - ${t.phanLabel} (Điền khuyết): Đáp án từ khóa.`;
-      return `  - ${t.phanLabel} (Tự luận): **BẮT BUỘC** kẻ bảng 3 cột cho mỗi câu tự luận: | Ý/Bước giải | Nội dung trả lời chi tiết | Điểm |. Thang điểm chia nhỏ đến **0.25 điểm** hoặc **0.5 điểm** cho từng ý, tổng ${t.phanLabel} chính xác là **3.0 điểm** (Tổng toàn bài: **10.0 điểm**).`;
-    })
-    .join("\n");
-
-  const sectionPromptsBlock = [
-    part1SectionPrompt,
-    part2Prompt,
-    part3Prompt,
-    part4Prompt,
-    essayPrompt,
-  ]
-    .filter(Boolean)
-    .join("\n\n  ");
 
   const prompt = `
-  Dựa trên **Dữ liệu đặc tả nén (JSON)** gồm { tenBai, yeuCauCanDat, danhSachCauHoiCanTao } sau:
-  ${compactSpecsSection}
-  ${wordRefText ? `\n**NỘI DUNG TÀI LIỆU THAM KHẢO WORD:**\n${wordRefText}\n` : ""}
-  ${data.referenceFiles && data.referenceFiles.length > 0 ? `**NỘI DUNG THAM KHẢO TỪ TÀI LIỆU ĐÍNH KÈM (ƯU TIÊN SỬ DỤNG ĐỂ TẠO CÂU HỎI).**` : ""}
-  ${data.additionalNotes ? `**GHI CHÚ BỔ SUNG TỪ NGƯỜI DÙNG (BẮT BUỘC TUÂN THỦ):**\n${data.additionalNotes}` : ""}
-  ${preSelectedQuestionsText}
+Hãy biên soạn dữ liệu JSON cho **${isBackupMode ? "ĐỀ DỰ PHÒNG (TƯƠNG ĐƯƠNG)" : "ĐỀ THI CHÍNH THỨC"}** môn **${subjectStr}**, khối **${effectiveData.grade || ""}**, loại đề **${effectiveData.examType || "Định kỳ"}** (${effectiveData.duration || 45} phút).
+${compactSpecsSection}
+**KHUNG CÂU HỎI KHÓA CỨNG (BẮT BUỘC KHỚP 100% — TỔNG ${totalGlobalQuestions} CÂU):**
+${sectionSummaryLines}
 
-  Hãy soạn thảo **ĐỀ THI HOÀN CHỈNH** và **HƯỚNG DẪN CHẤM** (Đáp án) tuân thủ nghiêm ngặt định dạng văn bản mẫu (MAU DE.pdf).
-  
-  ${scratchInstruction}
-  ${structureInstructions}
-  ${validationInstructions}
+**DANH SÁCH CHI TIẾT TỪNG CÂU HỎI (1 → ${totalGlobalQuestions}):**
+${detailedBlueprintLines}
+${backupAntiDuplicationBlock}
+${wordRefText ? `\n**TÀI LIỆU THAM KHẢO WORD:**\n${wordRefText}\n` : ""}
+${effectiveData.additionalNotes ? `\n**GHI CHÚ BỔ SUNG TỪ GIÁO VIÊN (BẮT BUỘC TUÂN THỦ):**\n${effectiveData.additionalNotes}\n` : ""}
+${preSelectedQuestionsText}
+${scratchInstruction}
 
-  **YÊU CẦU ĐỊNH DẠNG BẢNG (TABLE GRID):**
-  - Tất cả các bảng trong đề (Bảng trong nội dung câu hỏi, bảng đáp án) **BẮT BUỘC** sử dụng định dạng **Table Grid** (đường kẻ đơn, liền mạch, màu đen).
-  - Sử dụng thẻ <table border="1" style="border-collapse: collapse; width: 100%;"> và CSS: border: 1px solid black; border-collapse: collapse;
-
-  **YÊU CẦU HÌNH THỨC & NỘI DUNG:**
-
-  ${headerFormatPrompt}
-
-  ${sectionPromptsBlock}
-
-  **HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM (Cuối tài liệu):**
-  - Tiêu đề: HƯỚNG DẪN CHẤM VÀ THANG ĐIỂM.
-  - Đánh số phần trong Hướng dẫn chấm PHẢI khớp 100% với đề bài (${activeTypes.map((t) => `${t.phanLabel} (${t.shortName})`).join(", ")}):
-${answerKeyLines}
-  
-  **ĐỊNH DẠNG CÂU HỎI CÓ BẢNG:**
-  - Với bất kỳ câu hỏi nào có chứa bảng dữ liệu, bảng đó phải được kẻ khung rõ ràng (Table Grid). Tuyệt đối không để ẩn viền.
-
-  **YÊU CẦU OUTPUT:**
-  1. Chỉ xuất ra Full HTML Document (<!DOCTYPE html>...). 
-  2. Font Times New Roman, size 14pt, line-height 1.0.
-  3. KHÔNG trả về markdown.
-  4. CSS quan trọng (BẮT BUỘC TUÂN THỦ):
-     - body, p { text-align: justify; margin-top: 0pt; margin-bottom: 0pt; line-height: 1.0; }
-     - .exam-header-block, .exam-header-block p, .exam-header-block td, .exam-header-block th { text-align: center !important; }
-     - .header-table td:not(.omr-exam-code-cell), .header-table p, .header-fill-table td, .omr-header-table td, .omr-candidate-table td:not(.omr-exam-code-cell) { border: none !important; padding: 2px; text-align: left !important; vertical-align: top; }
-     - .omr-exam-code-cell { border: 1.5px solid #000 !important; text-align: center !important; padding: 6px 10px !important; font-weight: bold !important; }
-     - .header-dotted-cell { border: none !important; border-bottom: 1pt dotted #000 !important; }
-     - h1, h2, h3, h4, .exam-title { text-align: center !important; font-weight: bold !important; margin: 15px 0; text-transform: uppercase; }
-     - table { width: 100%; border-collapse: collapse !important; margin-bottom: 15px; border: 1px solid black !important; margin-left: auto; margin-right: auto; }
-     - td, th { border: 1px solid black !important; padding: 5px; vertical-align: top; text-align: justify; }
-     - thead tr, tr:first-child { text-align: center !important; }
-     - thead th, thead td, tr:first-child th, tr:first-child td { text-align: center !important; vertical-align: middle !important; }
-  `;
+**QUY TẮC CHẤT LƯỢNG CHUYÊN MÔN & ĐỊNH DẠNG JSON (BẮT BUỘC TUÂN THỦ):**
+1. **KHÔNG VIẾT HTML BẢNG BIỂU:** Chỉ trả về dữ liệu JSON sạch đúng theo schema. Hệ thống sẽ tự động render toàn bộ khung đề, bảng điền đáp án Phần I, bảng Đúng/Sai, bảng Ghép nối 2 cột × 5 hàng và Hướng dẫn chấm.
+2. **KHÔNG LẶP TIỀN TỐ:** Trong \`stem\` KHÔNG viết \`Câu 1.\`, \`(NB - Bài 2)\` hay \`(2.0 điểm)\`; trong \`optionA..D\` KHÔNG viết \`A.\`..\`D.\`; trong \`statements[].text\` KHÔNG viết \`a)\`..\`d)\`; trong \`columnA[].text\` KHÔNG viết \`1.\`..\`4.\`; trong \`columnB[].text\` KHÔNG viết \`A.\`..\`D.\`. Không gõ lặp từ/lặp chữ trong tiếng Việt (như "ngắn ngắn gọn", "được được").
+3. **ĐÚNG MỨC ĐỘ NHẬN THỨC (RÀNG BUỘC CHUYÊN MÔN NGHIÊM NGẶT):**
+   - **NB (Nhận biết):** Chỉ hỏi ghi nhớ/nhận diện khái niệm, đặc điểm, thao tác/công cụ tường minh đúng YCCĐ mức Biết. **TUYỆT ĐỐI KHÔNG** hỏi dạng "Trình bày vai trò/ý nghĩa/tác dụng" hay phân tích sâu ở câu NB (đó là mức Hiểu).
+   - **TH (Thông hiểu):** Yêu cầu giải thích bản chất, trình bày vai trò/ý nghĩa, so sánh, phân biệt, diễn giải kết quả hoặc tìm lỗi sai đúng YCCĐ mức Hiểu.
+   - **VD (Vận dụng):** Gắn tình huống thực tế/học tập cụ thể, xử lý dữ liệu hoặc thiết kế thuật toán/giải pháp đúng YCCĐ mức Vận dụng. Đặc biệt với **bài học thực hành / phần mềm mô phỏng**, câu hỏi Vận dụng BẮT BUỘC phải gắn với tình huống thao tác cụ thể và nêu đúng tên phần mềm (ví dụ: PhET, GeoGebra, Crocodile Physics, Scratch, Excel...).
+4. **RÀNG BUỘC PHẦN ĐÚNG/SAI (TUYỆT ĐỐI KHÔNG VI PHẠM):**
+   - Mỗi câu hỏi Đúng/Sai có đúng 4 mệnh đề \`a\`, \`b\`, \`c\`, \`d\`.
+   - **BẮT BUỘC** có ít nhất 1 mệnh đề \`isTrue: true\` và ít nhất 1 mệnh đề \`isTrue: false\` (chỉ chấp nhận tỷ lệ **2 Đúng - 2 Sai**, **3 Đúng - 1 Sai**, hoặc **1 Đúng - 3 Sai**).
+   - **TUYỆT ĐỐI CẤM** cả 4 mệnh đề đều \`true\` hoặc cả 4 mệnh đề đều \`false\`.
+5. **RÀNG BUỘC PHẦN GHÉP NỐI:**
+   - Đúng 4 mục ở \`columnA\` (index 1..4) và 4 mục ở \`columnB\` (label A..D, đã xáo trộn thứ tự so với Cột A).
+   - \`correctPairs\` gồm đủ 4 cặp ghép nối 1-1 chính xác.
+6. **RÀNG BUỘC PHẦN TỰ LUẬN:**
+   - Mỗi câu Tự luận PHẢI có \`gradingRubric\` chia nhỏ đến \`0.25\` hoặc \`0.5\` điểm sao cho **tổng điểm của các bước trong \`gradingRubric\` bằng CHÍNH XÁC điểm đã khóa cứng của câu đó** (ví dụ câu 2.0 điểm thì tổng rubric = 2.0; câu 1.0 điểm thì tổng rubric = 1.0).
+`;
 
   let contents: any = prompt;
-
-  const supportedInlineFiles = (data.referenceFiles || []).filter((f: any) => {
-    if (!f?.base64) return false;
-    const lower = (f.name || "").toLowerCase();
-    // Skip raw office binaries (.docx/.doc/.xlsx/.xls) which Gemini inlineData rejects
-    if (
-      lower.endsWith(".docx") ||
-      lower.endsWith(".doc") ||
-      lower.endsWith(".xlsx") ||
-      lower.endsWith(".xls")
-    ) {
-      return false;
+  const supportedInlineFiles = (effectiveData.referenceFiles || []).filter(
+    (f: any) => {
+      if (!f?.base64) return false;
+      const lower = (f.name || "").toLowerCase();
+      return !(
+        lower.endsWith(".docx") ||
+        lower.endsWith(".doc") ||
+        lower.endsWith(".xlsx") ||
+        lower.endsWith(".xls")
+      );
     }
-    return true;
-  });
+  );
 
   if (supportedInlineFiles.length > 0) {
     contents = {
@@ -1856,7 +1635,6 @@ ${answerKeyLines}
           else if (mimeType.startsWith("image/")) mimeType = "image/jpeg";
           else if (!mimeType || mimeType === "application/octet-stream")
             mimeType = "text/plain";
-
           return {
             inlineData: {
               mimeType,
@@ -1869,54 +1647,119 @@ ${answerKeyLines}
     };
   }
 
-  let finalSystemInstruction = SYSTEM_INSTRUCTION;
-  if (data.useTikZ) {
+  let finalSystemInstruction =
+    SYSTEM_INSTRUCTION +
+    "\n\nBẮT BUỘC: Chỉ xuất dữ liệu JSON đúng schema. Tuyệt đối không sinh thêm dạng câu hỏi không có trong schema. Trong câu Đúng/Sai (a,b,c,d), bắt buộc có ít nhất 1 mệnh đề Đúng (true) và ít nhất 1 mệnh đề Sai (false).";
+  if (isBackupMode) {
     finalSystemInstruction +=
-      "\n\nBẮT BUỘC: Nếu câu hỏi cần hình ảnh minh họa, hãy sinh mã lệnh TikZ chuẩn xác.";
+      "\nBẮT BUỘC KHI TẠO ĐỀ DỰ PHÒNG: Ít nhất 70%–100% nội dung câu hỏi phải KHÁC HẲN Đề chính thức (không được chỉ sửa vài từ hay đảo thứ tự câu). Đặc biệt 100% câu Tự luận phải là bài toán/tình huống/kịch bản Scratch MỚI HOÀN TOÀN, tuyệt đối không lấy lại đề tự luận cũ.";
   }
 
   const temp =
-    typeof data.temperature === "number" && Number.isFinite(data.temperature)
-      ? Math.min(1, Math.max(0, data.temperature))
-      : 0.6;
+    typeof effectiveData.temperature === "number" &&
+    Number.isFinite(effectiveData.temperature)
+      ? Math.min(1, Math.max(0, effectiveData.temperature))
+      : isBackupMode
+        ? 0.85
+        : 0.6;
 
-  const { response, ...meta } = await generateContentWithFallback(
+  const responseSchema = buildExamResponseSchema(activeTypeKeySet, isBackupMode);
+  const requestConfig = {
+    systemInstruction: finalSystemInstruction,
+    temperature: temp,
+    responseMimeType: "application/json",
+    responseSchema,
+  };
+
+  const firstRun = await generateContentWithFallback(
     aiModeOrModel,
     "exam",
     contents,
-    {
-      systemInstruction: finalSystemInstruction,
-      temperature: temp,
-    }
+    requestConfig
   );
 
-  const text = response.text || "Lỗi tạo đề thi.";
-  const cleanedText = text
-    .replace(/```html/g, "")
-    .replace(/```/g, "")
-    .trim();
-  if (
-    cleanedText.includes("Lỗi: Không thể sinh câu hỏi") ||
-    cleanedText.startsWith("Lỗi:")
-  ) {
-    throw new Error(cleanedText);
-  }
-
-  let processed = postProcessExamHtml(cleanedText, specsContent, data);
-  let finalMeta = meta;
-
-  if (!processed.tfValidation.valid && processed.tfValidation.invalidQuestions.length > 0) {
-    const issueSummary = processed.tfValidation.invalidQuestions
-      .map(
-        (q) =>
-          `Câu ${q.qNum} đang có ${q.dungCount} ý Đúng - ${q.saiCount} ý Sai`
+  let parsed = sanitizeAndParseJson<StructuredExamJson | null>(
+    firstRun.response.text || "",
+    null
+  );
+  let validation = validateStructuredExamJson(parsed, blueprint);
+  let distinctCheck = isBackupMode
+    ? validateBackupExamDistinctness(
+        parsed,
+        blueprint,
+        backupContext!.officialExamHtml
       )
-      .join("; ");
+    : null;
+  let finalMeta: GeminiExecutionMeta = {
+    modelUsed: firstRun.modelUsed,
+    modelDisplayName: firstRun.modelDisplayName,
+    thinkingLevel: firstRun.thinkingLevel,
+    thinkingLabel: firstRun.thinkingLabel,
+    modeLabel: firstRun.modeLabel,
+  };
+
+  const scoreCandidate = (
+    p: StructuredExamJson | null,
+    v: ReturnType<typeof validateStructuredExamJson>,
+    d: ReturnType<typeof validateBackupExamDistinctness> | null
+  ): number => {
+    if (!p) return -10000;
+    let score = 0;
+    if (v.valid) score += 500;
+    else score -= v.issues.length * 40;
+    if (d) {
+      if (d.allEssaysDistinct) score += 300;
+      else score -= d.overlappingEssays.length * 250;
+      if (d.meets70PercentRule) score += 200;
+      score += d.distinctPercent * 2;
+    }
+    return score;
+  };
+
+  // Up to 2 automatic targeted repair retries if JSON structure/TF ratio fails OR Backup Exam overlaps Official Exam (>30% or any Essay)
+  const maxRepairAttempts = isBackupMode ? 2 : 1;
+  for (let attempt = 0; attempt < maxRepairAttempts; attempt++) {
+    const needsStructuralRepair = !parsed || !validation.valid;
+    const needsDistinctnessRepair = Boolean(distinctCheck && !distinctCheck.passed);
+    if (!needsStructuralRepair && !needsDistinctnessRepair) {
+      break;
+    }
+
+    const repairSections: string[] = [];
+    if (needsStructuralRepair) {
+      const issueSummary = validation.issues
+        .slice(0, 12)
+        .map((i) => `- ${i.message}`)
+        .join("\n");
+      repairSections.push(
+        `**1. LỖI CẤU TRÚC / TỶ LỆ ĐÚNG-SAI CẦN SỬA NGAY:**\n${issueSummary}\n- Đảm bảo đủ chính xác số câu của từng phần.\n- MỖI câu Đúng/Sai (a, b, c, d) BẮT BUỘC có ít nhất 1 mệnh đề \`isTrue: true\` và 1 mệnh đề \`isTrue: false\` (CẤM 4 Đúng hoặc 4 Sai).`
+      );
+    }
+
+    if (needsDistinctnessRepair && distinctCheck) {
+      const overlapLines = distinctCheck.overlappingQuestions
+        .slice(0, 18)
+        .map(
+          (o) =>
+            `- **Câu ${o.backupQNum} (${o.type === "essay" ? "TỰ LUẬN — BẮT BUỘC ĐỔI 100%" : o.type})** đang bị trùng/giống tới ${Math.round(o.similarity * 100)}% với Câu ${o.matchedOfficialQNum} của Đề chính thức ("${o.officialPreview}...")`
+        )
+        .join("\n");
+      repairSections.push(
+        `**2. VI PHẠM CHỐNG TRÙNG LẶP ĐỀ DỰ PHÒNG (HIỆN MỚI KHÁC ${distinctCheck.distinctPercent}%, YÊU CẦU BẮT BUỘC >= 70% VÀ 100% CÂU TỰ LUẬN KHÁC HOÀN TOÀN):**
+Các câu bị phát hiện giống/na ná Đề chính thức gồm:
+${overlapLines}
+
+**MỆNH LỆNH BẮT BUỘC KHI VIẾT LẠI:**
+- **VIẾT MỚI HOÀN TOÀN 100%** tất cả các câu bị liệt kê ở trên (đặc biệt MỌI câu Tự luận bị trùng).
+- Tuyệt đối KHÔNG giữ lại ngữ cảnh, bài toán, số liệu, tình huống, nhân vật, đoạn mã Scratch hay câu dẫn cũ; hãy chọn một góc kiến thức khác / bài toán thực tiễn hoàn toàn khác trong cùng Yêu cầu cần đạt của bài học đó.
+- Giữ nguyên những câu đã đạt độ khác biệt tốt và trả về TOÀN BỘ JSON hoàn chỉnh đủ ${totalGlobalQuestions} câu.`
+      );
+    }
+
     const repairPrompt = `${prompt}
 
-  **YÊU CẦU SỬA LỖI HẬU KIỂM PHẦN II (ĐÚNG/SAI — BẮT BUỘC TUÂN THỦ):**
-  Bản đề thi vừa tạo vi phạm quy tắc tỷ lệ Đúng/Sai tại: ${issueSummary}.
-  Hãy xuất lại toàn bộ Full HTML Document hoàn chỉnh, giữ nguyên cấu trúc đề và **CHỈNH SỬA LẠI NỘI DUNG MỆNH ĐỀ + ĐÁP ÁN** ở các câu bị vi phạm để MỖI câu Đúng/Sai (a, b, c, d) đều có **ít nhất 1 ý Đúng và ít nhất 1 ý Sai** (chỉ chấp nhận 2 Đúng - 2 Sai, 3 Đúng - 1 Sai, hoặc 1 Đúng - 3 Sai; TUYỆT ĐỐI CẤM 4 Đúng - 0 Sai hoặc 0 Đúng - 4 Sai). Nội dung mệnh đề phải khớp chính xác với đáp án X trong bảng HƯỚNG DẪN CHẤM.`;
+**YÊU CẦU SỬA LỖI HẬU KIỂM LẦN ${attempt + 1} (BẮT BUỘC KHẮC PHỤC TRIỆT ĐỂ):**
+${repairSections.join("\n\n")}`;
 
     try {
       const retryContents =
@@ -1929,43 +1772,95 @@ ${answerKeyLines}
                 { text: repairPrompt },
               ],
             };
-      const retryResult = await generateContentWithFallback(
+      const retryRun = await generateContentWithFallback(
         aiModeOrModel,
         "exam",
         retryContents,
-        {
-          systemInstruction: finalSystemInstruction,
-          temperature: temp,
-        }
+        requestConfig
       );
-      const retryClean = (retryResult.response.text || "")
-        .replace(/```html/g, "")
-        .replace(/```/g, "")
-        .trim();
-      if (retryClean && !retryClean.startsWith("Lỗi:")) {
-        const reprocessed = postProcessExamHtml(retryClean, specsContent, data);
+      const retryParsed = sanitizeAndParseJson<StructuredExamJson | null>(
+        retryRun.response.text || "",
+        null
+      );
+      if (retryParsed) {
+        const retryValidation = validateStructuredExamJson(
+          retryParsed,
+          blueprint
+        );
+        const retryDistinct = isBackupMode
+          ? validateBackupExamDistinctness(
+              retryParsed,
+              blueprint,
+              backupContext!.officialExamHtml
+            )
+          : null;
+
         if (
-          reprocessed.tfValidation.valid ||
-          reprocessed.tfValidation.invalidQuestions.length <
-            processed.tfValidation.invalidQuestions.length
+          scoreCandidate(retryParsed, retryValidation, retryDistinct) >
+          scoreCandidate(parsed, validation, distinctCheck)
         ) {
-          processed = reprocessed;
+          parsed = retryParsed;
+          validation = retryValidation;
+          distinctCheck = retryDistinct;
           finalMeta = {
-            modelUsed: retryResult.modelUsed,
-            modelDisplayName: retryResult.modelDisplayName,
-            thinkingLevel: retryResult.thinkingLevel,
-            thinkingLabel: retryResult.thinkingLabel,
-            modeLabel: retryResult.modeLabel,
+            modelUsed: retryRun.modelUsed,
+            modelDisplayName: retryRun.modelDisplayName,
+            thinkingLevel: retryRun.thinkingLevel,
+            thinkingLabel: retryRun.thinkingLabel,
+            modeLabel: retryRun.modeLabel,
           };
         }
       }
     } catch {
-      // Fall back to first result if retry fails transiently
+      break;
+    }
+  }
+
+  if (!parsed) {
+    throw new Error(
+      "AI không trả về dữ liệu đề thi đúng cấu trúc JSON. Vui lòng thử tạo lại đề thi."
+    );
+  }
+
+  const renderedHtml = renderExamFromJson(parsed, blueprint, effectiveData);
+
+  let updatedSpecsHtml: string | undefined;
+  if (
+    isBackupMode &&
+    Array.isArray(parsed.updatedSpecDescriptions) &&
+    parsed.updatedSpecDescriptions.length > 0
+  ) {
+    const merged = mergeBackupSpecUpdatesIntoSpecsHtml(
+      specsContent,
+      parsed.updatedSpecDescriptions
+    );
+    if (merged.didUpdate) {
+      updatedSpecsHtml = merged.updatedSpecsHtml;
     }
   }
 
   return {
-    html: processed.html,
+    html: renderedHtml,
+    ...(updatedSpecsHtml ? { updatedSpecsHtml } : {}),
     ...finalMeta,
   };
+}
+
+export async function serverGenerateBackupExam(
+  specsContent: string,
+  officialExamHtml: string,
+  data: InputData,
+  aiModeOrModel?: string
+): Promise<{ html: string; updatedSpecsHtml?: string } & GeminiExecutionMeta> {
+  const backupExamCode =
+    !data.examCode || data.examCode.trim() === "101" ? "201" : data.examCode;
+  return serverGenerateStep3Exam(
+    specsContent,
+    {
+      ...data,
+      examCode: backupExamCode,
+    },
+    aiModeOrModel,
+    { officialExamHtml }
+  );
 }
